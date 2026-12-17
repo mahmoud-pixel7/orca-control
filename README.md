@@ -2,6 +2,14 @@
 
 تطبيق سطح مكتب محلي (نافذة مستقلة + أيقونة على الديسكتوب) للتحكم في أوركا من غير ما تعدّل أي ملف من ملفات تطبيق أوركا نفسه.
 
+## التنزيل والتشغيل
+
+Code ← Download ZIP (وفك الضغط) أو git clone https://github.com/mahmoud-pixel7/orca-control.git
+
+وبعدها دبل كليك على start-dashboard.cmd، وهيفتح على http://127.0.0.1:8790
+
+المتطلبات: ويندوز، وبايثون 3.12 (مكتبات ستاندرد بس، مفيش أي تنصيب)، وأوركا نفسه لازم يكون متسطّب لأن ده مركز تحكم له.
+
 ## التشغيل
 
 من أيقونة **Orca Control** على الديسكتوب، أو من:
@@ -32,14 +40,13 @@ stop-dashboard.cmd
 ## الملفات
 
 ```text
-dashboard/
-  server.py            خادم محلي على 127.0.0.1:8790 بس (Python 3.12 stdlib، بدون مكتبات خارجية)
-  static/index.html    هيكل الواجهة
-  static/app.css       التصميم (خطوط Dubai المحلية)
-  static/app.js        منطق الواجهة (بدون أي مكتبات خارجية)
-  static/fonts/        خطوط Dubai (محلية فقط، مش مرفوعة في الريبو — الواجهة بتشتغل بخطوط نظام بديلة لو الخط مش موجود)
-  static/favicon.ico + icon-*.png   أيقونة التطبيق
-  start-dashboard.cmd / stop-dashboard.cmd
+server.py            خادم محلي على 127.0.0.1:8790 بس (Python 3.12 stdlib، بدون مكتبات خارجية)
+static/index.html    هيكل الواجهة
+static/app.css       التصميم (خطوط Dubai المحلية)
+static/app.js        منطق الواجهة (بدون أي مكتبات خارجية)
+static/fonts/        خطوط Dubai (محلية فقط، مش مرفوعة في الريبو — الواجهة بتشتغل بخطوط نظام بديلة لو الخط مش موجود)
+static/favicon.ico + icon-*.png   أيقونة التطبيق
+start-dashboard.cmd / stop-dashboard.cmd
 ```
 
 ## مصادر البيانات
@@ -56,5 +63,6 @@ dashboard/
 
 - كل حاجة محلية: مفيش أي اتصال خارجي ولا CDN ولا خطوط من النت.
 - بروفايل نافذة التطبيق في `%LOCALAPPDATA%\OrcaDashboard\app-profile`.
-- سجل الخادم في `dashboard\server.log`.
+- سجل الخادم في `server.log` جنب `server.py`.
 - أي إعدادات اتظبطت في أوركا سابقًا متسجلة نسخها الاحتياطية في `Orca\backups\`.
+- فونتات الواجهة مش في الريبو بقصد، والواجهة بترجع لفونتات النظام.
