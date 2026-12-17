@@ -1,68 +1,68 @@
-# أوركا — مركز التحكم
+# Orca Control
 
-تطبيق سطح مكتب محلي (نافذة مستقلة + أيقونة على الديسكتوب) للتحكم في أوركا من غير ما تعدّل أي ملف من ملفات تطبيق أوركا نفسه.
+A local desktop app (its own window + a desktop shortcut) for controlling Orca without changing any of the Orca app's own files.
 
-## التنزيل والتشغيل
+## Download and run
 
-Code ← Download ZIP (وفك الضغط) أو git clone https://github.com/mahmoud-pixel7/orca-control.git
+Code → Download ZIP (and unzip it), or `git clone https://github.com/mahmoud-pixel7/orca-control.git`
 
-وبعدها دبل كليك على start-dashboard.cmd، وهيفتح على http://127.0.0.1:8790
+Then double-click `start-dashboard.cmd`, and it opens at http://127.0.0.1:8790
 
-المتطلبات: ويندوز، وبايثون 3.12 (مكتبات ستاندرد بس، مفيش أي تنصيب)، وأوركا نفسه لازم يكون متسطّب لأن ده مركز تحكم له.
+Requirements: Windows, Python 3.12 (standard library only, nothing to install), and Orca itself must be installed, since this is a control panel for it.
 
-## التشغيل
+## Starting
 
-من أيقونة **Orca Control** على الديسكتوب، أو من:
+From the **Orca Control** shortcut on the desktop, or from:
 
 ```text
 start-dashboard.cmd
 ```
 
-الأيقونة بتشغّل الخادم المحلي مخفي (pythonw) وتفتح نافذة تطبيق مستقلة بـ Edge على `http://127.0.0.1:8790` ببروفايل منفصل. لما تقفل النافذة الخادم بيقفل لوحده.
+The shortcut starts the local server hidden (pythonw) and opens a standalone Edge app window at `http://127.0.0.1:8790` with a separate profile. When you close the window, the server stops on its own.
 
-للإيقاف اليدوي في أي وقت:
+To stop it manually at any time:
 
 ```text
 stop-dashboard.cmd
 ```
 
-## الشاشات
+## Screens
 
-- **المحادثات:** كل جلسات أوركا الحية على اليمين، ومعاها أرشيف الوكلاء المحفوظ على الجهاز (Codex / Claude / OpenCode / Antigravity) للقراءة فقط.
-  - **محادثة جديدة:** اختار الوكيل واكتب أول رسالة — الجلسة بتتفتح جوه أوركا وتفضل حية هنا.
-  - **الإرسال:** من مربع الكتابة تحت. `Enter` للإرسال و`Shift+Enter` لسطر جديد.
-  - **أكتر من وكيل في نفس الجلسة:** غيّر "الوكيل" من تحت مربع الكتابة قبل الإرسال. الرسالة الجاية تروح للوكيل الجديد ويتسجل فاصل تحويل في المحادثة، من غير ما تسيب الجلسة.
-  - **فتح في أوركا:** يرجّعك لنفس المحادثة جوه تطبيق أوركا.
-  - **الأرشيف:** واضح عليه "أرشيف للقراءة فقط" ومفيش إرسال فيه، ومعاه زر "كمّل في جلسة جديدة".
-- **الحدود:** أرقام Codex الحقيقية من أوركا (خطة Plus، آخر 5 ساعات، والحد الأسبوعي) مع وقت التجديد. لو أوركا مش شغال بتظهر آخر أرقام محفوظة من ملف Codex ومكتوب عليها بوضوح إنها مش مباشرة. Claude (محتاج تسجيل دخول) وOpenCode Go (مفيش اشتراك) وAntigravity (أداة agy مش منصّبة) بيظهروا بحالتهم الحقيقية من غير أرقام وهمية.
-- **الحالة:** اتصال أوركا وإصداره، الوكلاء المثبتين ومين جاهز، مصادر البيانات، وإعدادات أوركا (للقراءة فقط)، وزر تشغيل أوركا لو مقفول.
+- **Chats:** all live Orca sessions in the side list, plus the agent archive saved on this computer (Codex / Claude / OpenCode / Antigravity), read-only.
+  - **New chat:** pick the agent and write the first message. The session opens inside Orca and stays live here.
+  - **Sending:** from the message box at the bottom. `Enter` to send and `Shift+Enter` for a new line.
+  - **More than one agent in the same session:** change "Agent" under the message box before sending. The next message goes to the new agent and a switch marker is recorded in the chat, without leaving the session.
+  - **Open in Orca:** takes you back to the same chat inside the Orca app.
+  - **Archive:** clearly marked "read-only archive" with no sending, and has a "Continue in a new session" button.
+- **Limits:** the real Codex numbers from Orca (Plus plan, last 5 hours, and the weekly limit) with the reset time. If Orca isn't running, the last numbers saved in the Codex file are shown, clearly marked as not live. Claude (needs sign-in), OpenCode Go (no subscription) and Antigravity (the agy tool isn't installed) show their real status with no made-up numbers.
+- **Status:** Orca's connection and version, installed agents and which are ready, data sources, Orca's settings (read-only), and a button to start Orca if it's closed.
 
-## الملفات
+## Files
 
 ```text
-server.py            خادم محلي على 127.0.0.1:8790 بس (Python 3.12 stdlib، بدون مكتبات خارجية)
-static/index.html    هيكل الواجهة
-static/app.css       التصميم (خطوط Dubai المحلية)
-static/app.js        منطق الواجهة (بدون أي مكتبات خارجية)
-static/fonts/        خطوط Dubai (محلية فقط، مش مرفوعة في الريبو — الواجهة بتشتغل بخطوط نظام بديلة لو الخط مش موجود)
-static/favicon.ico + icon-*.png   أيقونة التطبيق
+server.py            Local server on 127.0.0.1:8790 only (Python 3.12 stdlib, no external libraries)
+static/index.html    Interface structure
+static/app.css       Styling (local Dubai fonts)
+static/app.js        Interface logic (no external libraries)
+static/fonts/        Dubai fonts (local only, not uploaded to the repo; the interface falls back to system fonts if they're missing)
+static/favicon.ico + icon-*.png   App icon
 start-dashboard.cmd / stop-dashboard.cmd
 ```
 
-## مصادر البيانات
+## Data sources
 
-- جلسات أوركا الحية والإرسال والتحويل: `orca.exe` + الـ runtime named pipe (`%APPDATA%\orca\orca-runtime.json`).
-- الحدود الحية: `orca account list --json`.
-- الجلسات المحفوظة في أوركا: `%APPDATA%\orca\agent-session-domain.db` (قراءة فقط).
-- أرشيف Codex: `%USERPROFILE%\.codex\sessions` (قراءة فقط).
-- أرشيف Claude: `%USERPROFILE%\.claude\projects` (قراءة فقط).
-- أرشيف OpenCode: `%USERPROFILE%\.local\share\opencode\opencode.db` (قراءة فقط).
-- ملخصات Antigravity: `%USERPROFILE%\.gemini\antigravity\conversation_summaries.db` (عناوين وإحصائيات بس، مفيش نص محادثة).
+- Live Orca sessions, sending and switching: `orca.exe` + the runtime named pipe (`%APPDATA%\orca\orca-runtime.json`).
+- Live limits: `orca account list --json`.
+- Sessions saved in Orca: `%APPDATA%\orca\agent-session-domain.db` (read-only).
+- Codex archive: `%USERPROFILE%\.codex\sessions` (read-only).
+- Claude archive: `%USERPROFILE%\.claude\projects` (read-only).
+- OpenCode archive: `%USERPROFILE%\.local\share\opencode\opencode.db` (read-only).
+- Antigravity summaries: `%USERPROFILE%\.gemini\antigravity\conversation_summaries.db` (titles and stats only, no chat text).
 
-## ملاحظات
+## Notes
 
-- كل حاجة محلية: مفيش أي اتصال خارجي ولا CDN ولا خطوط من النت.
-- بروفايل نافذة التطبيق في `%LOCALAPPDATA%\OrcaDashboard\app-profile`.
-- سجل الخادم في `server.log` جنب `server.py`.
-- أي إعدادات اتظبطت في أوركا سابقًا متسجلة نسخها الاحتياطية في `Orca\backups\`.
-- فونتات الواجهة مش في الريبو بقصد، والواجهة بترجع لفونتات النظام.
+- Everything is local: no outside connections, no CDN, and no fonts from the internet.
+- The app window's profile is in `%LOCALAPPDATA%\OrcaDashboard\app-profile`.
+- The server log is in `server.log` next to `server.py`.
+- Backups of any settings previously changed in Orca are kept in `Orca\backups\`.
+- The interface fonts are left out of the repo on purpose, and the interface falls back to system fonts.

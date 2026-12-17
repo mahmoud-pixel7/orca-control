@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-أوركا — مركز التحكم (خادم محلي بدون أي مكتبات خارجية).
+Orca Control (local server, no external libraries).
 
-بيشتغل على 127.0.0.1 بس، وبيربط بين:
-  - تطبيق أوركا (CLI + الـ runtime named pipe) للجلسات الحية والإرسال والتحكم في الوكلاء
-  - حسابات أوركا لقراءة الحدود الحقيقية (Codex وغيره)
-  - سجلات الوكلاء المحفوظة على الجهاز (Codex / Claude / OpenCode / Antigravity) كأرشيف للقراءة
+Runs on 127.0.0.1 only, and connects:
+  - The Orca app (CLI + the runtime named pipe) for live sessions, sending, and agent control
+  - Orca accounts, to read the real limits (Codex and others)
+  - Agent logs saved on this computer (Codex / Claude / OpenCode / Antigravity) as a read-only archive
 
-مفيش أي تعديل على ملفات تطبيق أوركا. كل حاجة محلية.
+No changes are made to the Orca app's files. Everything is local.
 """
 
 from __future__ import annotations
@@ -91,11 +91,11 @@ BYE_AT = 0.0
 
 
 def agent_name(agent: Any) -> str:
-    return AGENT_NAMES.get(str(agent or ""), str(agent or "وكيل"))
+    return AGENT_NAMES.get(str(agent or ""), str(agent or "Agent"))
 
 
 # ---------------------------------------------------------------------------
-# أدوات عامة
+# General helpers
 # ---------------------------------------------------------------------------
 
 
@@ -287,7 +287,7 @@ def sqlite_ro(path: Path, timeout: float = 2.0) -> sqlite3.Connection:
 
 def run_orca_json(args: list[str], timeout: float = 10.0) -> dict[str, Any]:
     if not ORCA_CLI.exists():
-        raise RuntimeError("Orca CLI مش موجود في مكانه المعتاد.")
+        raise RuntimeError("Orca CLI wasn't found in its usual location.")
     creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
     try:
         proc = subprocess.run(
@@ -298,11 +298,11 @@ def run_orca_json(args: list[str], timeout: float = 10.0) -> dict[str, Any]:
             creationflags=creationflags,
         )
     except subprocess.TimeoutExpired:
-        raise RuntimeError("أوركا اتأخر في الرد. جرّب تاني.")
+        raise RuntimeError("Orca took too long to respond. Try again.")
     text = (proc.stdout or b"").decode("utf-8", errors="replace").lstrip("\ufeff").strip()
     if not text:
         err = (proc.stderr or b"").decode("utf-8", errors="replace").strip()
-        raise RuntimeError(err or f"أوركا رجع رد فاضي (كود {proc.returncode}).")
+        raise RuntimeError(err or f"Orca returned an empty response (code {proc.returncode}).")
     try:
         return json.loads(text)
     except json.JSONDecodeError:
@@ -318,10 +318,10 @@ def run_orca_json(args: list[str], timeout: float = 10.0) -> dict[str, Any]:
 
 def cli_result(data: Any) -> dict[str, Any]:
     if not isinstance(data, dict):
-        raise RuntimeError("رد أوركا مش مفهوم.")
+        raise RuntimeError("Couldn't understand Orca's response.")
     if data.get("ok") is False:
         err = data.get("error") if isinstance(data.get("error"), dict) else {}
-        raise RuntimeError(str(err.get("message") or err.get("code") or "أوركا رفض الأمر."))
+        raise RuntimeError(str(err.get("message") or err.get("code") or "Orca rejected the command."))
     result = data.get("result")
     if isinstance(result, dict):
         return result
@@ -334,7 +334,7 @@ def error_text(exc: Exception) -> str:
 
 
 # ---------------------------------------------------------------------------
-# أوركا: runtime RPC
+# Orca: runtime RPC
 # ---------------------------------------------------------------------------
 
 
@@ -342,16 +342,16 @@ def _runtime_meta() -> tuple[dict[str, Any], str, str]:
     try:
         meta = json.loads(ORCA_RUNTIME.read_text(encoding="utf-8"))
     except Exception:
-        raise RuntimeError("أوركا مش شغال (مفيش ملف اتصال بالـ runtime).")
+        raise RuntimeError("Orca is not running (no runtime connection file).")
     if not isinstance(meta, dict):
-        raise RuntimeError("ملف اتصال أوركا مش مفهوم.")
+        raise RuntimeError("Orca's connection file couldn't be read.")
     pipe = ""
     for transport in meta.get("transports") or []:
         if isinstance(transport, dict) and transport.get("kind") == "named-pipe" and transport.get("endpoint"):
             pipe = str(transport["endpoint"])
             break
     if not pipe:
-        raise RuntimeError("أوركا مش شغال (مفيش named pipe).")
+        raise RuntimeError("Orca is not running (no named pipe).")
     return meta, pipe, str(meta.get("authToken") or "")
 
 
@@ -377,7 +377,7 @@ def _runtime_rpc_once(method: str, params: dict[str, Any] | None, timeout: float
         raise _TransportError(str(exc))
     chunks: list[bytes] = []
 
-    # لازم نكتب الطلب الأول قبل ما نبدأ القراءة: القراءة المتزامنة على نفس المقبض بتعمل قفل على الـ write.
+    # Write the request first, before starting to read: a synchronous read on the same handle blocks the write.
     try:
         fh.write((json.dumps(req, ensure_ascii=False) + "\n").encode("utf-8"))
     except OSError as exc:
@@ -403,8 +403,8 @@ def _runtime_rpc_once(method: str, params: dict[str, Any] | None, timeout: float
     thread.start()
     thread.join(timeout)
     if thread.is_alive():
-        # مفيش رد في الوقت المحدد: نسيب المقبض للـ thread (daemon) بدل ما نقفل ونعلّق الخادم.
-        raise RuntimeError("أوركا ماردش في الوقت المناسب.")
+        # No reply in time: leave the handle to the (daemon) thread instead of closing it and hanging the server.
+        raise RuntimeError("Orca didn't respond in time.")
     try:
         fh.close()
     except Exception:
@@ -415,12 +415,12 @@ def _runtime_rpc_once(method: str, params: dict[str, Any] | None, timeout: float
     try:
         resp = json.loads(line.decode("utf-8", "replace"))
     except Exception:
-        raise RuntimeError("رد أوركا الداخلي مش مفهوم.")
+        raise RuntimeError("Couldn't understand Orca's internal response.")
     if not isinstance(resp, dict):
-        raise RuntimeError("رد أوركا الداخلي مش مفهوم.")
+        raise RuntimeError("Couldn't understand Orca's internal response.")
     if not resp.get("ok"):
         err = resp.get("error") if isinstance(resp.get("error"), dict) else {}
-        raise RuntimeError(str(err.get("message") or err.get("code") or "أوركا رفض الطلب."))
+        raise RuntimeError(str(err.get("message") or err.get("code") or "Orca rejected the request."))
     result = resp.get("result")
     return result if isinstance(result, dict) else {}
 
@@ -435,14 +435,14 @@ def runtime_rpc(method: str, params: dict[str, Any] | None = None, timeout: floa
                 last = exc
                 time.sleep(0.12 + attempt * 0.1)
         log_line(f"runtime transport failed [{method}]: {last}")
-        raise RuntimeError("مش قادر أوصل لأوركا دلوقتي. جرّب تاني.")
+        raise RuntimeError("Can't reach Orca right now. Try again.")
 
 
 def runtime_action(method: str, params: dict[str, Any], timeout: float = 10.0) -> dict[str, Any]:
     result = runtime_rpc(method, params, timeout)
     if isinstance(result, dict) and result.get("ok") is False:
         refusal = result.get("refusal") if isinstance(result.get("refusal"), dict) else {}
-        raise RuntimeError(str(refusal.get("message") or refusal.get("code") or "أوركا رفض العملية."))
+        raise RuntimeError(str(refusal.get("message") or refusal.get("code") or "Orca rejected the operation."))
     return result
 
 
@@ -460,7 +460,7 @@ def _operation_fingerprint(payload: dict[str, Any]) -> str:
 
 
 def set_target_agent(session_id: str, agent: str) -> dict[str, Any]:
-    """توجيه الرسالة الجاية لوكيل معيّن جوه نفس الجلسة (نفس الوكيل = إلغاء أي تحويل معلّق)."""
+    """Route the next message to a specific agent within the same session (same agent = cancel any pending switch)."""
     payload = {
         "method": "agentSession.setTargetSelection",
         "sessionId": session_id,
@@ -480,7 +480,7 @@ def set_target_agent(session_id: str, agent: str) -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
-# أوركا: الحالة والحسابات والإعدادات والوكلاء
+# Orca: status, accounts, settings and agents
 # ---------------------------------------------------------------------------
 
 
@@ -539,7 +539,7 @@ def load_installed() -> dict[str, Any]:
                     }
                 )
         if not rows:
-            raise RuntimeError("قائمة الوكلاء فاضية.")
+            raise RuntimeError("The agent list is empty.")
         _INSTALLED_GOOD = rows
         return {"ok": True, "agents": rows, "error": None}
     except Exception as exc:
@@ -561,7 +561,7 @@ def load_settings() -> dict[str, Any]:
         finally:
             con.close()
         if not row:
-            raise RuntimeError("إعدادات أوركا مش موجودة.")
+            raise RuntimeError("Orca settings not found.")
         data = json.loads(row["payload"])
         return {"ok": True, "data": {key: data.get(key) for key in keys}, "error": None}
     except Exception as exc:
@@ -608,12 +608,12 @@ def get_agent_availability_cache(agent_id: str) -> tuple[bool, str] | None:
 
 def agent_availability(agent_id: str, accounts: dict[str, Any]) -> tuple[bool, str]:
     if agent_id == "claude" and claude_unauthorized(accounts):
-        return False, "محتاج تسجيل دخول من Claude Code."
+        return False, "Needs sign-in from Claude Code."
     return True, ""
 
 
 # ---------------------------------------------------------------------------
-# الحدود (Codex وغيره)
+# Limits (Codex and others)
 # ---------------------------------------------------------------------------
 
 
@@ -639,7 +639,7 @@ def limit_window(value: Any) -> dict[str, Any] | None:
 
 
 def codex_file_window(value: Any) -> dict[str, Any] | None:
-    """نافذة حدود من ملف Codex: المفاتيح snake_case والوقت بالثواني، فبنحوّلها لنفس شكل أوركا (ms)."""
+    """A limits window from the Codex file: keys are snake_case and times are in seconds, so convert them to Orca's shape (ms)."""
     if not isinstance(value, dict):
         return None
 
@@ -667,7 +667,7 @@ def codex_file_window(value: Any) -> dict[str, Any] | None:
 
 
 def codex_rate_limit_fallback() -> dict[str, Any]:
-    """آخر لقطة حدود محفوظة في ملف Codex — للعرض الواضح كبيانات قديمة لما أوركا يكون مقفول."""
+    """Last limits snapshot saved in the Codex file, shown clearly as old data when Orca is closed."""
     try:
         for path in codex_files(limit=5):
             for obj in reversed(list(iter_json_lines(read_tail_lines(path, 3_000_000)))):
@@ -706,7 +706,7 @@ def codex_rate_limit_fallback() -> dict[str, Any]:
         "session": None,
         "weekly": None,
         "updatedAt": None,
-        "error": "مفيش لقطة حدود محفوظة في ملفات Codex.",
+        "error": "No saved limits snapshot in the Codex files.",
         "note": "",
     }
 
@@ -761,15 +761,15 @@ def build_limits(accounts: dict[str, Any], orca_running: bool) -> dict[str, Any]
         fallback = codex_rate_limit_fallback()
         if fallback.get("available"):
             if not orca_running:
-                fallback["note"] = "أوركا مش شغال — دي آخر أرقام محفوظة من ملف Codex، مش قراءة مباشرة."
+                fallback["note"] = "Orca is not running — these are the last saved numbers from the Codex file, not a live reading."
             elif not accounts.get("ok"):
-                fallback["note"] = "قراءة حساب أوركا فشلت — دي آخر أرقام محفوظة من ملف Codex، مش قراءة مباشرة."
+                fallback["note"] = "Reading the Orca account failed — these are the last saved numbers from the Codex file, not a live reading."
             else:
-                fallback["note"] = "أوركا مرجّعش حدود مباشرة — دي آخر أرقام محفوظة من ملف Codex."
+                fallback["note"] = "Orca didn't return live limits — these are the last saved numbers from the Codex file."
             fallback["error"] = None
             codex = fallback
         else:
-            codex = _empty_limit(codex_error or fallback.get("error") or "حدود Codex مش متاحة.")
+            codex = _empty_limit(codex_error or fallback.get("error") or "Codex limits aren't available.")
             codex["stale"] = False
 
     # ---- Claude ----
@@ -792,18 +792,18 @@ def build_limits(accounts: dict[str, Any], orca_running: bool) -> dict[str, Any]
         claude.update(
             {
                 "status": "signin",
-                "error": "مش مسجل دخول.",
+                "error": "Not signed in.",
                 "updatedAt": raw_claude.get("updatedAt"),
-                "note": "سجّل دخول Claude Code من التطبيق أو الـ CLI، وبعدها الحدود هتظهر هنا.",
+                "note": "Sign in to Claude Code from the app or the CLI, and the limits will show up here.",
             }
         )
     elif not accounts.get("ok"):
-        claude.update({"status": "unavailable", "error": accounts.get("error"), "note": "أوركا مش شغال، فحدود Claude مش مقروءة."})
+        claude.update({"status": "unavailable", "error": accounts.get("error"), "note": "Orca is not running, so Claude limits can't be read."})
     else:
         claude.update(
             {
                 "status": "unavailable",
-                "error": clean_text(raw_claude.get("error") or "حدود Claude مش متاحة.", 240),
+                "error": clean_text(raw_claude.get("error") or "Claude limits aren't available.", 240),
                 "updatedAt": raw_claude.get("updatedAt"),
             }
         )
@@ -830,14 +830,14 @@ def build_limits(accounts: dict[str, Any], orca_running: bool) -> dict[str, Any]
             {
                 "status": "no-subscription",
                 "updatedAt": raw_go.get("updatedAt"),
-                "error": "الحساب مش مشترك في OpenCode Go.",
-                "note": "مفيش اشتراك Go على الحساب ده، فمفيش حدود يقراها أوركا. محادثات OpenCode شغالة عادي.",
+                "error": "This account isn't subscribed to OpenCode Go.",
+                "note": "No Go subscription on this account, so there are no limits for Orca to read. OpenCode chats work normally.",
             }
         )
     elif not accounts.get("ok"):
-        opencode.update({"error": accounts.get("error"), "note": "أوركا مش شغال، فحدود OpenCode Go مش مقروءة."})
+        opencode.update({"error": accounts.get("error"), "note": "Orca is not running, so OpenCode Go limits can't be read."})
     else:
-        opencode.update({"status": "unavailable", "error": clean_text(go_error or "حدود OpenCode Go مش متاحة.", 240)})
+        opencode.update({"status": "unavailable", "error": clean_text(go_error or "OpenCode Go limits aren't available.", 240)})
 
     # ---- Antigravity ----
     antigravity = _empty_limit()
@@ -859,17 +859,17 @@ def build_limits(accounts: dict[str, Any], orca_running: bool) -> dict[str, Any]
         antigravity.update(
             {
                 "status": "setup",
-                "error": clean_text(raw_ag.get("error") or "أداة agy مش منصّبة.", 240),
-                "note": "أداة Antigravity CLI (agy) مش منصّبة، فالتشغيل والحدود متوقفين. تنزيلها محتاج إذنك.",
+                "error": clean_text(raw_ag.get("error") or "The agy tool isn't installed.", 240),
+                "note": "The Antigravity CLI (agy) isn't installed, so running it and its limits are unavailable. Installing it needs your permission.",
             }
         )
     elif not accounts.get("ok"):
-        antigravity.update({"error": accounts.get("error"), "note": "أوركا مش شغال، فحدود Antigravity مش مقروءة."})
+        antigravity.update({"error": accounts.get("error"), "note": "Orca is not running, so Antigravity limits can't be read."})
     else:
         antigravity.update(
             {
                 "status": "unavailable",
-                "error": clean_text(raw_ag.get("error") or "حدود Antigravity مش متاحة.", 240),
+                "error": clean_text(raw_ag.get("error") or "Antigravity limits aren't available.", 240),
                 "updatedAt": raw_ag.get("updatedAt"),
             }
         )
@@ -884,7 +884,7 @@ def build_limits(accounts: dict[str, Any], orca_running: bool) -> dict[str, Any]
 
 
 # ---------------------------------------------------------------------------
-# سجلات الوكلاء المحفوظة (أرشيف للقراءة)
+# Saved agent logs (read-only archive)
 # ---------------------------------------------------------------------------
 
 
@@ -1012,7 +1012,7 @@ def claude_chat(path: Path) -> dict[str, Any]:
     if not title:
         title = title_from_prompt(last_prompt) or title_from_prompt(first_prompt)
     if not title:
-        title = claude_project_name(path) or "محادثة Claude"
+        title = claude_project_name(path) or "Claude chat"
     try:
         rel = path.relative_to(CLAUDE_DIR).as_posix()
     except ValueError:
@@ -1063,14 +1063,14 @@ def opencode_model(value: Any) -> str:
 def opencode_title(value: Any) -> str:
     title = clean_text(value, 110)
     if not title or title.lower().startswith("new session -"):
-        return "جلسة جديدة"
+        return "New session"
     return title
 
 
 def load_opencode_archive() -> tuple[list[dict[str, Any]], str | None]:
     try:
         if not OPENCODE_DB.exists():
-            return [], "قاعدة OpenCode مش موجودة."
+            return [], "OpenCode database not found."
         con = sqlite_ro(OPENCODE_DB, timeout=3.0)
         try:
             rows = con.execute(
@@ -1120,7 +1120,7 @@ def antigravity_where(value: Any) -> str:
 def load_antigravity_archive() -> tuple[list[dict[str, Any]], str | None]:
     try:
         if not ANTIGRAVITY_DB.exists():
-            return [], "قاعدة Antigravity مش موجودة."
+            return [], "Antigravity database not found."
         con = sqlite_ro(ANTIGRAVITY_DB, timeout=3.0)
         try:
             rows = con.execute(
@@ -1160,10 +1160,10 @@ def load_antigravity_archive() -> tuple[list[dict[str, Any]], str | None]:
 
 
 ARCHIVE_LOADERS = [
-    ("codex", "سجل Codex", load_codex_archive),
-    ("claude", "سجل Claude", load_claude_archive),
-    ("opencode", "قاعدة OpenCode", load_opencode_archive),
-    ("antigravity", "ملخصات Antigravity", load_antigravity_archive),
+    ("codex", "Codex log", load_codex_archive),
+    ("claude", "Claude log", load_claude_archive),
+    ("opencode", "OpenCode database", load_opencode_archive),
+    ("antigravity", "Antigravity summaries", load_antigravity_archive),
 ]
 
 
@@ -1191,7 +1191,7 @@ def get_archives(force: bool = False) -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
-# جلسات أوركا (حية + محفوظة)
+# Orca sessions (live + saved)
 # ---------------------------------------------------------------------------
 
 
@@ -1269,7 +1269,7 @@ def live_row_title(row: dict[str, Any], rec: dict[str, Any]) -> str:
         last_turn = rec.get("lastTurn") if isinstance(rec.get("lastTurn"), dict) else {}
         if isinstance(last_turn.get("prompt"), str):
             title = last_turn["prompt"]
-    return clean_text(title, 110) or "محادثة جديدة"
+    return clean_text(title, 110) or "New chat"
 
 
 def orca_session_item(sid: str, row: dict[str, Any] | None, rec: dict[str, Any] | None) -> dict[str, Any]:
@@ -1334,7 +1334,7 @@ def get_sessions(force: bool = False) -> dict[str, Any]:
     sources = [
         {
             "id": "orca",
-            "name": "جلسات أوركا الحية",
+            "name": "Live Orca sessions",
             "ok": orca_ok,
             "count": len(orca_items),
             "error": orca_error if not orca_ok else None,
@@ -1350,7 +1350,7 @@ def get_sessions(force: bool = False) -> dict[str, Any]:
 
 
 def _status_says_down() -> bool:
-    """لو ملف الاتصال بالـ runtime مش موجود يبقى أوركا مقفول."""
+    """If the runtime connection file is missing, Orca is closed."""
     return not ORCA_RUNTIME.exists()
 
 
@@ -1383,7 +1383,7 @@ def parse_orca_history(page: dict[str, Any]) -> list[dict[str, Any]]:
                 items.append(
                     {
                         "type": "switch",
-                        "text": text or "تم التحويل لوكيل تاني",
+                        "text": text or "Switched to another agent",
                         "from": switch.get("fromAgent"),
                         "to": switch.get("toAgent"),
                         "at": observed,
@@ -1398,7 +1398,7 @@ def parse_orca_history(page: dict[str, Any]) -> list[dict[str, Any]]:
                     {
                         "type": "note",
                         "tone": "error" if kind == "error" else "",
-                        "text": ("خطأ: " if kind == "error" else "") + text.strip(),
+                        "text": ("Error: " if kind == "error" else "") + text.strip(),
                         "at": observed,
                     }
                 )
@@ -1408,10 +1408,10 @@ def parse_orca_history(page: dict[str, Any]) -> list[dict[str, Any]]:
 def parse_orca_id(raw: str) -> str:
     text = str(raw or "").strip()
     if not text.startswith("orca:"):
-        raise ValueError("الجلسة دي مش جلسة حية في أوركا.")
+        raise ValueError("This isn't a live Orca session.")
     sid = text[5:].strip()
     if not re.match(r"^[0-9a-fA-F-]{36}$", sid):
-        raise ValueError("رقم الجلسة مش صحيح.")
+        raise ValueError("Invalid session ID.")
     return sid
 
 
@@ -1430,7 +1430,7 @@ def build_orca_detail(session_id: str) -> dict[str, Any]:
         )
     except Exception as exc:
         if not row and not rec:
-            raise LookupError("المحادثة دي مش موجودة في أوركا.")
+            raise LookupError("This chat doesn't exist in Orca.")
         raise RuntimeError(error_text(exc))
     page = page.get("page") if isinstance(page.get("page"), dict) else {}
     items = parse_orca_history(page)
@@ -1461,7 +1461,7 @@ def build_orca_detail(session_id: str) -> dict[str, Any]:
     agents_used = session_agents_used(rec, switch_agents, agent)
 
     title = live_row_title(row or {}, rec)
-    if title == "محادثة جديدة":
+    if title == "New chat":
         first_user = next((str(it["text"]) for it in items if it.get("role") == "user"), "")
         if first_user:
             title = clean_text(first_user, 90)
@@ -1518,7 +1518,7 @@ def build_orca_detail(session_id: str) -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
-# الأرشيف: قراءة المحادثات المحفوظة (read-only)
+# Archive: reading saved chats (read-only)
 # ---------------------------------------------------------------------------
 
 
@@ -1542,7 +1542,7 @@ def limit_transcript(items: list[dict[str, Any]], max_items: int = 360, head_kee
     hidden = len(items) - max_items
     return (
         items[:head_keep]
-        + [{"type": "divider", "text": f"… فيه {hidden} رسالة في النص مش معروضة …"}]
+        + [{"type": "divider", "text": f"… {hidden} messages in the middle are not shown …"}]
         + items[-(max_items - head_keep):],
         True,
     )
@@ -1559,7 +1559,7 @@ def codex_transcript(path: Path) -> dict[str, Any]:
     items: list[dict[str, Any]] = []
     for chunk in chunks:
         if chunk is None:
-            items.append({"type": "divider", "text": "… جزء قديم من المحادثة مش معروض (ملف المحادثة كبير) …"})
+            items.append({"type": "divider", "text": "… an older part of the chat is not shown (the chat file is large) …"})
             continue
         for obj in iter_json_lines(chunk):
             if obj.get("type") != "response_item":
@@ -1582,7 +1582,7 @@ def codex_transcript(path: Path) -> dict[str, Any]:
     return {
         "items": items,
         "truncated": truncated or capped,
-        "note": "أرشيف للقراءة فقط من ملف Codex المحفوظ على الجهاز" + (" (الملف كبير، فالأرشيف بيعرض أول وآخر الرسائل)." if truncated or capped else "."),
+        "note": "Read-only archive from the Codex file saved on this computer" + (" (the file is large, so the archive shows the first and last messages)." if truncated or capped else "."),
     }
 
 
@@ -1597,7 +1597,7 @@ def claude_transcript(path: Path) -> dict[str, Any]:
     items: list[dict[str, Any]] = []
     for chunk in chunks:
         if chunk is None:
-            items.append({"type": "divider", "text": "… جزء قديم من المحادثة مش معروض (ملف المحادثة كبير) …"})
+            items.append({"type": "divider", "text": "… an older part of the chat is not shown (the chat file is large) …"})
             continue
         for obj in iter_json_lines(chunk):
             obj_type = obj.get("type")
@@ -1620,7 +1620,7 @@ def claude_transcript(path: Path) -> dict[str, Any]:
     return {
         "items": items,
         "truncated": truncated or capped,
-        "note": "أرشيف للقراءة فقط من ملف Claude المحفوظ على الجهاز" + (" (الملف كبير، فالأرشيف بيعرض أول وآخر الرسائل)." if truncated or capped else "."),
+        "note": "Read-only archive from the Claude file saved on this computer" + (" (the file is large, so the archive shows the first and last messages)." if truncated or capped else "."),
     }
 
 
@@ -1641,7 +1641,7 @@ def opencode_user_text(text: str) -> str:
 
 def opencode_transcript(session_id: str) -> dict[str, Any]:
     if not re.match(r"^[A-Za-z0-9_\-]+$", session_id):
-        raise ValueError("رقم جلسة OpenCode مش صحيح.")
+        raise ValueError("Invalid OpenCode session ID.")
     con = sqlite_ro(OPENCODE_DB, timeout=3.0)
     try:
         total = con.execute(
@@ -1703,14 +1703,14 @@ def opencode_transcript(session_id: str) -> dict[str, Any]:
     return {
         "items": items,
         "truncated": truncated,
-        "note": "أرشيف للقراءة فقط من قاعدة OpenCode المحفوظة على الجهاز" + (" (بيعرض آخر الرسائل)." if truncated else "."),
+        "note": "Read-only archive from the OpenCode database saved on this computer" + (" (showing the latest messages)." if truncated else "."),
     }
 
 
 def resolve_under(base: Path, rel: str, suffix: str = "") -> Path:
     rel = rel.replace("\\", "/").strip()
     if not rel or rel.startswith("/") or ".." in rel.split("/"):
-        raise LookupError("مسار المحادثة مش صحيح.")
+        raise LookupError("Invalid chat path.")
     candidate = (base / rel)
     if suffix and not candidate.name.endswith(suffix):
         candidate = Path(str(candidate) + suffix)
@@ -1719,9 +1719,9 @@ def resolve_under(base: Path, rel: str, suffix: str = "") -> Path:
     try:
         resolved.relative_to(base_resolved)
     except ValueError:
-        raise LookupError("مسار المحادثة مش صحيح.")
+        raise LookupError("Invalid chat path.")
     if not resolved.is_file():
-        raise LookupError("ملف المحادثة مش موجود.")
+        raise LookupError("Chat file not found.")
     return resolved
 
 
@@ -1734,10 +1734,10 @@ def find_archive_item(raw_id: str) -> dict[str, Any] | None:
 
 def build_archive_detail(raw_id: str) -> dict[str, Any]:
     if ":" not in raw_id:
-        raise LookupError("المحادثة مش موجودة.")
+        raise LookupError("Chat not found.")
     source, rest = raw_id.split(":", 1)
     if source not in ALLOWED_ARCHIVE_SOURCES:
-        raise LookupError("المحادثة مش موجودة.")
+        raise LookupError("Chat not found.")
     item = find_archive_item(raw_id)
     now = now_ms()
     if source == "codex":
@@ -1750,7 +1750,7 @@ def build_archive_detail(raw_id: str) -> dict[str, Any]:
         transcript = claude_transcript(path)
     elif source == "opencode":
         if not item:
-            # ممكن الجلسة تكون أحدث من الكاش؛ نجيبها مباشرة
+            # The session may be newer than the cache; fetch it directly
             con = sqlite_ro(OPENCODE_DB, timeout=3.0)
             try:
                 row = con.execute(
@@ -1760,7 +1760,7 @@ def build_archive_detail(raw_id: str) -> dict[str, Any]:
             finally:
                 con.close()
             if not row:
-                raise LookupError("المحادثة مش موجودة.")
+                raise LookupError("Chat not found.")
             item = {
                 "id": "opencode:" + str(row["id"]),
                 "source": "opencode",
@@ -1776,13 +1776,13 @@ def build_archive_detail(raw_id: str) -> dict[str, Any]:
     else:  # antigravity
         meta = item
         if not meta:
-            raise LookupError("المحادثة مش موجودة.")
+            raise LookupError("Chat not found.")
         steps = meta.get("stepCount")
         transcript = {
             "items": [],
             "truncated": False,
-            "note": "Antigravity مش بيحفظ نص المحادثة في قاعدة الملخصات، فالمتاح هنا العنوان والإحصائيات بس"
-            + (f" ({steps} خطوة)." if steps else "."),
+            "note": "Antigravity doesn't save the chat text in its summaries database, so only the title and stats are available here"
+            + (f" ({steps} steps)." if steps else "."),
         }
     session = dict(meta)
     session.update(
@@ -1802,7 +1802,7 @@ def build_archive_detail(raw_id: str) -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
-# التحكم: محادثة جديدة / إرسال / تحويل وكيل / فتح في أوركا
+# Control: new chat / send / switch agent / open in Orca
 # ---------------------------------------------------------------------------
 
 
@@ -1810,10 +1810,10 @@ def require_agent(agent: str, accounts: dict[str, Any]) -> dict[str, Any]:
     installed = get_installed(False)
     allowed = {str(a["id"]): a for a in installed.get("agents") or [] if isinstance(a, dict) and a.get("id")}
     if agent not in allowed:
-        raise ValueError("الوكيل المختار مش متاح على الجهاز ده.")
+        raise ValueError("The selected agent isn't available on this computer.")
     available, note = agent_availability(agent, accounts)
     if not available:
-        raise ValueError(f"{agent_name(agent)} مش جاهز: {note}")
+        raise ValueError(f"{agent_name(agent)} isn't ready: {note}")
     return allowed[agent]
 
 
@@ -1821,12 +1821,12 @@ def api_launch_session(body: dict[str, Any]) -> dict[str, Any]:
     agent = str(body.get("agent") or "codex").strip()
     prompt = str(body.get("prompt") or "").strip()
     if not prompt:
-        raise ValueError("اكتب أول رسالة عشان نبدأ المحادثة.")
+        raise ValueError("Write a first message to start the chat.")
     if len(prompt) > MAX_TEXT:
-        raise ValueError(f"الرسالة طويلة أوي (الحد {MAX_TEXT} حرف).")
+        raise ValueError(f"The message is too long (limit {MAX_TEXT} characters).")
     status = get_status(False)
     if not status.get("running"):
-        raise RuntimeError("أوركا مش شغال. شغّله الأول وبعدها ابدأ محادثة.")
+        raise RuntimeError("Orca is not running. Start it first, then start a chat.")
     require_agent(agent, get_accounts(False))
     args = [
         "agent",
@@ -1852,9 +1852,9 @@ def api_launch_session(body: dict[str, Any]) -> dict[str, Any]:
         receipt = result.get("receipt") if isinstance(result.get("receipt"), dict) else {}
         if receipt.get("detail"):
             detail = " — " + clean_text(str(receipt.get("detail")), 160)
-        raise RuntimeError("أوركا مفتحش محادثة جديدة صح" + detail)
+        raise RuntimeError("Orca didn't open the new chat correctly" + detail)
     if not re.match(r"^[0-9a-fA-F-]{36}$", str(session_id)):
-        raise RuntimeError("أوركا رجع رقم جلسة غير متوقع.")
+        raise RuntimeError("Orca returned an unexpected session ID.")
     return {
         "ok": True,
         "id": "orca:" + str(session_id),
@@ -1869,12 +1869,12 @@ def api_send_message(body: dict[str, Any]) -> dict[str, Any]:
     session_id = parse_orca_id(str(body.get("id") or ""))
     text = str(body.get("text") or "").strip()
     if not text:
-        raise ValueError("اكتب رسالة الأول.")
+        raise ValueError("Write a message first.")
     if len(text) > MAX_TEXT:
-        raise ValueError(f"الرسالة طويلة أوي (الحد {MAX_TEXT} حرف).")
+        raise ValueError(f"The message is too long (limit {MAX_TEXT} characters).")
     status = get_status(False)
     if not status.get("running"):
-        raise RuntimeError("أوركا مش شغال. شغّله الأول عشان تبعت رسائل.")
+        raise RuntimeError("Orca is not running. Start it first to send messages.")
     accounts = get_accounts(False)
     agent = body.get("agent")
     agent = str(agent).strip() if isinstance(agent, str) and agent.strip() else None
@@ -1891,7 +1891,7 @@ def api_send_message(body: dict[str, Any]) -> dict[str, Any]:
     if agent:
         if agent != current_agent:
             switched_from = current_agent
-        # بنثبّت الاختيار دايمًا قبل الإرسال: نفس الوكيل يلغي أي تحويل معلّق، ووكيل تاني يحوّل الجلسة.
+        # Always pin the choice before sending: the same agent cancels any pending switch, another agent switches the session.
         set_target_agent(session_id, agent)
 
     result = cli_result(
@@ -1931,7 +1931,7 @@ def api_start_orca() -> dict[str, Any]:
     if status.get("running"):
         return {"ok": True, "already": True}
     if not ORCA_EXE.exists():
-        raise RuntimeError("ملف تشغيل أوركا مش موجود في مكانه المعتاد.")
+        raise RuntimeError("Orca's launch file wasn't found in its usual location.")
     flags = 0
     if os.name == "nt":
         flags = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
@@ -1940,7 +1940,7 @@ def api_start_orca() -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
-# حالة مجمعة
+# Combined status
 # ---------------------------------------------------------------------------
 
 
@@ -1969,7 +1969,7 @@ def build_state(force: bool = False) -> dict[str, Any]:
             if cached is not None:
                 available, note = cached
                 if not available and note:
-                    note = note + " (آخر حالة معروفة — أوركا مش شغال)"
+                    note = note + " (last known status — Orca is not running)"
             else:
                 available, note = True, ""
         agents.append(
@@ -1993,16 +1993,16 @@ def build_state(force: bool = False) -> dict[str, Any]:
 
     sources = []
     if status.get("running"):
-        sources.append({"id": "orca", "name": "Orca CLI + Runtime", "ok": True, "detail": f"متصل · إصدار {status.get('version') or '—'}"})
+        sources.append({"id": "orca", "name": "Orca CLI + Runtime", "ok": True, "detail": f"Connected · version {status.get('version') or '—'}"})
     else:
-        sources.append({"id": "orca", "name": "Orca CLI + Runtime", "ok": False, "detail": "أوركا مش شغال"})
+        sources.append({"id": "orca", "name": "Orca CLI + Runtime", "ok": False, "detail": "Orca is not running"})
     for src in archives.get("sources", []):
         sources.append(
             {
                 "id": src["id"],
                 "name": src["name"],
                 "ok": bool(src.get("ok")),
-                "detail": f"{src.get('count', 0)} محادثة" if src.get("ok") else (src.get("error") or "تعذر القراءة"),
+                "detail": f"{src.get('count', 0)} chats" if src.get("ok") else (src.get("error") or "Couldn't read"),
             }
         )
 
@@ -2069,18 +2069,18 @@ class DashboardHandler(BaseHTTPRequestHandler):
         try:
             length = int(self.headers.get("Content-Length") or "0")
         except ValueError:
-            raise ValueError("طول الطلب مش صحيح.")
+            raise ValueError("Invalid request length.")
         if length <= 0:
             return {}
         if length > 512 * 1024:
-            raise ValueError("الطلب أكبر من اللازم.")
+            raise ValueError("Request is too large.")
         raw = self.rfile.read(length)
         try:
             data = json.loads(raw.decode("utf-8"))
         except Exception:
-            raise ValueError("صيغة الطلب مش JSON صحيح.")
+            raise ValueError("Request body isn't valid JSON.")
         if not isinstance(data, dict):
-            raise ValueError("صيغة الطلب مش صحيحة.")
+            raise ValueError("Invalid request format.")
         return data
 
     def _check_origin(self) -> bool:
@@ -2123,7 +2123,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
         if path == "/api/session":
             raw_id = (query.get("id") or [""])[0]
             if not raw_id:
-                self._error(400, "مفيش رقم محادثة.")
+                self._error(400, "No chat ID.")
                 return
             try:
                 if raw_id.startswith("orca:"):
@@ -2142,7 +2142,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
         if path in ("/", "/index.html"):
             index = STATIC_DIR / "index.html"
             if not index.exists():
-                self._error(500, "ملف الواجهة مش موجود.")
+                self._error(500, "Interface file not found.")
                 return
             self._send_bytes(index.read_bytes(), "text/html; charset=utf-8")
             return
@@ -2170,16 +2170,16 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     if target.is_file():
                         self._send_bytes(target.read_bytes(), "font/ttf", "public, max-age=604800")
                         return
-            self._error(404, "الملف مش موجود.")
+            self._error(404, "File not found.")
             return
-        self._error(404, "الصفحة مش موجودة.")
+        self._error(404, "Page not found.")
 
     # ---- POST ----
     def do_POST(self) -> None:  # noqa: N802
         parsed = urlparse(self.path)
         path = parsed.path
         if not self._check_origin():
-            self._error(403, "الطلب مش من الواجهة المحلية.")
+            self._error(403, "Request didn't come from the local interface.")
             return
 
         if path == "/api/heartbeat":
@@ -2214,7 +2214,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
             if path == "/api/orca/start":
                 self._send_json(api_start_orca())
                 return
-            self._error(404, "الصفحة مش موجودة.")
+            self._error(404, "Page not found.")
         except ValueError as exc:
             self._error(400, error_text(exc))
         except LookupError as exc:
@@ -2234,7 +2234,7 @@ _API_LOCK = threading.Lock()
 
 
 # ---------------------------------------------------------------------------
-# تشغيل التطبيق: سيرفر + نافذة مستقلة
+# App launch: server + standalone window
 # ---------------------------------------------------------------------------
 
 
@@ -2257,7 +2257,7 @@ def choose_server(preferred: int) -> tuple[ThreadingHTTPServer | None, int, bool
             return server, port, False
         except OSError:
             continue
-    raise RuntimeError("مفيش بورت فاضي في المدى 8790–8799.")
+    raise RuntimeError("No free port in the 8790–8799 range.")
 
 
 def find_app_browser() -> Path | None:
@@ -2325,15 +2325,15 @@ def heartbeat_watchdog(server: ThreadingHTTPServer, started: float) -> None:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="أوركا — مركز التحكم")
+    parser = argparse.ArgumentParser(description="Orca Control")
     parser.add_argument("--port", type=int, default=DEFAULT_PORT)
-    parser.add_argument("--no-open", action="store_true", help="ماتفتحش أي نافذة")
+    parser.add_argument("--no-open", action="store_true", help="Don't open any window")
     parser.add_argument(
         "--open-app",
         "--open-window",
         dest="open_app",
         action="store_true",
-        help="افتح نافذة تطبيق مستقلة واقفل الخادم لما تتقفل",
+        help="Open a standalone app window and stop the server when it closes",
     )
     args = parser.parse_args()
 
