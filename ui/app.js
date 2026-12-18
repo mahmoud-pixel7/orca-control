@@ -23,6 +23,7 @@ const IC = {
   refresh: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M20 11a8 8 0 0 0-14.5-4M4 4v4h4"/><path d="M4 13a8 8 0 0 0 14.5 4M20 20v-4h-4"/></svg>',
   play: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="M7 5l12 7-12 7V5z"/></svg>',
   mic: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="2.5" width="6" height="11" rx="3"/><path d="M5.5 10.5a6.5 6.5 0 0 0 13 0M12 17v4M8.5 21h7"/></svg>',
+  repeat: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M17 2l4 4-4 4"/><path d="M3 11V9a4 4 0 0 1 4-4h14"/><path d="M7 22l-4-4 4-4"/><path d="M21 13v2a4 4 0 0 1-4 4H3"/></svg>',
   x: '<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18"/></svg>',
 };
 
@@ -95,6 +96,7 @@ function friendlyError(err) {
   if (msg.includes('CLAUDE_SIGNIN_REQUIRED')) return `Claude: ${t('signin')}`;
   if (msg.includes('HEX_OFFLINE')) return t('errHexOffline');
   if (msg.includes('HEX_LISTENER_OFF')) return t('errHexListenerOff');
+  if (msg.includes('BACKUP_AGENT_REQUIRED')) return t('autoNeedBackup');
   if (msg.includes('dictation-busy') || msg.includes('HEX_ALREADY_RECORDING') || msg.includes('service-capture-busy')) return t('errHexBusy');
   return msg || 'Error';
 }
@@ -473,6 +475,7 @@ function renderSidebar() {
   }
   const q = S.query.trim().toLowerCase();
   const pendingSids = new Set(((S.state && S.state.pendingPrompts) || []).map((p) => 'orca:' + p.sessionId));
+  const autoMap = (S.state && S.state.autoContinue) || {};
 
   const visible = S.sessions.filter((it) => {
     if (S.scope === 'live' && it.source !== 'orca') return false;
@@ -502,8 +505,12 @@ function renderSidebar() {
       const isRoom = !!it.isRoom || it.source === 'room';
       const mono = isRoom ? `${it.participantCount || 2}×` : (it.monogram || agentMono(it.agent));
       const metaBits = [];
+      const acRule = it.sessionId ? autoMap[it.sessionId] : null;
       if (waiting) metaBits.push(`<span class="sdot bad pulse"></span><span>${esc(t('waitingApproval'))}</span>`);
       else if (working) metaBits.push(`<span class="sdot warn pulse"></span><span>${esc(t('working'))}</span>`);
+      else if (acRule && acRule.enabled && acRule.status === 'waiting_reset') {
+        metaBits.push(`<span class="sdot warn pulse"></span><span>${esc(t('autoWaitingChip', fmtClock(acRule.resumeAt)))}</span>`);
+      }
       metaBits.push(`<span>${esc(isRoom ? t('agentsCount', it.participantCount || 2) : (it.agentName || agentDisplay(it.agent)))}</span>`);
       if (it.updatedAt) metaBits.push(`<span>·</span><span>${esc(relTime(it.updatedAt))}</span>`);
       if (it.readOnly) metaBits.push(`<span>·</span><span>${esc(t('scopeArchive'))}</span>`);
@@ -788,9 +795,27 @@ function renderChatDetail(forceScroll) {
   if (d.updatedAt) subParts.push(`<span>${esc(relTime(d.updatedAt))}</span>`);
   $('#chatSub').innerHTML = subParts.join('<span>·</span>');
 
+  const ac =
+    d.autoContinue ||
+    (d.sessionId && S.state && S.state.autoContinue ? S.state.autoContinue[d.sessionId] : null);
   const actions = [];
   if (d.live && isDetailWorking()) {
     actions.push(`<button class="btn sm danger" data-act="cancel-chat" type="button">${IC.stop} ${esc(t('stopBtn'))}</button>`);
+  }
+  if (d.live && !d.isRoom) {
+    if (ac && ac.enabled && ac.status === 'waiting_reset') {
+      actions.push(
+        `<button class="btn sm auto-on" data-pop="auto-continue" type="button"><span class="sdot warn pulse"></span> ${esc(t('autoWaitingChip', fmtClock(ac.resumeAt)))}</button>`
+      );
+    } else if (ac && ac.enabled) {
+      actions.push(
+        `<button class="btn sm auto-on" data-pop="auto-continue" type="button"><span class="sdot ok"></span> ${esc(t('autoContinue'))}</button>`
+      );
+    } else {
+      actions.push(
+        `<button class="btn sm ghost" data-pop="auto-continue" type="button">${IC.repeat} ${esc(t('autoContinue'))}</button>`
+      );
+    }
   }
   if (d.live) {
     actions.push(`<button class="btn sm" data-pop="add-agent" type="button">${IC.plus} ${esc(t('addAgent'))}</button>`);
@@ -839,6 +864,14 @@ function renderChatDetail(forceScroll) {
       `<div class="slim-banner accent">` +
       `<span class="grow">${esc(t('handoffBanner', agentDisplay(S.selAgent)))}</span>` +
       `<button class="btn sm ghost" data-act="cancel-handoff" type="button">${esc(t('cancel'))}</button>` +
+      `</div>`;
+  } else if (!d.isRoom && ac && ac.enabled && ac.status === 'waiting_reset') {
+    const targetName = agentDisplay(ac.resumeAgent || d.agent);
+    bannerHtml =
+      `<div class="slim-banner accent">` +
+      `<span class="sdot warn pulse"></span>` +
+      `<span class="grow">${esc(t('autoWaitingBanner', targetName, fmtReset(ac.resumeAt)))}</span>` +
+      `<button class="btn sm ghost" data-act="clear-auto" type="button">${esc(t('cancel'))}</button>` +
       `</div>`;
   }
   banner.innerHTML = bannerHtml;
@@ -1191,6 +1224,152 @@ function openSettingsPopover(anchorEl) {
   openPopover(anchorEl, html, 'settings');
 }
 
+async function openAutoContinuePopover(anchorEl) {
+  const d = S.detail;
+  if (!d || !d.live || d.isRoom) return;
+  const existing =
+    d.autoContinue ||
+    (d.sessionId && S.state && S.state.autoContinue ? S.state.autoContinue[d.sessionId] : null);
+  const candidates = installedAgents().filter((a) => a.available && a.id !== d.agent);
+
+  const draft = {
+    mode: (existing && existing.mode) || (candidates.length ? 'smart' : 'wait'),
+    backupAgent:
+      (existing && existing.backupAgent && candidates.some((c) => c.id === existing.backupAgent)
+        ? existing.backupAgent
+        : candidates[0]?.id || ''),
+    backupModel: (existing && existing.backupModel) || '',
+    backupEffort: (existing && existing.backupEffort) || '',
+    prompt: (existing && existing.prompt) || '',
+    maxRounds: (existing && existing.maxRounds) || 3,
+    keepAwake: existing ? existing.keepAwake !== false : true,
+  };
+
+  if (draft.backupAgent) await ensureModels(draft.backupAgent);
+
+  const renderPop = () => {
+    const needsBackup = draft.mode === 'smart' || draft.mode === 'handoff';
+    const backupOpts = candidates
+      .map(
+        (a) =>
+          `<option value="${esc(a.id)}"${a.id === draft.backupAgent ? ' selected' : ''}>${esc(a.name)}</option>`
+      )
+      .join('');
+    const effHtml = draft.backupAgent
+      ? effortOptionsHtml(draft.backupAgent, draft.backupModel, draft.backupEffort)
+      : '';
+    const roundBadge =
+      existing && existing.enabled && existing.roundsUsed > 0
+        ? `<span class="chip mono">${existing.roundsUsed}/${existing.maxRounds || 3}</span>`
+        : '';
+
+    const html =
+      `<div class="pop-head"><span>${esc(t('autoTitle'))}</span>${roundBadge}</div>` +
+      `<div class="seg" id="acModeSeg">` +
+        `<button class="seg-btn${draft.mode === 'smart' ? ' active' : ''}" data-ac-mode="smart" type="button">${esc(t('autoModeSmart'))}</button>` +
+        `<button class="seg-btn${draft.mode === 'wait' ? ' active' : ''}" data-ac-mode="wait" type="button">${esc(t('autoModeWait'))}</button>` +
+        `<button class="seg-btn${draft.mode === 'handoff' ? ' active' : ''}" data-ac-mode="handoff" type="button">${esc(t('autoModeHandoff'))}</button>` +
+      `</div>` +
+      (needsBackup && candidates.length
+        ? `<div class="pop-field-lbl">${esc(t('autoBackupAgent'))}</div>` +
+          `<select class="sel" id="acBackupSel">${backupOpts}</select>` +
+          `<select class="sel" id="acModelSel">${modelOptionsHtml(draft.backupAgent, draft.backupModel)}</select>` +
+          (effHtml ? `<select class="sel" id="acEffortSel">${effHtml}</select>` : '')
+        : '') +
+      `<input class="pop-input" id="acPromptIn" value="${esc(draft.prompt)}" placeholder="${esc(t('autoPromptPlaceholder'))}" spellcheck="false">` +
+      `<div class="pop-row">` +
+        `<span>${esc(t('autoMaxRounds'))}</span>` +
+        `<select class="sel" id="acRoundsSel" style="width:74px">` +
+          [1, 2, 3, 5]
+            .map((n) => `<option value="${n}"${Number(draft.maxRounds) === n ? ' selected' : ''}>${n}</option>`)
+            .join('') +
+        `</select>` +
+      `</div>` +
+      `<label class="switch-row"><span>${esc(t('autoKeepAwake'))}</span><input type="checkbox" id="acAwakeChk"${draft.keepAwake ? ' checked' : ''}></label>` +
+      `<div class="pop-actions-row">` +
+        `<button class="btn primary sm" id="acSaveBtn" type="button">${esc(t('save'))}</button>` +
+        (existing && existing.enabled
+          ? `<button class="btn danger sm" id="acOffBtn" type="button">${esc(t('autoDisable'))}</button>`
+          : '') +
+      `</div>`;
+
+    openPopover(anchorEl, html, 'auto-continue');
+
+    $$('#acModeSeg [data-ac-mode]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        draft.mode = btn.dataset.acMode;
+        if ((draft.mode === 'smart' || draft.mode === 'handoff') && draft.backupAgent) {
+          await ensureModels(draft.backupAgent);
+        }
+        renderPop();
+      });
+    });
+    $('#acBackupSel')?.addEventListener('change', async (e) => {
+      draft.backupAgent = e.target.value;
+      draft.backupModel = '';
+      draft.backupEffort = '';
+      await ensureModels(draft.backupAgent);
+      renderPop();
+    });
+    $('#acModelSel')?.addEventListener('change', (e) => {
+      draft.backupModel = e.target.value;
+      draft.backupEffort = '';
+      renderPop();
+    });
+    $('#acEffortSel')?.addEventListener('change', (e) => {
+      draft.backupEffort = e.target.value;
+    });
+    $('#acPromptIn')?.addEventListener('input', (e) => {
+      draft.prompt = e.target.value;
+    });
+    $('#acRoundsSel')?.addEventListener('change', (e) => {
+      draft.maxRounds = Number(e.target.value) || 3;
+    });
+    $('#acAwakeChk')?.addEventListener('change', (e) => {
+      draft.keepAwake = e.target.checked;
+    });
+    $('#acSaveBtn')?.addEventListener('click', async () => {
+      const useBackup = draft.mode === 'smart' || draft.mode === 'handoff';
+      if (draft.mode === 'handoff' && !draft.backupAgent) {
+        toast(t('autoNeedBackup'), true);
+        return;
+      }
+      closePopover();
+      try {
+        await invoke('save_auto_continue', {
+          input: {
+            id: S.currentId,
+            enabled: true,
+            mode: draft.mode,
+            backupAgent: useBackup ? draft.backupAgent || null : null,
+            backupModel: useBackup ? draft.backupModel || null : null,
+            backupEffort: useBackup ? draft.backupEffort || null : null,
+            prompt: draft.prompt || '',
+            keepAwake: draft.keepAwake,
+            maxRounds: draft.maxRounds,
+          },
+        });
+        toast(t('autoSaved'));
+        await Promise.all([refreshState(false), refreshDetail()]);
+      } catch (err) {
+        toast(friendlyError(err), true);
+      }
+    });
+    $('#acOffBtn')?.addEventListener('click', async () => {
+      closePopover();
+      try {
+        await invoke('clear_auto_continue', { id: S.currentId });
+        toast(t('autoStopped'));
+        await Promise.all([refreshState(false), refreshDetail()]);
+      } catch (err) {
+        toast(friendlyError(err), true);
+      }
+    });
+  };
+
+  renderPop();
+}
+
 async function openAddAgentPopover(anchorEl) {
   const d = S.detail;
   if (!d || !d.live) return;
@@ -1411,6 +1590,7 @@ document.addEventListener('click', async (e) => {
     if (kind === 'limit') openLimitPopover(popBtn, popBtn.dataset.provider);
     else if (kind === 'engine') openEnginePopover(popBtn);
     else if (kind === 'settings') openSettingsPopover(popBtn);
+    else if (kind === 'auto-continue') openAutoContinuePopover(popBtn);
     else if (kind === 'add-agent') openAddAgentPopover(popBtn);
     else if (kind === 'room-agent') openRoomAgentPopover(popBtn, popBtn.dataset.ragent);
     return;
@@ -1552,6 +1732,15 @@ document.addEventListener('click', async (e) => {
   } else if (act === 'cancel-handoff') {
     S.selAgent = S.detail ? S.detail.agent : null;
     renderChatDetail(false);
+  } else if (act === 'clear-auto') {
+    if (!S.currentId) return;
+    try {
+      await invoke('clear_auto_continue', { id: S.currentId });
+      toast(t('autoStopped'));
+      await Promise.all([refreshState(false), refreshDetail()]);
+    } catch (err) {
+      toast(friendlyError(err), true);
+    }
   } else if (act === 'continue-archive') {
     const d = S.detail;
     S.newPrompt = (d && d.handoffPrompt) || '';
@@ -1859,6 +2048,10 @@ function wireHexEvents() {
       refreshMicSlots();
       toast(t('errHexLost'), true);
     }
+  });
+  ev.listen('auto-continue-updated', () => {
+    refreshState(false);
+    if (S.mode === 'chat') refreshDetail();
   });
 }
 

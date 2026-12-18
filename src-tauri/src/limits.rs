@@ -202,7 +202,7 @@ fn codex_local_fallback() -> Option<Value> {
 }
 
 /// Maps Orca installed agent IDs to rate-limit provider keys.
-fn provider_for_agent(agent_id: &str) -> &str {
+pub fn provider_for_agent(agent_id: &str) -> &str {
     match agent_id {
         "opencode2" | "opencode" => "opencodeGo",
         other => other,

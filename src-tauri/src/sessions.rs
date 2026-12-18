@@ -1315,6 +1315,7 @@ pub fn build_orca_detail(session_id: &str) -> Result<Value, String> {
         "contextUsage": context_usage,
         "items": items,
         "pendingPrompts": pending_prompts,
+        "autoContinue": crate::auto_continue::get_rule(session_id),
     }))
 }
 
@@ -2271,6 +2272,7 @@ pub fn build_app_state(force: bool) -> Value {
         "limits": limits,
         "diagnostics": diagnostics,
         "pendingPrompts": pending_prompts,
+        "autoContinue": crate::auto_continue::all_rules_value(),
         "prefs": prefs,
     })
 }

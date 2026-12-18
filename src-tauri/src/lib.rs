@@ -1,3 +1,4 @@
+mod auto_continue;
 mod hex_dictation;
 mod limits;
 mod orca_control;
@@ -8,6 +9,7 @@ mod rooms;
 mod sessions;
 mod sqlite_win;
 
+use crate::auto_continue::AutoContinueInput;
 use crate::orca_rpc::CREATE_NO_WINDOW;
 use crate::prefs::UserPrefs;
 use crate::rooms::ParticipantSpec;
@@ -95,6 +97,9 @@ async fn send_message(
     effort: Option<String>,
 ) -> Result<Value, String> {
     tokio::task::spawn_blocking(move || {
+        if let Ok(sid) = sessions::parse_orca_session_id(&id) {
+            auto_continue::notify_manual_message(&sid);
+        }
         sessions::send_orca_message(
             &id,
             &text,
@@ -291,6 +296,23 @@ async fn save_prefs(app: AppHandle, next: UserPrefs) -> Result<UserPrefs, String
         let _ = win.set_theme(Some(theme));
     }
     Ok(saved)
+}
+
+#[tauri::command]
+async fn save_auto_continue(input: AutoContinueInput) -> Result<Value, String> {
+    tokio::task::spawn_blocking(move || {
+        let saved = auto_continue::save_rule(input)?;
+        serde_json::to_value(saved).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn clear_auto_continue(id: String) -> Result<Value, String> {
+    tokio::task::spawn_blocking(move || auto_continue::clear_rule(&id))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -521,6 +543,7 @@ pub fn run() {
                 let _ = win.set_theme(Some(theme));
             }
             spawn_approval_watcher(app.handle().clone());
+            auto_continue::spawn_watcher(app.handle().clone());
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -552,6 +575,8 @@ pub fn run() {
             stop_orca,
             repair_and_optimize_orca,
             save_prefs,
+            save_auto_continue,
+            clear_auto_continue,
             hex_status,
             hex_start,
             hex_stop,
