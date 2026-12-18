@@ -1,0 +1,44 @@
+[package]
+name = "orca-control"
+version = "1.0.0"
+description = "Minimal, local native desktop control center for Orca AI agents"
+authors = ["Mahmoud Khater"]
+license = "MIT"
+edition = "2021"
+rust-version = "1.77"
+
+[lib]
+name = "orca_control_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2.5.5", features = [] }
+
+[dependencies]
+tauri = { version = "2.10.2", features = ["tray-icon", "image-png"] }
+tauri-plugin-notification = "2.3.3"
+tauri-plugin-single-instance = "2.4.0"
+tauri-plugin-window-state = "2.4.1"
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = "1.0.149"
+tokio = { version = "1.49.0", features = ["rt-multi-thread", "macros", "time", "sync", "process"] }
+uuid = { version = "1.21.0", features = ["v4"] }
+sha2 = "0.10.9"
+hex = "0.4.3"
+chrono = { version = "0.4.44", features = ["clock"] }
+dirs = "6.0.0"
+parking_lot = "0.12.5"
+regex = "1.12.3"
+percent-encoding = "2.3.2"
+windows-sys = { version = "0.59.0", features = [
+    "Win32_Foundation",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Threading",
+    "Win32_System_ProcessStatus",
+] }
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+strip = true
+panic = "abort"

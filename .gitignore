@@ -1,13 +1,14 @@
-# Local runtime state - never published
+# Rust / Tauri build artifacts
+/src-tauri/target/
+/src-tauri/gen/
+/dist/
+
+# Local runtime state & logs
+*.log
 __pycache__/
 *.pyc
-server.log
-
-# Dubai fonts are copied from the local Windows install for local use only.
-# They are not redistributed in this repo; the UI falls back to system fonts
-# (Dubai if installed, otherwise Segoe UI / Tahoma).
-static/fonts/
 
 # OS noise
 .DS_Store
 Thumbs.db
+desktop.ini

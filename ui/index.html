@@ -1,0 +1,75 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Orca Control</title>
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<div id="shell">
+  <!-- Single Compact Top Bar: Brand + Dynamic Limit Radar + Engine / Theme / Lang / Settings -->
+  <header class="topbar">
+    <div class="brand">
+      <img src="icons/orca-mark.png" alt="" draggable="false">
+      <span class="brand-name" id="brandName">أوركا</span>
+    </div>
+
+    <div class="radar" id="limitRadar" role="region" aria-label="Limits"></div>
+
+    <div class="top-controls">
+      <button class="engine-pill" id="engineBtn" data-pop="engine" type="button">
+        <span class="sdot" id="engineDot"></span>
+        <span id="engineLabel">—</span>
+      </button>
+      <button class="icon-btn" id="themeBtn" data-act="toggle-theme" type="button"></button>
+      <button class="icon-btn lang-btn" id="langBtn" data-act="toggle-lang" type="button">EN</button>
+      <button class="icon-btn" id="settingsBtn" data-pop="settings" type="button">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 0 1 0 4h-.09c-.66 0-1.25.4-1.51 1z"/></svg>
+      </button>
+    </div>
+  </header>
+
+  <!-- Pending Approvals Bar (auto-hidden when empty) -->
+  <div id="approvalBar" class="approval-bar hidden"></div>
+
+  <!-- Main Unified Workspace -->
+  <div class="workspace">
+    <aside class="sidebar">
+      <div class="side-top">
+        <div class="search-wrap">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>
+          <input id="searchInput" type="search" autocomplete="off" spellcheck="false">
+        </div>
+        <button class="btn primary icon-sq" id="newChatBtn" data-act="new-chat" type="button">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
+        </button>
+      </div>
+
+      <div class="side-filters">
+        <div class="seg" id="scopeFilters">
+          <button class="seg-btn active" data-scope="all" type="button"></button>
+          <button class="seg-btn" data-scope="live" type="button"></button>
+          <button class="seg-btn" data-scope="rooms" type="button"></button>
+          <button class="seg-btn" data-scope="archive" type="button"></button>
+        </div>
+        <select class="agent-filter" id="agentFilter"></select>
+      </div>
+
+      <div class="side-list" id="sideList"></div>
+    </aside>
+
+    <main class="canvas" id="chatCanvas"></main>
+  </div>
+</div>
+
+<!-- Floating Minimal Popover & Modal Container -->
+<div id="popoverBackdrop" class="popover-backdrop hidden"></div>
+<div id="popover" class="popover hidden"></div>
+<div id="toasts" aria-live="polite"></div>
+
+<script src="i18n.js"></script>
+<script src="markdown.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

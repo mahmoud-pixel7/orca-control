@@ -1,68 +1,67 @@
-# أوركا — مركز التحكم
+# Orca Control · أوركا — مركز التحكم
 
-تطبيق سطح مكتب محلي (نافذة مستقلة + أيقونة على الديسكتوب) للتحكم في أوركا من غير ما تعدّل أي ملف من ملفات تطبيق أوركا نفسه.
+A minimal, native Windows desktop control center for **Orca** AI agents — built with a **Rust + Tauri v2** core and a single-screen bilingual (**Arabic RTL / English LTR**) interface in **Dark** and **Light** themes.
 
-## التنزيل والتشغيل
+مركز تحكم محلي وخفيف لوكلاء الذكاء الاصطناعي عبر **أوركا** — مبني بقلب **Rust** في نافذة ويندوز مستقلة (شاشة واحدة موحّدة تدعم العربي والإنجليزي، والوضع الفاتح والغامق، مع أيقونة في شريط المهام).
 
-Code ← Download ZIP (وفك الضغط) أو git clone https://github.com/mahmoud-pixel7/orca-control.git
+---
 
-وبعدها دبل كليك على start-dashboard.cmd، وهيفتح على http://127.0.0.1:8790
+## Key Features · أهم المميزات
 
-المتطلبات: ويندوز، وبايثون 3.12 (مكتبات ستاندرد بس، مفيش أي تنصيب)، وأوركا نفسه لازم يكون متسطّب لأن ده مركز تحكم له.
+- **Single Unified Screen:** Live Limit Radar in the top bar (supports any number of Orca providers — pin or hide any provider dynamically), deduplicated conversation sidebar, and full chat canvas with zero page clutter.
+- **Multi-Agent Rooms & Seamless Handoffs:** Start a live chat with one agent, hand off mid-conversation to another agent when a usage limit is hit, or open a **Multi-Agent Room** with 2+ agents collaborating inside one conversation — each with its own **Model** and **Reasoning Effort**.
+- **Workspace Folder Picker:** Pick any local project folder right when starting a chat or room, with quick-access recent folders.
+- **Built-in Hex Voice Dictation:** Native microphone button inside the chat composer wired directly to Hex's local `/dictations` API (with live level feedback and zero clipboard hijacking).
+- **Pending Approval Alerts:** Automatically surfaces agents waiting for permission or questions at the top of the window (plus native Windows desktop notifications when minimized to tray) with one-click Allow / Deny responses.
+- **Low-RAM Headless Engine Control:** Launch and run Orca in **Headless (Low-RAM)** mode without its full desktop GUI, switch to full Orca Desktop anytime, trim optional Orca background services, and auto-repair stale agent binary paths after desktop updates.
+- **Read-Only Archive Continuity:** Browse local Codex, Claude, OpenCode, and Antigravity archives without duplicating live Orca sessions — and continue any archived conversation in a new live session with real carried-over context.
+- **100% Local & Private:** Zero external network calls, zero telemetry, zero hardcoded user paths, and zero modification of Orca application binaries.
 
-## التشغيل
+---
 
-من أيقونة **Orca Control** على الديسكتوب، أو من:
+## Requirements · المتطلبات
 
-```text
-start-dashboard.cmd
+- **Windows 10 / 11** (uses built-in WebView2 and `winsqlite3.dll`)
+- **Orca** installed locally
+- To build from source: **Rust** (stable toolchain, 1.77+)
+
+---
+
+## Build & Run · البناء والتشغيل
+
+```powershell
+cd src-tauri
+cargo build --release
 ```
 
-الأيقونة بتشغّل الخادم المحلي مخفي (pythonw) وتفتح نافذة تطبيق مستقلة بـ Edge على `http://127.0.0.1:8790` ببروفايل منفصل. لما تقفل النافذة الخادم بيقفل لوحده.
-
-للإيقاف اليدوي في أي وقت:
+The standalone executable is produced at:
 
 ```text
-stop-dashboard.cmd
+src-tauri\target\release\orca-control.exe
 ```
 
-## الشاشات
+Double-click `orca-control.exe` (or pin a shortcut to your Desktop / Taskbar). Closing the window minimizes Orca Control quietly to the Windows system tray (configurable in Settings).
 
-- **المحادثات:** كل جلسات أوركا الحية على اليمين، ومعاها أرشيف الوكلاء المحفوظ على الجهاز (Codex / Claude / OpenCode / Antigravity) للقراءة فقط.
-  - **محادثة جديدة:** اختار الوكيل واكتب أول رسالة — الجلسة بتتفتح جوه أوركا وتفضل حية هنا.
-  - **الإرسال:** من مربع الكتابة تحت. `Enter` للإرسال و`Shift+Enter` لسطر جديد.
-  - **أكتر من وكيل في نفس الجلسة:** غيّر "الوكيل" من تحت مربع الكتابة قبل الإرسال. الرسالة الجاية تروح للوكيل الجديد ويتسجل فاصل تحويل في المحادثة، من غير ما تسيب الجلسة.
-  - **فتح في أوركا:** يرجّعك لنفس المحادثة جوه تطبيق أوركا.
-  - **الأرشيف:** واضح عليه "أرشيف للقراءة فقط" ومفيش إرسال فيه، ومعاه زر "كمّل في جلسة جديدة".
-- **الحدود:** أرقام Codex الحقيقية من أوركا (خطة Plus، آخر 5 ساعات، والحد الأسبوعي) مع وقت التجديد. لو أوركا مش شغال بتظهر آخر أرقام محفوظة من ملف Codex ومكتوب عليها بوضوح إنها مش مباشرة. Claude (محتاج تسجيل دخول) وOpenCode Go (مفيش اشتراك) وAntigravity (أداة agy مش منصّبة) بيظهروا بحالتهم الحقيقية من غير أرقام وهمية.
-- **الحالة:** اتصال أوركا وإصداره، الوكلاء المثبتين ومين جاهز، مصادر البيانات، وإعدادات أوركا (للقراءة فقط)، وزر تشغيل أوركا لو مقفول.
+---
 
-## الملفات
+## Architecture · الهيكل
 
 ```text
-server.py            خادم محلي على 127.0.0.1:8790 بس (Python 3.12 stdlib، بدون مكتبات خارجية)
-static/index.html    هيكل الواجهة
-static/app.css       التصميم (خطوط Dubai المحلية)
-static/app.js        منطق الواجهة (بدون أي مكتبات خارجية)
-static/fonts/        خطوط Dubai (محلية فقط، مش مرفوعة في الريبو — الواجهة بتشتغل بخطوط نظام بديلة لو الخط مش موجود)
-static/favicon.ico + icon-*.png   أيقونة التطبيق
-start-dashboard.cmd / stop-dashboard.cmd
+ui/                  Minimalist bilingual HTML/CSS/JS frontend (bundled into the executable)
+ui/fonts/            Open-source OFL fonts (IBM Plex Sans Arabic + Instrument Serif)
+src-tauri/src/       Native Rust backend:
+  orca_rpc.rs          Named-pipe RPC client, CLI runner, canonical operation envelopes
+  orca_control.rs      Headless/Desktop lifecycle, RAM monitoring, path auto-repair, low-RAM profile
+  limits.rs            Dynamic provider-agnostic usage limits + Codex local fallback
+  sessions.rs          Live sessions, approval scanner, model catalogs, deduplicated archives
+  rooms.rs             Multi-agent room orchestrator with shared cross-agent context
+  sqlite_win.rs        Zero-dependency wrapper around Windows winsqlite3.dll
+  paths.rs             Dynamic OS path discovery (no hardcoded usernames)
+  prefs.rs             Persistent user preferences (theme, language, pinned limits, workspaces)
 ```
 
-## مصادر البيانات
+---
 
-- جلسات أوركا الحية والإرسال والتحويل: `orca.exe` + الـ runtime named pipe (`%APPDATA%\orca\orca-runtime.json`).
-- الحدود الحية: `orca account list --json`.
-- الجلسات المحفوظة في أوركا: `%APPDATA%\orca\agent-session-domain.db` (قراءة فقط).
-- أرشيف Codex: `%USERPROFILE%\.codex\sessions` (قراءة فقط).
-- أرشيف Claude: `%USERPROFILE%\.claude\projects` (قراءة فقط).
-- أرشيف OpenCode: `%USERPROFILE%\.local\share\opencode\opencode.db` (قراءة فقط).
-- ملخصات Antigravity: `%USERPROFILE%\.gemini\antigravity\conversation_summaries.db` (عناوين وإحصائيات بس، مفيش نص محادثة).
+## License · الرخصة
 
-## ملاحظات
-
-- كل حاجة محلية: مفيش أي اتصال خارجي ولا CDN ولا خطوط من النت.
-- بروفايل نافذة التطبيق في `%LOCALAPPDATA%\OrcaDashboard\app-profile`.
-- سجل الخادم في `server.log` جنب `server.py`.
-- أي إعدادات اتظبطت في أوركا سابقًا متسجلة نسخها الاحتياطية في `Orca\backups\`.
-- فونتات الواجهة مش في الريبو بقصد، والواجهة بترجع لفونتات النظام.
+[MIT License](LICENSE) · See [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md) for bundled open-source font and library notices.

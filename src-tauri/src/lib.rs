@@ -1,0 +1,564 @@
+mod hex_dictation;
+mod limits;
+mod orca_control;
+mod orca_rpc;
+mod paths;
+mod prefs;
+mod rooms;
+mod sessions;
+mod sqlite_win;
+
+use crate::orca_rpc::CREATE_NO_WINDOW;
+use crate::prefs::UserPrefs;
+use crate::rooms::ParticipantSpec;
+use serde_json::{json, Value};
+use std::collections::HashSet;
+use std::os::windows::process::CommandExt;
+use std::process::{Command, Stdio};
+use std::time::Duration;
+use tauri::menu::{Menu, MenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::{AppHandle, Manager, WindowEvent};
+use tauri_plugin_notification::NotificationExt;
+
+// ---------------------------------------------------------------------------
+// Tauri Async Commands (all blocking I/O offloaded to blocking pool)
+// ---------------------------------------------------------------------------
+
+#[tauri::command]
+async fn get_app_state(force: Option<bool>) -> Result<Value, String> {
+    let f = force.unwrap_or(false);
+    tokio::task::spawn_blocking(move || sessions::build_app_state(f))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn get_sessions(force: Option<bool>) -> Result<Value, String> {
+    let f = force.unwrap_or(false);
+    tokio::task::spawn_blocking(move || sessions::get_all_sessions(f))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn get_session_detail(id: String) -> Result<Value, String> {
+    tokio::task::spawn_blocking(move || {
+        if id.starts_with("room:") {
+            rooms::get_room_detail(&id)
+        } else if id.starts_with("orca:") {
+            let sid = sessions::parse_orca_session_id(&id)?;
+            sessions::build_orca_detail(&sid)
+        } else {
+            sessions::build_archive_detail(&id)
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn get_agent_models(agent: String, force: Option<bool>) -> Result<Value, String> {
+    let f = force.unwrap_or(false);
+    tokio::task::spawn_blocking(move || sessions::get_agent_models(&agent, f))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn launch_session(
+    agent: String,
+    workspace: Option<String>,
+    prompt: String,
+    model: Option<String>,
+    effort: Option<String>,
+) -> Result<Value, String> {
+    tokio::task::spawn_blocking(move || {
+        sessions::launch_orca_session(
+            &agent,
+            workspace.as_deref(),
+            &prompt,
+            model.as_deref(),
+            effort.as_deref(),
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn send_message(
+    id: String,
+    text: String,
+    agent: Option<String>,
+    model: Option<String>,
+    effort: Option<String>,
+) -> Result<Value, String> {
+    tokio::task::spawn_blocking(move || {
+        sessions::send_orca_message(
+            &id,
+            &text,
+            agent.as_deref(),
+            model.as_deref(),
+            effort.as_deref(),
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn create_room(
+    participants: Vec<ParticipantSpec>,
+    workspace: Option<String>,
+    prompt: String,
+) -> Result<Value, String> {
+    tokio::task::spawn_blocking(move || rooms::create_room(participants, workspace, prompt))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn send_room_message(
+    room_id: String,
+    text: String,
+    target_agents: Option<Vec<String>>,
+) -> Result<Value, String> {
+    tokio::task::spawn_blocking(move || rooms::send_room_message(&room_id, text, target_agents))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn update_room_participant(
+    room_id: String,
+    action: String,
+    agent: String,
+    model: Option<String>,
+    effort: Option<String>,
+    active: Option<bool>,
+) -> Result<Value, String> {
+    tokio::task::spawn_blocking(move || {
+        rooms::update_room_participants(&room_id, &action, &agent, model, effort, active)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn promote_to_room(
+    orca_id: String,
+    agent: String,
+    model: Option<String>,
+    effort: Option<String>,
+) -> Result<Value, String> {
+    tokio::task::spawn_blocking(move || {
+        rooms::promote_session_to_room(&orca_id, ParticipantSpec { agent, model, effort })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn cancel_chat(id: String) -> Result<Value, String> {
+    tokio::task::spawn_blocking(move || {
+        if id.starts_with("room:") {
+            rooms::cancel_room(&id)
+        } else {
+            let sid = sessions::parse_orca_session_id(&id)?;
+            orca_rpc::cancel_session(&sid)?;
+            Ok(json!({ "ok": true }))
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn rename_chat(id: String, title: String) -> Result<Value, String> {
+    tokio::task::spawn_blocking(move || {
+        if id.starts_with("room:") {
+            rooms::rename_room(&id, &title)
+        } else {
+            let sid = sessions::parse_orca_session_id(&id)?;
+            orca_rpc::rename_session(&sid, &title)?;
+            Ok(json!({ "ok": true }))
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn delete_room(room_id: String) -> Result<Value, String> {
+    tokio::task::spawn_blocking(move || rooms::delete_room(&room_id))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn reveal_in_orca(id: String) -> Result<Value, String> {
+    tokio::task::spawn_blocking(move || {
+        let sid = if id.starts_with("orca:") {
+            sessions::parse_orca_session_id(&id)?
+        } else {
+            id
+        };
+        orca_rpc::reveal_session(&sid)?;
+        Ok(json!({ "ok": true }))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn respond_approval(
+    session_id: String,
+    item_id: String,
+    revision: i64,
+    option_id: String,
+) -> Result<Value, String> {
+    tokio::task::spawn_blocking(move || {
+        orca_rpc::respond_to_approval(&session_id, &item_id, revision, &option_id)?;
+        Ok(json!({ "ok": true }))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn respond_question(
+    session_id: String,
+    item_id: String,
+    revision: i64,
+    option_id: Option<String>,
+    answers: Option<Value>,
+    feedback: Option<String>,
+) -> Result<Value, String> {
+    tokio::task::spawn_blocking(move || {
+        orca_rpc::respond_to_question(
+            &session_id,
+            &item_id,
+            revision,
+            option_id.as_deref(),
+            answers,
+            feedback.as_deref(),
+        )?;
+        Ok(json!({ "ok": true }))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn start_orca(mode: Option<String>) -> Result<Value, String> {
+    let m = mode.unwrap_or_else(|| prefs::get_prefs().orca_preferred_mode);
+    tokio::task::spawn_blocking(move || orca_control::start_orca(&m))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn stop_orca() -> Result<Value, String> {
+    tokio::task::spawn_blocking(orca_control::stop_orca)
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn repair_and_optimize_orca(
+    repair_paths: bool,
+    apply_low_ram: bool,
+) -> Result<Value, String> {
+    tokio::task::spawn_blocking(move || {
+        orca_control::patch_orca_settings(repair_paths, apply_low_ram)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn save_prefs(app: AppHandle, next: UserPrefs) -> Result<UserPrefs, String> {
+    let saved = tokio::task::spawn_blocking(move || prefs::save_prefs(next))
+        .await
+        .map_err(|e| e.to_string())??;
+    if let Some(win) = app.get_webview_window("main") {
+        let theme = if saved.theme == "light" {
+            tauri::Theme::Light
+        } else {
+            tauri::Theme::Dark
+        };
+        let _ = win.set_theme(Some(theme));
+    }
+    Ok(saved)
+}
+
+#[tauri::command]
+async fn hex_status() -> Result<Value, String> {
+    tokio::task::spawn_blocking(hex_dictation::get_status)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn hex_start(app: AppHandle) -> Result<Value, String> {
+    tokio::task::spawn_blocking(move || hex_dictation::start_dictation(app))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn hex_stop() -> Result<Value, String> {
+    tokio::task::spawn_blocking(hex_dictation::finish_dictation)
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn hex_cancel() -> Result<Value, String> {
+    tokio::task::spawn_blocking(hex_dictation::cancel_dictation)
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn get_home_path() -> String {
+    paths::home_dir().to_string_lossy().to_string()
+}
+
+/// Opens Windows' native folder picker dialog without requiring extra crates.
+#[tauri::command]
+async fn pick_folder(initial: Option<String>) -> Result<Option<String>, String> {
+    tokio::task::spawn_blocking(move || {
+        let init_dir = initial
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(paths::expand_workspace_path)
+            .filter(|p| p.is_dir())
+            .unwrap_or_else(paths::home_dir);
+        let init_esc = init_dir
+            .to_string_lossy()
+            .replace('\'', "''");
+        let ps = format!(
+            r#"
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+Add-Type -AssemblyName System.Windows.Forms
+$dlg = New-Object System.Windows.Forms.FolderBrowserDialog
+$dlg.UseDescriptionForTitle = $true
+$dlg.Description = 'Select workspace folder'
+$dlg.SelectedPath = '{init_esc}'
+$dlg.ShowNewFolderButton = $true
+$owner = New-Object System.Windows.Forms.Form
+$owner.TopMost = $true
+$res = $dlg.ShowDialog($owner)
+$owner.Dispose()
+if ($res -eq [System.Windows.Forms.DialogResult]::OK) {{
+    Write-Output $dlg.SelectedPath
+}}
+"#
+        );
+        let output = Command::new("powershell.exe")
+            .args(["-NoProfile", "-STA", "-Command", &ps])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .map_err(|e| e.to_string())?;
+        let chosen = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        if chosen.is_empty() {
+            Ok(None)
+        } else {
+            prefs::remember_workspace(&chosen);
+            Ok(Some(chosen))
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+// ---------------------------------------------------------------------------
+// Background Watcher for Pending Approvals (Native Windows Notifications)
+// ---------------------------------------------------------------------------
+
+fn spawn_approval_watcher(app: AppHandle) {
+    std::thread::spawn(move || {
+        let mut notified: HashSet<String> = HashSet::new();
+        loop {
+            std::thread::sleep(Duration::from_secs(7));
+            let p = prefs::get_prefs();
+            if !p.notifications {
+                continue;
+            }
+            if !paths::orca_runtime_json().is_file() {
+                continue;
+            }
+            let prompts = sessions::scan_all_pending_prompts();
+            let active_keys: HashSet<String> = prompts
+                .iter()
+                .filter_map(|pr| {
+                    let sid = pr.get("sessionId").and_then(|v| v.as_str())?;
+                    let iid = pr.get("itemId").and_then(|v| v.as_str())?;
+                    Some(format!("{sid}:{iid}"))
+                })
+                .collect();
+            notified.retain(|k| active_keys.contains(k));
+
+            let win_focused = app
+                .get_webview_window("main")
+                .and_then(|w| w.is_focused().ok())
+                .unwrap_or(false);
+
+            for pr in &prompts {
+                let Some(sid) = pr.get("sessionId").and_then(|v| v.as_str()) else {
+                    continue;
+                };
+                let Some(iid) = pr.get("itemId").and_then(|v| v.as_str()) else {
+                    continue;
+                };
+                let key = format!("{sid}:{iid}");
+                if notified.insert(key) && !win_focused {
+                    let agent = pr
+                        .get("agentName")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("Agent");
+                    let title_txt = pr
+                        .get("title")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("Action needed");
+                    let (n_title, n_body) = if p.lang == "ar" {
+                        (
+                            format!("{agent} مستني إذنك"),
+                            title_txt.to_string(),
+                        )
+                    } else {
+                        (
+                            format!("{agent} needs approval"),
+                            title_txt.to_string(),
+                        )
+                    };
+                    let _ = app
+                        .notification()
+                        .builder()
+                        .title(n_title)
+                        .body(n_body)
+                        .show();
+                }
+            }
+        }
+    });
+}
+
+fn show_main_window(app: &AppHandle) {
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.unminimize();
+        let _ = win.show();
+        let _ = win.set_focus();
+    }
+}
+
+pub fn run() {
+    tauri::Builder::default()
+        .plugin(tauri_plugin_notification::init())
+        .plugin(tauri_plugin_window_state::Builder::default().build())
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            show_main_window(app);
+        }))
+        .setup(|app| {
+            let show_i = MenuItem::with_id(app, "show", "Open Orca Control", true, None::<&str>)?;
+            let headless_i =
+                MenuItem::with_id(app, "start_headless", "Start Orca (Low RAM)", true, None::<&str>)?;
+            let desktop_i =
+                MenuItem::with_id(app, "start_desktop", "Open Orca Desktop", true, None::<&str>)?;
+            let quit_i = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
+            let menu = Menu::with_items(app, &[&show_i, &headless_i, &desktop_i, &quit_i])?;
+
+            let mut tray_builder = TrayIconBuilder::new()
+                .menu(&menu)
+                .tooltip("Orca Control")
+                .show_menu_on_left_click(false)
+                .on_menu_event(|app, event| match event.id.as_ref() {
+                    "show" => show_main_window(app),
+                    "start_headless" => {
+                        std::thread::spawn(|| {
+                            let _ = orca_control::start_orca("headless");
+                        });
+                    }
+                    "start_desktop" => {
+                        std::thread::spawn(|| {
+                            let _ = orca_control::start_orca("desktop");
+                        });
+                    }
+                    "quit" => {
+                        let _ = hex_dictation::cancel_dictation();
+                        app.exit(0);
+                    }
+                    _ => {}
+                })
+                .on_tray_icon_event(|tray, event| {
+                    if let TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        button_state: MouseButtonState::Up,
+                        ..
+                    } = event
+                    {
+                        show_main_window(tray.app_handle());
+                    }
+                });
+
+            if let Some(icon) = app.default_window_icon() {
+                tray_builder = tray_builder.icon(icon.clone());
+            }
+            let _ = tray_builder.build(app)?;
+
+            if let Some(win) = app.get_webview_window("main") {
+                let p = prefs::get_prefs();
+                let theme = if p.theme == "light" {
+                    tauri::Theme::Light
+                } else {
+                    tauri::Theme::Dark
+                };
+                let _ = win.set_theme(Some(theme));
+            }
+            spawn_approval_watcher(app.handle().clone());
+            Ok(())
+        })
+        .on_window_event(|window, event| {
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                if prefs::get_prefs().minimize_to_tray {
+                    api.prevent_close();
+                    let _ = window.hide();
+                }
+            }
+        })
+        .invoke_handler(tauri::generate_handler![
+            get_app_state,
+            get_sessions,
+            get_session_detail,
+            get_agent_models,
+            launch_session,
+            send_message,
+            create_room,
+            send_room_message,
+            update_room_participant,
+            promote_to_room,
+            cancel_chat,
+            rename_chat,
+            delete_room,
+            reveal_in_orca,
+            respond_approval,
+            respond_question,
+            start_orca,
+            stop_orca,
+            repair_and_optimize_orca,
+            save_prefs,
+            hex_status,
+            hex_start,
+            hex_stop,
+            hex_cancel,
+            get_home_path,
+            pick_folder,
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running Orca Control");
+}
