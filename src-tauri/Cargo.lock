@@ -2359,8 +2359,10 @@ checksum = "04744f49eae99ab78e0d5c0b603ab218f515ea8cfe5a456d7629ad883a3b6e7d"
 name = "orca-control"
 version = "1.0.0"
 dependencies = [
+ "base64 0.22.1",
  "chrono",
  "dirs",
+ "flate2",
  "hex",
  "parking_lot",
  "percent-encoding",

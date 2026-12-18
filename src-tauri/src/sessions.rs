@@ -3,6 +3,9 @@ use crate::orca_control::{get_accounts, get_installed_agents, get_status};
 use crate::orca_rpc::{self, cache_get_or_load, now_ms, truncate_clean};
 use crate::paths;
 use crate::sqlite_win::{SqlParam, SqliteConn};
+use base64::Engine as _;
+use flate2::read::GzDecoder;
+use parking_lot::Mutex;
 use regex::Regex;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -14,20 +17,46 @@ use std::sync::OnceLock;
 use std::time::{Duration, UNIX_EPOCH};
 
 // ---------------------------------------------------------------------------
-// Agent Model Catalogs (Models + Efforts per Agent, incl. OpenCode enrichment)
+// Agent Model Catalogs (Models + Efforts per Agent, incl. OpenCode dynamic sync)
 // ---------------------------------------------------------------------------
 
 struct OpenCodeConfigMeta {
     default_model: Option<String>,
-    custom_providers: Vec<String>,
+    custom_providers: HashMap<String, String>,
     reasoning_models: HashSet<String>,
+    explicit_variants: HashMap<String, Vec<String>>,
 }
+
+#[derive(Clone, Default)]
+struct OpenCodeCatalogEntry {
+    name: Option<String>,
+    variants: Vec<String>,
+}
+
+#[derive(Default)]
+struct OpenCodeDesktopState {
+    visibility: HashMap<String, String>,
+    favorites: HashSet<String>,
+    recent_rank: HashMap<String, usize>,
+    saved_variants: HashMap<String, String>,
+    launch_models: HashMap<String, OpenCodeCatalogEntry>,
+    provider_names: HashMap<String, String>,
+}
+
+#[derive(Clone, Default)]
+struct OpenCodeModelsDevCatalog {
+    models: HashMap<String, OpenCodeCatalogEntry>,
+    provider_names: HashMap<String, String>,
+}
+
+static MODELS_DEV_CACHE: OnceLock<Mutex<Option<(i64, OpenCodeModelsDevCatalog)>>> = OnceLock::new();
 
 fn read_opencode_config_meta() -> OpenCodeConfigMeta {
     let mut meta = OpenCodeConfigMeta {
         default_model: None,
-        custom_providers: Vec::new(),
+        custom_providers: HashMap::new(),
         reasoning_models: HashSet::new(),
+        explicit_variants: HashMap::new(),
     };
     let path = paths::home_dir()
         .join(".config")
@@ -50,17 +79,334 @@ fn read_opencode_config_meta() -> OpenCodeConfigMeta {
     }
     if let Some(provs) = val.get("provider").and_then(|v| v.as_object()) {
         for (prov_id, prov_val) in provs {
-            meta.custom_providers.push(prov_id.clone());
+            let pname = prov_val
+                .get("name")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or(prov_id)
+                .to_string();
+            meta.custom_providers.insert(prov_id.clone(), pname);
             if let Some(models) = prov_val.get("models").and_then(|v| v.as_object()) {
                 for (mid, mval) in models {
+                    let full_id = format!("{prov_id}/{mid}");
                     if mval.get("reasoning").and_then(|v| v.as_bool()) == Some(true) {
-                        meta.reasoning_models.insert(format!("{prov_id}/{mid}"));
+                        meta.reasoning_models.insert(full_id.clone());
+                    }
+                    if let Some(vars) = mval.get("variants").and_then(|v| v.as_object()) {
+                        let list: Vec<String> = vars.keys().cloned().collect();
+                        if !list.is_empty() {
+                            meta.explicit_variants.insert(full_id, list);
+                        }
                     }
                 }
             }
         }
     }
     meta
+}
+
+/// Reads OpenCode Desktop's live model visibility, favorites, recent order, saved effort variants,
+/// and cached launch catalog directly from `%APPDATA%\rune-opencode.*\opencode.sqlite` (read-only).
+fn read_opencode_desktop_state() -> OpenCodeDesktopState {
+    let mut state = OpenCodeDesktopState::default();
+    let Some(db_path) = paths::opencode_desktop_state_db() else {
+        return state;
+    };
+    let Ok(con) = SqliteConn::open_readonly(&db_path) else {
+        return state;
+    };
+
+    // 1. Live user model visibility, favorites, recents, and per-model saved reasoning variant
+    if let Ok(rows) = con.query(
+        "select value from state where key = 'model' order by updated_at desc limit 1",
+        &[],
+    ) {
+        if let Some(raw) = rows.first().and_then(|r| r.first()).and_then(|v| v.as_str()) {
+            if let Ok(val) = serde_json::from_str::<Value>(raw) {
+                if let Some(arr) = val.get("user").and_then(|v| v.as_array()) {
+                    for entry in arr {
+                        let Some(pid) = entry.get("providerID").and_then(|v| v.as_str()) else {
+                            continue;
+                        };
+                        let Some(mid) = entry.get("modelID").and_then(|v| v.as_str()) else {
+                            continue;
+                        };
+                        let Some(vis) = entry.get("visibility").and_then(|v| v.as_str()) else {
+                            continue;
+                        };
+                        state
+                            .visibility
+                            .insert(format!("{pid}/{mid}"), vis.to_ascii_lowercase());
+                    }
+                }
+                if let Some(arr) = val.get("favorite").and_then(|v| v.as_array()) {
+                    for entry in arr {
+                        if let (Some(pid), Some(mid)) = (
+                            entry.get("providerID").and_then(|v| v.as_str()),
+                            entry.get("modelID").and_then(|v| v.as_str()),
+                        ) {
+                            state.favorites.insert(format!("{pid}/{mid}"));
+                        }
+                    }
+                }
+                if let Some(arr) = val.get("recent").and_then(|v| v.as_array()) {
+                    for (idx, entry) in arr.iter().enumerate() {
+                        if let (Some(pid), Some(mid)) = (
+                            entry.get("providerID").and_then(|v| v.as_str()),
+                            entry.get("modelID").and_then(|v| v.as_str()),
+                        ) {
+                            state.recent_rank.entry(format!("{pid}/{mid}")).or_insert(idx);
+                        }
+                    }
+                }
+                if let Some(vars) = val.get("variant").and_then(|v| v.as_object()) {
+                    for (k, v) in vars {
+                        if let Some(s) = v.as_str().filter(|s| !s.is_empty()) {
+                            state.saved_variants.insert(k.clone(), s.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Launch catalog (exact model names, exact variants, and provider display names)
+    if let Ok(rows) = con.query(
+        "select value from state where key = 'rune.launch.catalog' order by updated_at desc limit 1",
+        &[],
+    ) {
+        if let Some(raw) = rows.first().and_then(|r| r.first()).and_then(|v| v.as_str()) {
+            if let Ok(val) = serde_json::from_str::<Value>(raw) {
+                if let Some(provs) = val.get("providers").and_then(|v| v.as_array()) {
+                    for p in provs {
+                        if let (Some(pid), Some(pname)) = (
+                            p.get("id").and_then(|v| v.as_str()),
+                            p.get("name").and_then(|v| v.as_str()),
+                        ) {
+                            let clean = clean_provider_name(pname);
+                            if !clean.is_empty() {
+                                state.provider_names.insert(pid.to_string(), clean);
+                            }
+                        }
+                    }
+                }
+                if let Some(models) = val.get("models").and_then(|v| v.as_array()) {
+                    for m in models {
+                        let Some(pid) = m.get("providerID").and_then(|v| v.as_str()) else {
+                            continue;
+                        };
+                        let Some(mid) = m.get("id").and_then(|v| v.as_str()) else {
+                            continue;
+                        };
+                        let name = m
+                            .get("name")
+                            .and_then(|v| v.as_str())
+                            .filter(|s| !s.is_empty())
+                            .map(|s| s.to_string());
+                        let variants = m
+                            .get("variants")
+                            .and_then(|v| v.as_array())
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(|x| x.get("id").and_then(|v| v.as_str()))
+                                    .filter(|s| !s.is_empty())
+                                    .map(|s| s.to_string())
+                                    .collect::<Vec<_>>()
+                            })
+                            .unwrap_or_default();
+                        state
+                            .launch_models
+                            .insert(format!("{pid}/{mid}"), OpenCodeCatalogEntry { name, variants });
+                    }
+                }
+            }
+        }
+    }
+
+    state
+}
+
+/// Reads OpenCode's local `models-dev` catalog from `~/.local/share/opencode/opencode.db` (read-only),
+/// cached in memory by its `updatedAt` timestamp, providing exact display names and reasoning variants
+/// across all providers dynamically.
+fn read_opencode_models_dev_catalog() -> OpenCodeModelsDevCatalog {
+    let db_path = paths::opencode_db();
+    let Ok(con) = SqliteConn::open_readonly(&db_path) else {
+        return OpenCodeModelsDevCatalog::default();
+    };
+
+    let updated_at = con
+        .query(
+            "select value from kv where key = 'models-dev:v9:catalog:meta' limit 1",
+            &[],
+        )
+        .ok()
+        .and_then(|rows| rows.first().and_then(|r| r.first()).and_then(|v| v.as_str()).map(|s| s.to_string()))
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .and_then(|v| v.get("updatedAt").and_then(|x| x.as_i64()))
+        .unwrap_or(0);
+
+    let cache = MODELS_DEV_CACHE.get_or_init(|| Mutex::new(None));
+    if updated_at > 0 {
+        let guard = cache.lock();
+        if let Some((cached_at, ref cat)) = *guard {
+            if cached_at == updated_at {
+                return cat.clone();
+            }
+        }
+    }
+
+    let Ok(rows) = con.query(
+        "select value from kv where key like 'models-dev:%:catalog' order by key desc limit 1",
+        &[],
+    ) else {
+        return OpenCodeModelsDevCatalog::default();
+    };
+    let Some(raw) = rows.first().and_then(|r| r.first()).and_then(|v| v.as_str()) else {
+        return OpenCodeModelsDevCatalog::default();
+    };
+    let Ok(top) = serde_json::from_str::<Value>(raw) else {
+        return OpenCodeModelsDevCatalog::default();
+    };
+    let Some(b64) = top.get("base").and_then(|v| v.as_str()) else {
+        return OpenCodeModelsDevCatalog::default();
+    };
+    let Ok(compressed) = base64::engine::general_purpose::STANDARD.decode(b64) else {
+        return OpenCodeModelsDevCatalog::default();
+    };
+    let mut decoder = GzDecoder::new(&compressed[..]);
+    let mut decompressed = String::new();
+    if decoder.read_to_string(&mut decompressed).is_err() {
+        return OpenCodeModelsDevCatalog::default();
+    }
+    let Ok(providers) = serde_json::from_str::<Vec<Value>>(&decompressed) else {
+        return OpenCodeModelsDevCatalog::default();
+    };
+
+    let mut out = OpenCodeModelsDevCatalog::default();
+    for prov in providers {
+        let Some(info) = prov.get("info") else {
+            continue;
+        };
+        let Some(pid) = info.get("id").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        if let Some(pname) = info.get("name").and_then(|v| v.as_str()) {
+            let clean = clean_provider_name(pname);
+            if !clean.is_empty() {
+                out.provider_names.insert(pid.to_string(), clean);
+            }
+        }
+        if let Some(models) = prov.get("models").and_then(|v| v.as_array()) {
+            for m in models {
+                let Some(mid) = m
+                    .get("id")
+                    .or_else(|| m.get("modelID"))
+                    .and_then(|v| v.as_str())
+                else {
+                    continue;
+                };
+                let name = m
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_string());
+                let variants = m
+                    .get("variants")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|x| x.get("id").and_then(|v| v.as_str()))
+                            .filter(|s| !s.is_empty())
+                            .map(|s| s.to_string())
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default();
+                out.models
+                    .insert(format!("{pid}/{mid}"), OpenCodeCatalogEntry { name, variants });
+            }
+        }
+    }
+
+    let stamp = top
+        .get("updatedAt")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(updated_at);
+    if stamp > 0 {
+        *cache.lock() = Some((stamp, out.clone()));
+    }
+    out
+}
+
+fn clean_provider_name(raw: &str) -> String {
+    let trimmed = raw.trim();
+    trimmed
+        .strip_suffix(" API")
+        .unwrap_or(trimmed)
+        .trim()
+        .to_string()
+}
+
+fn format_effort_label(val: &str) -> String {
+    match val.to_ascii_lowercase().as_str() {
+        "none" => "None".to_string(),
+        "minimal" => "Minimal".to_string(),
+        "low" => "Low".to_string(),
+        "medium" => "Medium".to_string(),
+        "high" => "High".to_string(),
+        "xhigh" => "XHigh".to_string(),
+        "max" => "Max".to_string(),
+        other => {
+            let mut chars = other.chars();
+            match chars.next() {
+                Some(first) => format!("{}{}", first.to_ascii_uppercase(), chars.as_str()),
+                None => String::new(),
+            }
+        }
+    }
+}
+
+fn variants_to_efforts(variants: &[String]) -> Vec<Value> {
+    variants
+        .iter()
+        .filter(|v| !v.is_empty() && v.as_str() != "default")
+        .map(|v| json!({ "value": v, "label": format_effort_label(v) }))
+        .collect()
+}
+
+/// Filters live OpenCode models using OpenCode Desktop's own live visibility map.
+/// - If any live model is explicitly marked `"show"` or favorited in OpenCode, ONLY those models are shown.
+/// - Otherwise (e.g., fresh installs where a user only hid models), all non-`"hide"` models are shown.
+/// - If no OpenCode visibility database exists, all live models pass through unchanged.
+fn filter_opencode_models<'a>(models: &'a [Value], state: &OpenCodeDesktopState) -> Vec<&'a Value> {
+    if state.visibility.is_empty() && state.favorites.is_empty() {
+        return models.iter().collect();
+    }
+
+    let explicit_shown: Vec<&Value> = models
+        .iter()
+        .filter(|m| {
+            let Some(id) = m.get("id").and_then(|v| v.as_str()) else {
+                return false;
+            };
+            state.visibility.get(id).map(String::as_str) == Some("show")
+                || state.favorites.contains(id)
+        })
+        .collect();
+
+    if !explicit_shown.is_empty() {
+        return explicit_shown;
+    }
+
+    models
+        .iter()
+        .filter(|m| {
+            let Some(id) = m.get("id").and_then(|v| v.as_str()) else {
+                return false;
+            };
+            state.visibility.get(id).map(String::as_str) != Some("hide")
+        })
+        .collect()
 }
 
 fn opencode_cli_models_fallback() -> Vec<Value> {
@@ -109,57 +455,62 @@ fn standard_opencode_efforts() -> Vec<Value> {
 }
 
 pub fn get_agent_models(agent_id: &str, force: bool) -> Value {
-    let key = format!("models:{agent_id}");
+    let raw_key = format!("models_raw:{agent_id}");
+    let mut raw_models: Vec<Value> = Vec::new();
+
     if !force {
-        let cached = cache_get_or_load(&key, Duration::from_secs(180), false, || Value::Null);
-        if cached
-            .get("models")
-            .and_then(|v| v.as_array())
-            .map(|a| !a.is_empty())
-            .unwrap_or(false)
-        {
-            return cached;
+        let cached = cache_get_or_load(&raw_key, Duration::from_secs(180), false, || Value::Null);
+        if let Some(arr) = cached.as_array() {
+            if !arr.is_empty() {
+                raw_models = arr.clone();
+            }
         }
     }
 
-    let mut raw_models: Vec<Value> = Vec::new();
-    // Primary: Orca runtime RPC `agentSession.modelCatalog` (18s timeout for cold ACP session discovery)
-    if let Ok(res) =
-        orca_rpc::runtime_rpc("agentSession.modelCatalog", json!({ "agent": agent_id }), 18_000)
-    {
-        if let Some(models) = res.get("models").and_then(|v| v.as_array()) {
-            raw_models = models.clone();
-        }
-    }
-    // Fallback 1: `orca agent models --agent <id> --json`
     if raw_models.is_empty() {
-        if let Ok(res) = orca_rpc::run_orca_json(
-            &[
-                "agent".into(),
-                "models".into(),
-                "--agent".into(),
-                agent_id.to_string(),
-                "--json".into(),
-            ],
-            14,
-        )
-        .and_then(orca_rpc::unwrap_cli_result)
-        {
+        // Primary: Orca runtime RPC `agentSession.modelCatalog` (18s timeout for cold ACP session discovery)
+        if let Ok(res) = orca_rpc::runtime_rpc(
+            "agentSession.modelCatalog",
+            json!({ "agent": agent_id }),
+            18_000,
+        ) {
             if let Some(models) = res.get("models").and_then(|v| v.as_array()) {
                 raw_models = models.clone();
             }
         }
-    }
-    // Fallback 2 (for OpenCode): direct `opencode-cli.exe models`
-    if raw_models.is_empty() && (agent_id == "opencode2" || agent_id == "opencode") {
-        raw_models = opencode_cli_models_fallback();
+        // Fallback 1: `orca agent models --agent <id> --json`
+        if raw_models.is_empty() {
+            if let Ok(res) = orca_rpc::run_orca_json(
+                &[
+                    "agent".into(),
+                    "models".into(),
+                    "--agent".into(),
+                    agent_id.to_string(),
+                    "--json".into(),
+                ],
+                14,
+            )
+            .and_then(orca_rpc::unwrap_cli_result)
+            {
+                if let Some(models) = res.get("models").and_then(|v| v.as_array()) {
+                    raw_models = models.clone();
+                }
+            }
+        }
+        // Fallback 2 (for OpenCode): direct `opencode-cli.exe models`
+        if raw_models.is_empty() && (agent_id == "opencode2" || agent_id == "opencode") {
+            raw_models = opencode_cli_models_fallback();
+        }
+
+        if !raw_models.is_empty() {
+            let _ = cache_get_or_load(&raw_key, Duration::from_secs(180), true, || {
+                Value::Array(raw_models.clone())
+            });
+        }
     }
 
-    let normalized = normalize_model_list(agent_id, &raw_models);
-    if !raw_models.is_empty() {
-        let _ = cache_get_or_load(&key, Duration::from_secs(180), true, || normalized.clone());
-    }
-    normalized
+    // Always normalize live so OpenCode visibility toggles in `opencode.sqlite` reflect immediately!
+    normalize_model_list(agent_id, &raw_models)
 }
 
 fn normalize_model_list(agent_id: &str, models: &[Value]) -> Value {
@@ -169,9 +520,25 @@ fn normalize_model_list(agent_id: &str, models: &[Value]) -> Value {
     } else {
         None
     };
+    let oc_desktop = if is_opencode {
+        Some(read_opencode_desktop_state())
+    } else {
+        None
+    };
+    let models_dev = if is_opencode {
+        Some(read_opencode_models_dev_catalog())
+    } else {
+        None
+    };
+
+    let selected_models: Vec<&Value> = if let Some(ref desk) = oc_desktop {
+        filter_opencode_models(models, desk)
+    } else {
+        models.iter().collect()
+    };
 
     let mut out = Vec::new();
-    for m in models {
+    for m in selected_models {
         let Some(id) = m.get("id").and_then(|v| v.as_str()) else {
             continue;
         };
@@ -192,10 +559,13 @@ fn normalize_model_list(agent_id: &str, models: &[Value]) -> Value {
                 is_default = true;
             }
         }
-        let default_effort = m
+        let mut default_effort: Option<String> = m
             .get("defaultEffort")
             .or_else(|| m.get("declaredDefaultEffort"))
-            .and_then(|v| v.as_str());
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty() && *s != "default")
+            .map(|s| s.to_string());
+
         let mut efforts = Vec::new();
         if let Some(arr) = m.get("efforts").and_then(|v| v.as_array()) {
             for e in arr {
@@ -210,35 +580,84 @@ fn normalize_model_list(agent_id: &str, models: &[Value]) -> Value {
                 }
             }
         }
-        let efforts_known = m
-            .get("effortsKnown")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(true);
-        if is_opencode && efforts.is_empty() && !efforts_known {
-            let in_cfg = oc_meta
-                .as_ref()
-                .map(|cm| cm.reasoning_models.contains(id))
-                .unwrap_or(false);
-            if in_cfg || looks_like_reasoning_model(id) {
-                efforts = standard_opencode_efforts();
+
+        if is_opencode {
+            // 1. Apply exact real variants from OpenCode's own catalog when Orca didn't return them
+            if efforts.is_empty() {
+                if let Some(entry) = oc_desktop.as_ref().and_then(|d| d.launch_models.get(id)) {
+                    efforts = variants_to_efforts(&entry.variants);
+                } else if let Some(entry) = models_dev.as_ref().and_then(|c| c.models.get(id)) {
+                    efforts = variants_to_efforts(&entry.variants);
+                } else if let Some(vars) = oc_meta.as_ref().and_then(|cm| cm.explicit_variants.get(id))
+                {
+                    efforts = variants_to_efforts(vars);
+                } else {
+                    let efforts_known = m
+                        .get("effortsKnown")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(true);
+                    if !efforts_known {
+                        let in_cfg = oc_meta
+                            .as_ref()
+                            .map(|cm| cm.reasoning_models.contains(id))
+                            .unwrap_or(false);
+                        if in_cfg || looks_like_reasoning_model(id) {
+                            efforts = standard_opencode_efforts();
+                        }
+                    }
+                }
+            }
+
+            // 2. Apply the user's saved default variant from OpenCode (`model.variant[id]`)
+            if let Some(saved) = oc_desktop.as_ref().and_then(|d| d.saved_variants.get(id)) {
+                if default_effort.is_none() {
+                    default_effort = Some(saved.clone());
+                }
+                if !efforts.is_empty()
+                    && !efforts
+                        .iter()
+                        .any(|e| e.get("value").and_then(|v| v.as_str()) == Some(saved.as_str()))
+                {
+                    efforts.push(json!({
+                        "value": saved,
+                        "label": format_effort_label(saved),
+                    }));
+                }
             }
         }
 
         let (group, short_label) = if is_opencode {
-            if let Some((prov, rest)) = id.split_once('/') {
-                let g = match prov {
-                    "opencode" => "OpenCode",
-                    "openrouter" => "OpenRouter",
-                    "nvidia-work" => "Nvidia",
-                    "cloudflare" => "Cloudflare",
-                    "dahl" => "Dahl",
-                    "arena" => "Arena",
-                    other => other,
-                };
-                (Some(g.to_string()), rest.trim_start_matches('~').to_string())
-            } else {
-                (None, raw_label.to_string())
-            }
+            let group_name = id.split_once('/').map(|(prov, _)| {
+                oc_meta
+                    .as_ref()
+                    .and_then(|cm| cm.custom_providers.get(prov))
+                    .or_else(|| oc_desktop.as_ref().and_then(|d| d.provider_names.get(prov)))
+                    .or_else(|| models_dev.as_ref().and_then(|c| c.provider_names.get(prov)))
+                    .cloned()
+                    .unwrap_or_else(|| format_effort_label(prov))
+            });
+            let nice_name = oc_desktop
+                .as_ref()
+                .and_then(|d| d.launch_models.get(id))
+                .and_then(|e| e.name.clone())
+                .or_else(|| {
+                    models_dev
+                        .as_ref()
+                        .and_then(|c| c.models.get(id))
+                        .and_then(|e| e.name.clone())
+                })
+                .or_else(|| {
+                    raw_label
+                        .split_once(" / ")
+                        .map(|(_, rest)| rest.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                })
+                .unwrap_or_else(|| {
+                    id.split_once('/')
+                        .map(|(_, rest)| rest.trim_start_matches('~').to_string())
+                        .unwrap_or_else(|| raw_label.to_string())
+                });
+            (group_name, nice_name)
         } else {
             (None, raw_label.to_string())
         };
@@ -253,29 +672,27 @@ fn normalize_model_list(agent_id: &str, models: &[Value]) -> Value {
         }));
     }
 
-    // For OpenCode, float default + user's configured/free providers to the top before large catalog lists
+    // Order visible OpenCode models cleanly: default first, then OpenCode's recent order, then favorites, then label
     if is_opencode {
-        let custom_set: HashSet<String> = oc_meta
-            .as_ref()
-            .map(|m| m.custom_providers.iter().cloned().collect())
-            .unwrap_or_default();
         out.sort_by(|a, b| {
-            let rank = |v: &Value| -> (u8, String) {
+            let rank = |v: &Value| -> (u8, usize, String) {
                 let id = v.get("id").and_then(|s| s.as_str()).unwrap_or("");
+                let lbl = v.get("label").and_then(|s| s.as_str()).unwrap_or(id);
                 let def = v.get("isDefault").and_then(|x| x.as_bool()).unwrap_or(false);
-                let prov = id.split('/').next().unwrap_or("");
-                let tier = if def {
-                    0
-                } else if prov == "opencode" {
-                    1
-                } else if custom_set.contains(prov) {
-                    2
-                } else if id.starts_with("openrouter/~") {
-                    3
-                } else {
-                    4
-                };
-                (tier, id.to_ascii_lowercase())
+                if def {
+                    return (0, 0, lbl.to_ascii_lowercase());
+                }
+                if let Some(pos) = oc_desktop.as_ref().and_then(|d| d.recent_rank.get(id)) {
+                    return (1, *pos, lbl.to_ascii_lowercase());
+                }
+                if oc_desktop
+                    .as_ref()
+                    .map(|d| d.favorites.contains(id))
+                    .unwrap_or(false)
+                {
+                    return (2, 0, lbl.to_ascii_lowercase());
+                }
+                (3, usize::MAX, lbl.to_ascii_lowercase())
             };
             rank(a).cmp(&rank(b))
         });
@@ -1856,4 +2273,64 @@ pub fn build_app_state(force: bool) -> Value {
         "pendingPrompts": pending_prompts,
         "prefs": prefs,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn opencode_visibility_explicit_show_and_favorites() {
+        let models = vec![
+            json!({ "id": "opencode/model-a" }),
+            json!({ "id": "opencode/model-b" }),
+            json!({ "id": "openrouter/google/gemini" }),
+            json!({ "id": "opencode/unset-new" }),
+        ];
+        let mut state = OpenCodeDesktopState::default();
+        state.visibility.insert("opencode/model-a".into(), "show".into());
+        state.visibility.insert("openrouter/google/gemini".into(), "hide".into());
+        state.favorites.insert("opencode/model-b".into());
+
+        let kept: Vec<&str> = filter_opencode_models(&models, &state)
+            .into_iter()
+            .filter_map(|v| v.get("id").and_then(|s| s.as_str()))
+            .collect();
+        assert_eq!(kept, vec!["opencode/model-a", "opencode/model-b"]);
+    }
+
+    #[test]
+    fn opencode_visibility_hide_only_fallback() {
+        let models = vec![
+            json!({ "id": "opencode/model-a" }),
+            json!({ "id": "openrouter/hidden-one" }),
+        ];
+        let mut state = OpenCodeDesktopState::default();
+        state.visibility.insert("openrouter/hidden-one".into(), "hide".into());
+
+        let kept: Vec<&str> = filter_opencode_models(&models, &state)
+            .into_iter()
+            .filter_map(|v| v.get("id").and_then(|s| s.as_str()))
+            .collect();
+        assert_eq!(kept, vec!["opencode/model-a"]);
+    }
+
+    #[test]
+    fn opencode_visibility_empty_passthrough() {
+        let models = vec![
+            json!({ "id": "opencode/model-a" }),
+            json!({ "id": "openrouter/model-b" }),
+        ];
+        let state = OpenCodeDesktopState::default();
+        assert_eq!(filter_opencode_models(&models, &state).len(), 2);
+    }
+
+    #[test]
+    #[ignore]
+    fn live_opencode_models_diagnostic() {
+        let res = get_agent_models("opencode2", true);
+        println!("{}", serde_json::to_string_pretty(&res).unwrap());
+        let arr = res.get("models").and_then(|v| v.as_array()).unwrap();
+        assert!(!arr.is_empty());
+    }
 }

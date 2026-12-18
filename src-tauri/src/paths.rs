@@ -76,6 +76,36 @@ pub fn opencode_db() -> PathBuf {
         .join("opencode.db")
 }
 
+/// Locates OpenCode Desktop's live SQLite state database (`%APPDATA%\rune-opencode.*\opencode.sqlite`),
+/// preferring the stable channel and falling back to the most recently modified channel if present.
+pub fn opencode_desktop_state_db() -> Option<PathBuf> {
+    let roaming = roaming_app_data();
+    let stable = roaming.join("rune-opencode.stable").join("opencode.sqlite");
+    if stable.is_file() {
+        return Some(stable);
+    }
+    let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
+    if let Ok(entries) = std::fs::read_dir(&roaming) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            if !name.starts_with("rune-opencode") {
+                continue;
+            }
+            let candidate = entry.path().join("opencode.sqlite");
+            if candidate.is_file() {
+                let mt = candidate
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+                if best.as_ref().map_or(true, |(b, _)| mt > *b) {
+                    best = Some((mt, candidate));
+                }
+            }
+        }
+    }
+    best.map(|(_, p)| p)
+}
+
 pub fn antigravity_db() -> PathBuf {
     home_dir()
         .join(".gemini")

@@ -40,6 +40,7 @@ const S = {
   currentId: null,
   detail: null,
   modelCache: {}, // agentId -> { models: [...], supported }
+  modelCacheAt: {}, // agentId -> timestamp ms
   modelLoading: new Set(),
   // Direct Hex voice dictation state
   hex: { state: 'idle', targetId: null, startedAt: 0, timer: null, level: 0 }, // 'idle' | 'recording' | 'transcribing'
@@ -167,21 +168,29 @@ function agentMono(id) {
   return fallback[id] || String(id || 'AI').slice(0, 2).toUpperCase();
 }
 
-async function ensureModels(agentId) {
+function isDynamicModelAgent(agentId) {
+  return agentId === 'opencode2' || agentId === 'opencode';
+}
+
+async function ensureModels(agentId, force) {
   if (!agentId) return { models: [], supported: false };
-  if (S.modelCache[agentId] && S.modelCache[agentId].models && S.modelCache[agentId].models.length) {
-    return S.modelCache[agentId];
+  const cached = S.modelCache[agentId];
+  const age = Date.now() - (S.modelCacheAt[agentId] || 0);
+  const ttl = isDynamicModelAgent(agentId) ? 10000 : 180000;
+  if (!force && cached && cached.models && cached.models.length && age < ttl) {
+    return cached;
   }
-  if (S.modelLoading.has(agentId)) return null;
+  if (S.modelLoading.has(agentId)) return cached || null;
   S.modelLoading.add(agentId);
   try {
-    const res = await invoke('get_agent_models', { agent: agentId, force: false });
+    const res = await invoke('get_agent_models', { agent: agentId, force: !!force });
     if (res && res.models && res.models.length) {
       S.modelCache[agentId] = res;
+      S.modelCacheAt[agentId] = Date.now();
     }
     return res || { models: [], supported: false };
   } catch {
-    return { models: [], supported: false };
+    return cached || { models: [], supported: false };
   } finally {
     S.modelLoading.delete(agentId);
   }
@@ -198,7 +207,8 @@ function modelOptionsHtml(agentId, currentModel) {
   let html = `<option value="">${esc(defLabel)}</option>`;
   let found = !currentModel;
 
-  const hasGroups = models.some((m) => m.group);
+  const uniqueGroups = new Set(models.map((m) => m.group).filter(Boolean));
+  const hasGroups = uniqueGroups.size > 1;
   if (hasGroups) {
     const grouped = new Map();
     for (const m of models) {
@@ -228,17 +238,25 @@ function modelOptionsHtml(agentId, currentModel) {
   return html;
 }
 
-function effortOptionsFor(agentId, modelId) {
+function selectedModelObj(agentId, modelId) {
   const cat = S.modelCache[agentId];
   const models = (cat && cat.models) || [];
-  const chosen = models.find((m) => m.id === modelId) || models.find((m) => m.isDefault) || models[0];
+  return models.find((m) => m.id === modelId) || models.find((m) => m.isDefault) || models[0] || null;
+}
+
+function effortOptionsFor(agentId, modelId) {
+  const chosen = selectedModelObj(agentId, modelId);
   return (chosen && chosen.efforts) || [];
 }
 
 function effortOptionsHtml(agentId, modelId, currentEffort) {
-  const efforts = effortOptionsFor(agentId, modelId);
+  const chosen = selectedModelObj(agentId, modelId);
+  const efforts = (chosen && chosen.efforts) || [];
   if (!efforts.length) return '';
-  let html = `<option value="">${esc(t('effort'))}: ${esc(t('defaultModel'))}</option>`;
+  const defEff = chosen && chosen.defaultEffort;
+  const defMatch = defEff ? efforts.find((e) => e.value === defEff) : null;
+  const defSuffix = defMatch ? ` (${defMatch.label || defMatch.value})` : '';
+  let html = `<option value="">${esc(t('effort'))}: ${esc(t('defaultModel'))}${esc(defSuffix)}</option>`;
   for (const e of efforts) {
     const sel = currentEffort === e.value ? ' selected' : '';
     html += `<option value="${esc(e.value)}"${sel}>${esc(e.label || e.value)}</option>`;
@@ -520,13 +538,25 @@ async function renderNewChat(preserveFocus) {
   S.lastRenderedMsgSig = '';
   ensureDefaultSelectedAgent();
 
-  // Preload models for currently selected agents (deduped via S.modelLoading)
-  const needsLoad = S.selectedAgents.filter(
-    (sa) => !(S.modelCache[sa.agent] && S.modelCache[sa.agent].models && S.modelCache[sa.agent].models.length) && !S.modelLoading.has(sa.agent)
-  );
+  // Preload (or silently re-sync dynamic) models for currently selected agents
+  const now = Date.now();
+  const needsLoad = S.selectedAgents.filter((sa) => {
+    if (S.modelLoading.has(sa.agent)) return false;
+    const cached = S.modelCache[sa.agent];
+    if (!cached || !cached.models || !cached.models.length) return true;
+    if (isDynamicModelAgent(sa.agent) && now - (S.modelCacheAt[sa.agent] || 0) >= 10000) return true;
+    return false;
+  });
   if (needsLoad.length) {
+    const beforeSigs = new Map(
+      needsLoad.map((sa) => [sa.agent, (S.modelCache[sa.agent]?.models || []).map((m) => m.id).join(',')])
+    );
     Promise.all(needsLoad.map((sa) => ensureModels(sa.agent))).then(() => {
-      if (S.mode === 'new') renderNewChat(true);
+      if (S.mode !== 'new') return;
+      const changed = needsLoad.some(
+        (sa) => beforeSigs.get(sa.agent) !== (S.modelCache[sa.agent]?.models || []).map((m) => m.id).join(',')
+      );
+      if (changed) renderNewChat(true);
     });
   }
 
@@ -967,7 +997,8 @@ function updateComposerControls() {
       .map((a) => `<option value="${esc(a.id)}"${a.id === curA ? ' selected' : ''}${a.available ? '' : ' disabled'}>${esc(a.name)}</option>`)
       .join('');
     const effHtml = effortOptionsHtml(curA, S.selModel, S.selEffort);
-    const sig = `${curA}|${S.selModel}|${S.selEffort}|${(S.modelCache[curA]?.models || []).length}|${S.modelLoading.has(curA)}|${agents.length}|${S.lang}`;
+    const modelIdsSig = (S.modelCache[curA]?.models || []).map((m) => m.id).join(',');
+    const sig = `${curA}|${S.selModel}|${S.selEffort}|${modelIdsSig}|${S.modelLoading.has(curA)}|${agents.length}|${S.lang}`;
     if (left.dataset.sig !== sig) {
       left.dataset.sig = sig;
       left.innerHTML =
@@ -1574,8 +1605,18 @@ document.addEventListener('click', async (e) => {
     cancelHexDictation();
   } else if (act === 'refresh-all') {
     closePopover();
+    S.modelCache = {};
+    S.modelCacheAt = {};
     await Promise.all([refreshState(true), refreshSessions(true)]);
-    if (S.mode === 'chat') await refreshDetail();
+    if (S.mode === 'chat') {
+      if (S.detail && S.detail.live && !S.detail.isRoom) {
+        await ensureModels(S.selAgent || S.detail.agent, true);
+      }
+      await refreshDetail();
+    } else if (S.mode === 'new') {
+      await Promise.all(S.selectedAgents.map((sa) => ensureModels(sa.agent, true)));
+      renderNewChat(true);
+    }
   }
 });
 
@@ -1854,5 +1895,22 @@ async function boot() {
   }
   pollLoop();
 }
+
+// Auto-resync dynamic OpenCode model visibility when switching back to Orca Control
+window.addEventListener('focus', () => {
+  for (const key of ['opencode2', 'opencode']) {
+    if (S.modelCacheAt[key]) S.modelCacheAt[key] = 0;
+  }
+  if (S.mode === 'new' && S.selectedAgents.some((sa) => isDynamicModelAgent(sa.agent))) {
+    renderNewChat(true);
+  } else if (S.mode === 'chat' && S.detail && S.detail.live && !S.detail.isRoom) {
+    const curA = S.selAgent || S.detail.agent;
+    if (isDynamicModelAgent(curA)) {
+      ensureModels(curA, false).then(() => {
+        if (S.mode === 'chat') updateComposerControls();
+      });
+    }
+  }
+});
 
 boot();
