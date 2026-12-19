@@ -826,7 +826,12 @@ function renderChatDetail(forceScroll) {
   if (d.isRoom) {
     actions.push(`<button class="btn sm ghost" data-act="delete-room" title="${esc(t('deleteRoom'))}" type="button">${IC.trash}</button>`);
   }
-  $('#chatActions').innerHTML = actions.join('');
+  const actionsHtml = actions.join('');
+  const actionsEl = $('#chatActions');
+  if (actionsEl && actionsEl.dataset.html !== actionsHtml) {
+    actionsEl.innerHTML = actionsHtml;
+    actionsEl.dataset.html = actionsHtml;
+  }
 
   // Room participants strip
   const roomBar = $('#roomBar');
@@ -1122,17 +1127,41 @@ function closePopover() {
   $('#popoverBackdrop').classList.add('hidden');
 }
 
-function openPopover(anchorEl, html, kind, data) {
+function cloneRect(r) {
+  if (!r || (r.width === 0 && r.height === 0)) return null;
+  return { left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: r.width, height: r.height };
+}
+
+function resolveAnchorRect(anchorEl, kind, fallbackRect) {
+  if (anchorEl && anchorEl.isConnected) {
+    const r = cloneRect(anchorEl.getBoundingClientRect());
+    if (r) return r;
+  }
+  if (kind && kind !== 'limit' && kind !== 'room-agent') {
+    const live = document.querySelector(`[data-pop="${kind}"]`);
+    if (live && live.isConnected) {
+      const r = cloneRect(live.getBoundingClientRect());
+      if (r) return r;
+    }
+  }
+  if (S.popover && S.popover.kind === kind && S.popover.rect) {
+    return S.popover.rect;
+  }
+  return fallbackRect || null;
+}
+
+function openPopover(anchorEl, html, kind, data, fallbackRect) {
   const pop = $('#popover');
   const back = $('#popoverBackdrop');
-  S.popover = { kind, anchorEl, data };
+  const rect = resolveAnchorRect(anchorEl, kind, fallbackRect);
+  S.popover = { kind, anchorEl, data, rect };
   pop.innerHTML = html;
   pop.classList.remove('hidden');
   back.classList.remove('hidden');
 
-  const rect = anchorEl.getBoundingClientRect();
   const pw = pop.offsetWidth || 300;
   const ph = pop.offsetHeight || 220;
+  if (!rect) return;
   let left = S.lang === 'ar' ? rect.left : rect.right - pw;
   if (left + pw > window.innerWidth - 10) left = window.innerWidth - pw - 10;
   if (left < 10) left = 10;
@@ -1227,6 +1256,7 @@ function openSettingsPopover(anchorEl) {
 async function openAutoContinuePopover(anchorEl) {
   const d = S.detail;
   if (!d || !d.live || d.isRoom) return;
+  const initialRect = cloneRect(anchorEl?.getBoundingClientRect());
   const existing =
     d.autoContinue ||
     (d.sessionId && S.state && S.state.autoContinue ? S.state.autoContinue[d.sessionId] : null);
@@ -1293,7 +1323,7 @@ async function openAutoContinuePopover(anchorEl) {
           : '') +
       `</div>`;
 
-    openPopover(anchorEl, html, 'auto-continue');
+    openPopover(anchorEl, html, 'auto-continue', null, initialRect);
 
     $$('#acModeSeg [data-ac-mode]').forEach((btn) => {
       btn.addEventListener('click', async () => {
@@ -1373,6 +1403,7 @@ async function openAutoContinuePopover(anchorEl) {
 async function openAddAgentPopover(anchorEl) {
   const d = S.detail;
   if (!d || !d.live) return;
+  const initialRect = cloneRect(anchorEl?.getBoundingClientRect());
   const existing = new Set(d.isRoom ? (d.participants || []).map((p) => p.agent) : [d.agent]);
   const candidates = installedAgents().filter((a) => a.available && !existing.has(a.id));
   if (!candidates.length) { toast(t('unavailable'), true); return; }
@@ -1387,7 +1418,7 @@ async function openAddAgentPopover(anchorEl) {
       `<select class="sel" id="addAgModel">${modelOptionsHtml(agentId, modelId)}</select>` +
       (effHtml ? `<select class="sel" id="addAgEffort">${effHtml}</select>` : '') +
       `<button class="btn primary sm" id="confirmAddAg" type="button">${IC.plus} ${esc(t('addAgent'))}</button>`;
-    openPopover(anchorEl, html, 'add-agent');
+    openPopover(anchorEl, html, 'add-agent', null, initialRect);
     $('#addAgSel')?.addEventListener('change', async (e) => {
       const next = e.target.value;
       await ensureModels(next);
@@ -1423,6 +1454,7 @@ async function openRoomAgentPopover(anchorEl, agentId) {
   if (!d || !d.isRoom) return;
   const p = (d.participants || []).find((x) => x.agent === agentId);
   if (!p) return;
+  const initialRect = cloneRect(anchorEl?.getBoundingClientRect());
   await ensureModels(agentId);
   const renderPop = (modelId, effortVal) => {
     const effHtml = effortOptionsHtml(agentId, modelId, effortVal);
@@ -1434,7 +1466,7 @@ async function openRoomAgentPopover(anchorEl, agentId) {
       `<button class="btn primary sm" id="raSave" type="button">${esc(t('save'))}</button>` +
       ((d.participants || []).length > 1 ? `<button class="btn danger sm" id="raRemove" type="button">${IC.trash} ${esc(t('remove'))}</button>` : '') +
       `</div>`;
-    openPopover(anchorEl, html, 'room-agent');
+    openPopover(anchorEl, html, 'room-agent', agentId, initialRect);
     $('#raModel')?.addEventListener('change', (e) => renderPop(e.target.value, ''));
     $('#raSave')?.addEventListener('click', async () => {
       const model = $('#raModel')?.value || '';
@@ -1586,7 +1618,12 @@ document.addEventListener('click', async (e) => {
   if (popBtn) {
     e.stopPropagation();
     const kind = popBtn.dataset.pop;
-    if (S.popover && S.popover.anchorEl === popBtn) { closePopover(); return; }
+    const samePop =
+      S.popover &&
+      S.popover.kind === kind &&
+      (kind !== 'limit' || S.popover.data === popBtn.dataset.provider) &&
+      (kind !== 'room-agent' || S.popover.data === popBtn.dataset.ragent);
+    if (samePop) { closePopover(); return; }
     if (kind === 'limit') openLimitPopover(popBtn, popBtn.dataset.provider);
     else if (kind === 'engine') openEnginePopover(popBtn);
     else if (kind === 'settings') openSettingsPopover(popBtn);
