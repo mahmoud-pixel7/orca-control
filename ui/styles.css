@@ -1328,6 +1328,31 @@ html[lang="en"] .new-title {
 .btn.auto-on:hover {
   border-color: var(--accent);
 }
+.seg.compact {
+  flex: none;
+  width: auto;
+}
+.seg.compact .seg-btn {
+  padding: 0 9px;
+  height: 21px;
+  font-size: 11px;
+}
+.role-tag {
+  font-size: 10px;
+  padding: 1px 6px;
+  border-radius: 99px;
+  border: 1px solid var(--border);
+  color: var(--muted);
+  background: transparent;
+}
+.role-tag.lead {
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.chip.mode-chip {
+  font-weight: 600;
+}
 
 /* Limit Progress Bar inside Popover */
 .lim-block {

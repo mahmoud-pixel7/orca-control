@@ -46,7 +46,8 @@ const S = {
   // Direct Hex voice dictation state
   hex: { state: 'idle', targetId: null, startedAt: 0, timer: null, level: 0 }, // 'idle' | 'recording' | 'transcribing'
   // New chat / room draft
-  selectedAgents: [], // [{ agent, model, effort }]
+  selectedAgents: [], // [{ agent, model, effort, role }]
+  newRoomMode: 'team', // 'team' | 'parallel'
   newWorkspace: '',
   newPrompt: '',
   // Active single-chat composer selection
@@ -587,18 +588,31 @@ async function renderNewChat(preserveFocus) {
     .join('');
 
   const cfgHtml = S.selectedAgents
-    .map((sa) => {
+    .map((sa, idx) => {
       const effHtml = effortOptionsHtml(sa.agent, sa.model, sa.effort);
+      const isLead = isMulti && S.newRoomMode === 'team' && (sa.role === 'lead' || (!S.selectedAgents.some((x) => x.role === 'lead') && idx === 0));
+      const roleChip =
+        isMulti && S.newRoomMode === 'team'
+          ? `<button class="chip clickable${isLead ? ' active' : ''}" data-new-lead="${esc(sa.agent)}" type="button">${esc(isLead ? t('roleLead') : t('roleAdvisor'))}</button>`
+          : '';
       return (
         `<div class="cfg-row" data-cfg-agent="${esc(sa.agent)}">` +
         `<span class="mono-badge sm">${esc(agentMono(sa.agent))}</span>` +
         `<span class="cfg-name">${esc(agentDisplay(sa.agent))}</span>` +
+        roleChip +
         `<select class="sel" data-new-model="${esc(sa.agent)}">${modelOptionsHtml(sa.agent, sa.model)}</select>` +
         (effHtml ? `<select class="sel effort-sel" data-new-effort="${esc(sa.agent)}">${effHtml}</select>` : '') +
         `</div>`
       );
     })
     .join('');
+
+  const modeSegHtml = isMulti
+    ? `<div class="seg compact">` +
+        `<button class="seg-btn${S.newRoomMode === 'team' ? ' active' : ''}" data-new-room-mode="team" type="button">${esc(t('roomModeTeam'))}</button>` +
+        `<button class="seg-btn${S.newRoomMode === 'parallel' ? ' active' : ''}" data-new-room-mode="parallel" type="button">${esc(t('roomModeDirect'))}</button>` +
+      `</div>`
+    : `<span>${esc(t('roomHint'))}</span>`;
 
   const recentHtml = recents.length
     ? `<div class="recent-folders">${recents
@@ -621,7 +635,7 @@ async function renderNewChat(preserveFocus) {
         `<button class="btn sm primary" data-act="start-headless" type="button">${IC.play} ${esc(t('startHeadless'))}</button></div>`
       : '') +
     `<div class="field-row">` +
-      `<div class="field-head"><span>${esc(t('agents'))}</span><span>${esc(t('roomHint'))}</span></div>` +
+      `<div class="field-head"><span>${esc(t('agents'))}</span>${modeSegHtml}</div>` +
       `<div class="agent-pills">${pillsHtml}</div>` +
       `<div class="selected-configs">${cfgHtml}</div>` +
     `</div>` +
@@ -692,14 +706,17 @@ async function startNewConversation() {
         effort: a.effort || null,
       });
     } else {
+      const hasLead = S.selectedAgents.some((x) => x.role === 'lead');
       res = await invoke('create_room', {
-        participants: S.selectedAgents.map((a) => ({
+        participants: S.selectedAgents.map((a, idx) => ({
           agent: a.agent,
           model: a.model || null,
           effort: a.effort || null,
+          role: (a.role === 'lead' || (!hasLead && idx === 0)) ? 'lead' : 'advisor',
         })),
         workspace: S.newWorkspace || null,
         prompt,
+        mode: S.newRoomMode || 'team',
       });
     }
     S.starting = false;
@@ -837,22 +854,37 @@ function renderChatDetail(forceScroll) {
   const roomBar = $('#roomBar');
   if (d.isRoom && d.participants) {
     roomBar.classList.remove('hidden');
-    roomBar.innerHTML = d.participants
+    const isTeam = (d.roomMode || 'parallel') === 'team';
+    const modeChip =
+      `<button class="chip clickable mode-chip${isTeam ? ' active' : ''}" data-act="toggle-room-mode" type="button">` +
+      `${esc(isTeam ? t('roomModeTeam') : t('roomModeDirect'))}</button>`;
+    const partChips = d.participants
       .map((p) => {
         const meta = [p.model, p.effort].filter(Boolean).join(' · ');
+        const isLead = isTeam && p.role === 'lead';
+        const roleTag = isTeam
+          ? `<span class="role-tag${isLead ? ' lead' : ''}">${esc(isLead ? t('roleLead') : t('roleAdvisor'))}</span>`
+          : '';
         return (
           `<span class="chip clickable${p.active ? ' active' : ''}" data-toggle-speaker="${esc(p.agent)}" title="${esc(meta)}">` +
           (p.working ? `<span class="sdot warn pulse"></span>` : '') +
           `<span>${esc(p.name)}</span>` +
+          roleTag +
           (meta ? `<span class="mono" style="font-size:10px;opacity:0.75">${esc(meta)}</span>` : '') +
           `<button class="btn ghost" style="height:18px;padding:0 3px;margin-inline-start:2px" data-pop="room-agent" data-ragent="${esc(p.agent)}" type="button">${IC.sliders}</button>` +
           `</span>`
         );
       })
       .join('');
+    const roomHtml = modeChip + partChips;
+    if (roomBar.dataset.html !== roomHtml) {
+      roomBar.innerHTML = roomHtml;
+      roomBar.dataset.html = roomHtml;
+    }
   } else {
     roomBar.classList.add('hidden');
     roomBar.innerHTML = '';
+    roomBar.dataset.html = '';
   }
 
   // Banner (archive / handoff)
@@ -890,6 +922,20 @@ function renderChatDetail(forceScroll) {
   updateComposerControls();
 }
 
+function stageLabel(stageKey) {
+  const map = {
+    planning: t('stagePlanning'),
+    advising: t('stageAdvising'),
+    executing: t('stageExecuting'),
+    reviewing: t('stageReviewing'),
+    fixing: t('stageFixing'),
+    approved: t('stageApproved'),
+    completed: t('stageCompleted'),
+    cancelled: t('stageCancelled'),
+  };
+  return map[stageKey] || stageKey || '';
+}
+
 function renderMessages(forceScroll) {
   const scrollBox = $('#messages');
   const inner = $('#msgInner');
@@ -904,6 +950,8 @@ function renderMessages(forceScroll) {
     items.length ? items[items.length - 1].text?.length : 0,
     pending.length,
     working,
+    d.workflow?.stage || '',
+    d.workflow?.waitingAgent || '',
     S.sendingText || '',
     S.echo ? S.echo.text : '',
     S.lang,
@@ -936,6 +984,11 @@ function renderMessages(forceScroll) {
     } else if (it.type === 'switch') {
       if (it.to) curAgent = it.to;
       html.push(`<div class="msg-switch">${esc(t('switched', agentDisplay(it.from), agentDisplay(it.to)))}</div>`);
+    } else if (it.type === 'stage') {
+      const lbl = stageLabel(it.stage);
+      const who = it.text || it.agentName || '';
+      const txt = who && lbl ? `${lbl} · ${who}` : (lbl || who);
+      html.push(`<div class="msg-switch">${esc(txt)}</div>`);
     } else if (it.type === 'divider') {
       html.push(`<div class="msg-divider">${esc(it.hiddenCount ? t('hiddenMsgs', it.hiddenCount) : (it.text || '…'))}</div>`);
     } else if (it.type === 'note') {
@@ -971,9 +1024,16 @@ function renderMessages(forceScroll) {
   }
 
   if (working) {
-    const who = d.isRoom
-      ? (d.participants || []).filter((p) => p.working).map((p) => p.name).join(' · ') || t('working')
-      : `${agentDisplay(d.agent)} ${t('working')}`;
+    let who;
+    if (d.isRoom && d.workflow && d.workflow.active) {
+      const st = stageLabel(d.workflow.stage);
+      const ag = d.workflow.waitingAgentName || agentDisplay(d.workflow.waitingAgent);
+      who = ag ? `${st} · ${ag}` : st;
+    } else if (d.isRoom) {
+      who = (d.participants || []).filter((p) => p.working).map((p) => p.name).join(' · ') || t('working');
+    } else {
+      who = `${agentDisplay(d.agent)} ${t('working')}`;
+    }
     html.push(`<div class="working-row"><span class="dots"><i></i><i></i><i></i></span><span>${esc(who)}</span></div>`);
   }
 
@@ -1026,8 +1086,13 @@ function updateComposerControls() {
   if (!left || !d || !d.live) return;
 
   if (d.isRoom) {
-    const activeCount = (d.participants || []).filter((p) => p.active).length;
-    left.innerHTML = `<span class="chip">${esc(t('multiSendHint', activeCount))}</span>`;
+    if ((d.roomMode || 'parallel') === 'team') {
+      const lead = (d.participants || []).find((p) => p.role === 'lead') || (d.participants || [])[0];
+      left.innerHTML = `<span class="chip active">${esc(t('teamComposerHint', lead ? lead.name : ''))}</span>`;
+    } else {
+      const activeCount = (d.participants || []).filter((p) => p.active).length;
+      left.innerHTML = `<span class="chip">${esc(t('multiSendHint', activeCount))}</span>`;
+    }
   } else {
     const agents = installedAgents();
     const curA = S.selAgent || d.agent;
@@ -1434,7 +1499,7 @@ async function openAddAgentPopover(anchorEl) {
       closePopover();
       try {
         if (d.isRoom) {
-          await invoke('update_room_participant', { roomId: S.currentId, action: 'add', agent, model, effort, active: true });
+          await invoke('update_room_participant', { roomId: S.currentId, action: 'add', agent, model, effort, active: true, role: 'advisor' });
           await refreshDetail();
         } else {
           const res = await invoke('promote_to_room', { orcaId: S.currentId, agent, model, effort });
@@ -1458,12 +1523,15 @@ async function openRoomAgentPopover(anchorEl, agentId) {
   await ensureModels(agentId);
   const renderPop = (modelId, effortVal) => {
     const effHtml = effortOptionsHtml(agentId, modelId, effortVal);
+    const isTeam = (d.roomMode || 'parallel') === 'team';
+    const canMakeLead = isTeam && p.role !== 'lead';
     const html =
-      `<div class="pop-head"><span>${esc(p.name)}</span></div>` +
+      `<div class="pop-head"><span>${esc(p.name)}</span>${isTeam ? `<span class="chip">${esc(p.role === 'lead' ? t('roleLead') : t('roleAdvisor'))}</span>` : ''}</div>` +
       `<select class="sel" id="raModel">${modelOptionsHtml(agentId, modelId)}</select>` +
       (effHtml ? `<select class="sel" id="raEffort">${effHtml}</select>` : '') +
       `<div class="pop-actions">` +
       `<button class="btn primary sm" id="raSave" type="button">${esc(t('save'))}</button>` +
+      (canMakeLead ? `<button class="btn sm" id="raLead" type="button">${esc(t('makeLead'))}</button>` : '') +
       ((d.participants || []).length > 1 ? `<button class="btn danger sm" id="raRemove" type="button">${IC.trash} ${esc(t('remove'))}</button>` : '') +
       `</div>`;
     openPopover(anchorEl, html, 'room-agent', agentId, initialRect);
@@ -1472,12 +1540,17 @@ async function openRoomAgentPopover(anchorEl, agentId) {
       const model = $('#raModel')?.value || '';
       const effort = $('#raEffort')?.value || '';
       closePopover();
-      await invoke('update_room_participant', { roomId: S.currentId, action: 'update', agent: agentId, model, effort, active: null });
+      await invoke('update_room_participant', { roomId: S.currentId, action: 'update', agent: agentId, model, effort, active: null, role: null });
+      await refreshDetail();
+    });
+    $('#raLead')?.addEventListener('click', async () => {
+      closePopover();
+      await invoke('update_room_participant', { roomId: S.currentId, action: 'set_lead', agent: agentId, model: null, effort: null, active: true, role: 'lead' });
       await refreshDetail();
     });
     $('#raRemove')?.addEventListener('click', async () => {
       closePopover();
-      await invoke('update_room_participant', { roomId: S.currentId, action: 'remove', agent: agentId, model: null, effort: null, active: null });
+      await invoke('update_room_participant', { roomId: S.currentId, action: 'remove', agent: agentId, model: null, effort: null, active: null, role: null });
       await refreshDetail();
     });
   };
@@ -1664,15 +1737,37 @@ document.addEventListener('click', async (e) => {
     return;
   }
 
+  // Room mode toggle on New Chat screen
+  const nrm = e.target.closest('[data-new-room-mode]');
+  if (nrm) {
+    S.newRoomMode = nrm.dataset.newRoomMode;
+    renderNewChat(true);
+    return;
+  }
+
+  // Pick Lead role on New Chat screen
+  const nlead = e.target.closest('[data-new-lead]');
+  if (nlead) {
+    const id = nlead.dataset.newLead;
+    S.selectedAgents.forEach((x) => { x.role = x.agent === id ? 'lead' : 'advisor'; });
+    renderNewChat(true);
+    return;
+  }
+
   // Multi-select agents on New Chat screen
   const agTog = e.target.closest('[data-toggle-agent]');
   if (agTog && !agTog.disabled) {
     const id = agTog.dataset.toggleAgent;
     const idx = S.selectedAgents.findIndex((x) => x.agent === id);
     if (idx >= 0) {
-      if (S.selectedAgents.length > 1) S.selectedAgents.splice(idx, 1);
+      if (S.selectedAgents.length > 1) {
+        const wasLead = S.selectedAgents[idx].role === 'lead';
+        S.selectedAgents.splice(idx, 1);
+        if (wasLead && S.selectedAgents.length) S.selectedAgents[0].role = 'lead';
+      }
     } else {
-      S.selectedAgents.push({ agent: id, model: '', effort: '' });
+      const hasLead = S.selectedAgents.some((x) => x.role === 'lead');
+      S.selectedAgents.push({ agent: id, model: '', effort: '', role: hasLead ? 'advisor' : 'lead' });
     }
     renderNewChat(true);
     return;
@@ -1693,6 +1788,7 @@ document.addEventListener('click', async (e) => {
     const agent = spk.dataset.toggleSpeaker;
     const p = (S.detail?.participants || []).find((x) => x.agent === agent);
     if (p) {
+      if ((S.detail?.roomMode || 'parallel') === 'team' && p.role === 'lead') return;
       await invoke('update_room_participant', {
         roomId: S.currentId,
         action: 'update',
@@ -1700,6 +1796,7 @@ document.addEventListener('click', async (e) => {
         model: null,
         effort: null,
         active: !p.active,
+        role: null,
       });
       await refreshDetail();
     }
@@ -1766,6 +1863,11 @@ document.addEventListener('click', async (e) => {
     await invoke('delete_room', { roomId: S.currentId });
     await refreshSessions(false);
     renderNewChat(false);
+  } else if (act === 'toggle-room-mode') {
+    if (!S.detail || !S.detail.isRoom || (S.detail.workflow && S.detail.workflow.active)) return;
+    const nextMode = (S.detail.roomMode || 'parallel') === 'team' ? 'parallel' : 'team';
+    await invoke('set_room_mode', { roomId: S.currentId, mode: nextMode });
+    await refreshDetail();
   } else if (act === 'cancel-handoff') {
     S.selAgent = S.detail ? S.detail.agent : null;
     renderChatDetail(false);
@@ -2089,6 +2191,12 @@ function wireHexEvents() {
   ev.listen('auto-continue-updated', () => {
     refreshState(false);
     if (S.mode === 'chat') refreshDetail();
+  });
+  ev.listen('room-updated', (event) => {
+    refreshSessions(false);
+    if (S.mode === 'chat' && (!event.payload?.roomId || event.payload.roomId === S.currentId)) {
+      refreshDetail();
+    }
   });
 }
 

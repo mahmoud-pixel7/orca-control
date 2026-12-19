@@ -117,8 +117,9 @@ async fn create_room(
     participants: Vec<ParticipantSpec>,
     workspace: Option<String>,
     prompt: String,
+    mode: Option<String>,
 ) -> Result<Value, String> {
-    tokio::task::spawn_blocking(move || rooms::create_room(participants, workspace, prompt))
+    tokio::task::spawn_blocking(move || rooms::create_room(participants, workspace, prompt, mode))
         .await
         .map_err(|e| e.to_string())?
 }
@@ -142,12 +143,20 @@ async fn update_room_participant(
     model: Option<String>,
     effort: Option<String>,
     active: Option<bool>,
+    role: Option<String>,
 ) -> Result<Value, String> {
     tokio::task::spawn_blocking(move || {
-        rooms::update_room_participants(&room_id, &action, &agent, model, effort, active)
+        rooms::update_room_participants(&room_id, &action, &agent, model, effort, active, role)
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn set_room_mode(room_id: String, mode: String) -> Result<Value, String> {
+    tokio::task::spawn_blocking(move || rooms::set_room_mode(&room_id, &mode))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -158,7 +167,15 @@ async fn promote_to_room(
     effort: Option<String>,
 ) -> Result<Value, String> {
     tokio::task::spawn_blocking(move || {
-        rooms::promote_session_to_room(&orca_id, ParticipantSpec { agent, model, effort })
+        rooms::promote_session_to_room(
+            &orca_id,
+            ParticipantSpec {
+                agent,
+                model,
+                effort,
+                role: Some("advisor".to_string()),
+            },
+        )
     })
     .await
     .map_err(|e| e.to_string())?
@@ -544,6 +561,7 @@ pub fn run() {
             }
             spawn_approval_watcher(app.handle().clone());
             auto_continue::spawn_watcher(app.handle().clone());
+            rooms::spawn_team_watcher(app.handle().clone());
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -564,6 +582,7 @@ pub fn run() {
             create_room,
             send_room_message,
             update_room_participant,
+            set_room_mode,
             promote_to_room,
             cancel_chat,
             rename_chat,
