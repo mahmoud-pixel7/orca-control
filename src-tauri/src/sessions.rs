@@ -1319,6 +1319,129 @@ pub fn build_orca_detail(session_id: &str) -> Result<Value, String> {
     }))
 }
 
+fn resolve_worktree_selector(path_selector: &str) -> Option<String> {
+    let res = orca_rpc::run_orca_json(
+        &[
+            "worktree".into(),
+            "show".into(),
+            "--worktree".into(),
+            path_selector.to_string(),
+            "--json".into(),
+        ],
+        10,
+    )
+    .and_then(orca_rpc::unwrap_cli_result)
+    .ok()?;
+    let wt = res.get("worktree")?;
+    if let Some(addr) = wt
+        .get("address")
+        .and_then(|a| a.get("worktree"))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+    {
+        return Some(addr.to_string());
+    }
+    if let Some(id) = wt
+        .get("id")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+    {
+        return Some(format!("id:{id}"));
+    }
+    Some(path_selector.to_string())
+}
+
+/// Ensures `ws_path` exists on disk and is registered inside Orca (auto-adding it as `git` or
+/// `folder` if needed), returning the verified `--worktree` selector ready for `agent launch`.
+pub fn ensure_orca_workspace(ws_path: &Path) -> Result<String, String> {
+    if !ws_path.is_dir() {
+        return Err("WORKSPACE_NOT_FOUND".to_string());
+    }
+    let clean = paths::clean_windows_path(ws_path);
+    let clean_str = clean.to_string_lossy().to_string();
+    let path_selector = format!("path:{clean_str}");
+
+    if let Some(sel) = resolve_worktree_selector(&path_selector) {
+        return Ok(sel);
+    }
+
+    // Not yet registered in Orca — register automatically (git repo if `.git` exists, else folder)
+    let is_git = clean.join(".git").exists();
+    let first_kind = if is_git { "git" } else { "folder" };
+    let add_res = orca_rpc::run_orca_json(
+        &[
+            "repo".into(),
+            "add".into(),
+            "--path".into(),
+            clean_str.clone(),
+            "--kind".into(),
+            first_kind.into(),
+            "--json".into(),
+        ],
+        18,
+    )
+    .and_then(orca_rpc::unwrap_cli_result);
+
+    let add_ok = match add_res {
+        Ok(_) => Ok(()),
+        Err(ref e) if is_git => {
+            // Fallback to plain folder workspace if git repo detection rejected a nested/partial .git
+            orca_rpc::run_orca_json(
+                &[
+                    "repo".into(),
+                    "add".into(),
+                    "--path".into(),
+                    clean_str.clone(),
+                    "--kind".into(),
+                    "folder".into(),
+                    "--json".into(),
+                ],
+                18,
+            )
+            .and_then(orca_rpc::unwrap_cli_result)
+            .map(|_| ())
+            .map_err(|_| e.clone())
+        }
+        Err(e) => Err(e),
+    };
+
+    if let Err(err) = add_ok {
+        let low = err.to_ascii_lowercase();
+        if !low.contains("already") {
+            return Err(format!("WORKSPACE_REGISTER_FAILED: {err}"));
+        }
+    }
+
+    // Orca indexes newly added worktrees asynchronously (~300-700ms) — poll briefly until ready
+    for _ in 0..14 {
+        if let Some(sel) = resolve_worktree_selector(&path_selector) {
+            return Ok(sel);
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+
+    Ok(path_selector)
+}
+
+fn resolve_default_model_id(agent: &str) -> Option<String> {
+    let cat = get_agent_models(agent, false);
+    let models = cat.get("models").and_then(|v| v.as_array())?;
+    models
+        .iter()
+        .find(|m| m.get("isDefault").and_then(|v| v.as_bool()) == Some(true))
+        .or_else(|| models.first())
+        .and_then(|m| m.get("id").and_then(|v| v.as_str()))
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+}
+
+fn set_session_option_with_retry(sid: &str, key: &str, value: Value) {
+    if orca_rpc::set_session_option(sid, key, value.clone()).is_err() {
+        std::thread::sleep(Duration::from_millis(450));
+        let _ = orca_rpc::set_session_option(sid, key, value);
+    }
+}
+
 pub fn launch_orca_session(
     agent: &str,
     workspace: Option<&str>,
@@ -1339,16 +1462,26 @@ pub fn launch_orca_session(
         return Err("CLAUDE_SIGNIN_REQUIRED".to_string());
     }
 
-    let ws_path = match workspace.filter(|s| !s.trim().is_empty()) {
+    let ws_raw = match workspace.filter(|s| !s.trim().is_empty()) {
         Some(w) => paths::expand_workspace_path(w),
         None => paths::home_dir(),
     };
-    let ws_arg = format!("path:{}", ws_path.to_string_lossy());
+    let ws_path = paths::clean_windows_path(&ws_raw);
+    let ws_arg = ensure_orca_workspace(&ws_path)?;
 
-    let model_clean = model.map(|s| s.trim()).filter(|s| !s.is_empty());
+    let mut effective_model: Option<String> = model
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string());
     let effort_clean = effort.map(|s| s.trim()).filter(|s| !s.is_empty());
+
+    // Orca requires `--model` whenever `--effort` is passed: resolve default model so effort is never dropped
+    if effort_clean.is_some() && effective_model.is_none() {
+        effective_model = resolve_default_model_id(agent);
+    }
+
     let needs_post_launch_options = (agent == "opencode2" || agent == "opencode")
-        && (model_clean.is_some() || effort_clean.is_some());
+        && (effective_model.is_some() || effort_clean.is_some());
 
     let sid: String = if needs_post_launch_options {
         // OpenCode sets model & effort via session options after launch, then receives the first prompt
@@ -1363,18 +1496,24 @@ pub fn launch_orca_session(
             "chat".into(),
             "--json".into(),
         ];
-        let res = orca_rpc::run_orca_json(&create_args, 35).and_then(orca_rpc::unwrap_cli_result)?;
+        let res = orca_rpc::run_orca_json(&create_args, 50).and_then(orca_rpc::unwrap_cli_result)?;
         let created_sid = res
             .get("outcome")
             .and_then(|o| o.get("sessionId"))
             .and_then(|v| v.as_str())
-            .ok_or_else(|| "Orca did not return a session ID".to_string())?
+            .ok_or_else(|| {
+                res.get("receipt")
+                    .and_then(|r| r.get("detail"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("Orca did not return a session ID")
+                    .to_string()
+            })?
             .to_string();
-        if let Some(m) = model_clean {
-            let _ = orca_rpc::set_session_option(&created_sid, "model", json!(m));
+        if let Some(ref m) = effective_model {
+            set_session_option_with_retry(&created_sid, "model", json!(m));
         }
         if let Some(e) = effort_clean {
-            let _ = orca_rpc::set_session_option(&created_sid, "effort", json!(e));
+            set_session_option_with_retry(&created_sid, "effort", json!(e));
         }
         let _ = orca_rpc::run_orca_json(
             &[
@@ -1382,11 +1521,10 @@ pub fn launch_orca_session(
                 "send".into(),
                 "--id".into(),
                 format!("orca_session_id:{created_sid}"),
-                "--text".into(),
-                prompt_clean.to_string(),
+                format!("--text={prompt_clean}"),
                 "--json".into(),
             ],
-            30,
+            40,
         )
         .and_then(orca_rpc::unwrap_cli_result)?;
         created_sid
@@ -1400,12 +1538,11 @@ pub fn launch_orca_session(
             ws_arg.clone(),
             "--surface".into(),
             "chat".into(),
-            "--prompt".into(),
-            prompt_clean.to_string(),
+            format!("--prompt={prompt_clean}"),
         ];
-        if let Some(m) = model_clean {
+        if let Some(ref m) = effective_model {
             args.push("--model".into());
-            args.push(m.to_string());
+            args.push(m.clone());
             if let Some(e) = effort_clean {
                 args.push("--effort".into());
                 args.push(e.to_string());
@@ -1413,8 +1550,9 @@ pub fn launch_orca_session(
         }
         args.push("--json".into());
 
-        let res = orca_rpc::run_orca_json(&args, 35).and_then(orca_rpc::unwrap_cli_result)?;
-        res.get("outcome")
+        let res = orca_rpc::run_orca_json(&args, 50).and_then(orca_rpc::unwrap_cli_result)?;
+        let launched_sid = res
+            .get("outcome")
             .and_then(|o| o.get("sessionId"))
             .and_then(|v| v.as_str())
             .ok_or_else(|| {
@@ -1425,7 +1563,14 @@ pub fn launch_orca_session(
                     .unwrap_or("Orca did not return a session ID");
                 detail.to_string()
             })?
-            .to_string()
+            .to_string();
+        // If effort was requested but default model couldn't be resolved before launch, apply effort now
+        if effective_model.is_none() {
+            if let Some(e) = effort_clean {
+                set_session_option_with_retry(&launched_sid, "effort", json!(e));
+            }
+        }
+        launched_sid
     };
 
     crate::prefs::remember_workspace(&ws_path.to_string_lossy());
@@ -1478,16 +1623,45 @@ pub fn send_orca_message(
         return Err("CLAUDE_SIGNIN_REQUIRED".to_string());
     }
 
+    let mut effective_model: Option<String> = model
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string());
+    let effort_clean = effort.map(|s| s.trim()).filter(|s| !s.is_empty());
+
     let switching = desired_agent != current_agent;
     if switching {
-        let _ = orca_rpc::set_target_selection(&sid, desired_agent, model, effort)?;
-    } else {
-        // Apply model/effort changes to the active session when selected
-        if let Some(m) = model.filter(|s| !s.trim().is_empty()) {
-            let _ = orca_rpc::set_session_option(&sid, "model", json!(m.trim()));
+        if effort_clean.is_some() && effective_model.is_none() {
+            effective_model = resolve_default_model_id(desired_agent);
         }
-        if let Some(e) = effort.filter(|s| !s.trim().is_empty()) {
-            let _ = orca_rpc::set_session_option(&sid, "effort", json!(e.trim()));
+        let _ = orca_rpc::set_target_selection(
+            &sid,
+            desired_agent,
+            effective_model.as_deref(),
+            effort_clean,
+        )?;
+    } else if effective_model.is_some() || effort_clean.is_some() {
+        // Only issue setOption RPCs when model or effort actually changed compared to active session
+        let cur_opts = orca_rpc::runtime_rpc(
+            "agentSession.options",
+            json!({ "sessionId": sid }),
+            4000,
+        )
+        .ok()
+        .and_then(|o| o.get("current").cloned())
+        .unwrap_or(Value::Null);
+        let cur_m = cur_opts.get("model").and_then(|v| v.as_str());
+        let cur_e = cur_opts.get("effort").and_then(|v| v.as_str());
+
+        if let Some(ref m) = effective_model {
+            if cur_m != Some(m.as_str()) {
+                set_session_option_with_retry(&sid, "model", json!(m));
+            }
+        }
+        if let Some(e) = effort_clean {
+            if cur_e != Some(e) {
+                set_session_option_with_retry(&sid, "effort", json!(e));
+            }
         }
     }
 
@@ -1497,11 +1671,10 @@ pub fn send_orca_message(
             "send".into(),
             "--id".into(),
             format!("orca_session_id:{sid}"),
-            "--text".into(),
-            text_clean.to_string(),
+            format!("--text={text_clean}"),
             "--json".into(),
         ],
-        30,
+        40,
     )
     .and_then(orca_rpc::unwrap_cli_result)?;
 

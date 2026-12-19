@@ -264,10 +264,13 @@ pub fn create_room(
         return Err("NO_AGENTS_SELECTED".to_string());
     }
 
-    let ws_path = match workspace.as_deref().filter(|s| !s.trim().is_empty()) {
+    let ws_raw = match workspace.as_deref().filter(|s| !s.trim().is_empty()) {
         Some(w) => paths::expand_workspace_path(w),
         None => paths::home_dir(),
     };
+    let ws_path = paths::clean_windows_path(&ws_raw);
+    // Validate & auto-register workspace in Orca once upfront so participants never race or fail with selector_not_found
+    let _ = sessions::ensure_orca_workspace(&ws_path)?;
     let ws_full = ws_path.to_string_lossy().to_string();
     let ws_label = paths::path_label(&ws_full);
     crate::prefs::remember_workspace(&ws_full);

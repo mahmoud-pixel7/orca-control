@@ -243,3 +243,17 @@ pub fn expand_workspace_path(raw: &str) -> PathBuf {
     }
     PathBuf::from(t)
 }
+
+/// Returns a clean canonical Windows path without the `\\?\` verbatim prefix or trailing slashes.
+pub fn clean_windows_path(path: &Path) -> PathBuf {
+    let resolved = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let s = resolved.to_string_lossy();
+    let stripped = s.strip_prefix(r"\\?\").unwrap_or(&s);
+    // Keep drive root like `C:\`, strip trailing slashes from subdirectories
+    let trimmed = if stripped.len() > 3 {
+        stripped.trim_end_matches(['\\', '/'])
+    } else {
+        stripped
+    };
+    PathBuf::from(trimmed)
+}

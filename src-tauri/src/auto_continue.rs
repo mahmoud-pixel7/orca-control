@@ -725,6 +725,24 @@ pub fn spawn_watcher(app: AppHandle) {
                         continue;
                     }
 
+                    // If Orca's own native auto-continue or the user already resumed this chat while waiting,
+                    // avoid sending a duplicate continuation message!
+                    let current_sig = turn_signature(page, &items);
+                    if let Some(ref prev_sig) = rule.last_handled_sig {
+                        if prev_sig != &current_sig {
+                            rule.status = "armed".to_string();
+                            rule.resume_at = None;
+                            rule.resume_agent = None;
+                            rule.resume_model = None;
+                            rule.resume_effort = None;
+                            rule.last_handled_sig = Some(current_sig);
+                            rule.updated_at = now_ms();
+                            save_internal(&rule);
+                            let _ = app.emit("auto-continue-updated", &rule);
+                            continue;
+                        }
+                    }
+
                     let current_agent = current_session_agent(&sid, &live_rows, &records, &rule);
                     let switching = target_agent != current_agent;
                     let msg = continuation_text(&rule, switching);
@@ -1016,7 +1034,9 @@ fn current_session_model(sid: &str) -> Option<String> {
     orca_rpc::runtime_rpc("agentSession.options", json!({ "sessionId": sid }), 4000)
         .ok()
         .and_then(|o| {
-            o.get("selectedModel")
+            o.get("current")
+                .and_then(|c| c.get("model"))
+                .or_else(|| o.get("selectedModel"))
                 .or_else(|| o.get("model"))
                 .and_then(|v| v.as_str())
                 .filter(|s| !s.is_empty())

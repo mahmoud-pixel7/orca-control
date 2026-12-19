@@ -92,6 +92,10 @@ function toast(msg, isErr) {
 function friendlyError(err) {
   const msg = String(err && err.message ? err.message : err || '');
   if (msg.includes('ORCA_NOT_RUNNING')) return t('errOrcaDown');
+  if (msg.includes('ORCA_NOT_INSTALLED')) return t('errOrcaMissing');
+  if (msg.includes('ORCA_TIMEOUT')) return t('errOrcaTimeout');
+  if (msg.includes('WORKSPACE_NOT_FOUND')) return t('errWorkspaceMissing');
+  if (msg.includes('WORKSPACE_REGISTER_FAILED') || msg.includes('selector_not_found')) return t('errWorkspaceRegister');
   if (msg.includes('EMPTY_PROMPT')) return t('errEmpty');
   if (msg.includes('NO_AGENTS_SELECTED')) return t('errNoAgents');
   if (msg.includes('CLAUDE_SIGNIN_REQUIRED')) return `Claude: ${t('signin')}`;
