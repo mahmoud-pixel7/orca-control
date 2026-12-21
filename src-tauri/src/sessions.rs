@@ -2089,10 +2089,23 @@ pub fn get_archives(force: bool) -> Value {
     })
 }
 
-/// Returns combined deduplicated list: Rooms + Live Orca Sessions + Archives (skipping archive duplicates of live Orca sessions!).
+/// Returns combined deduplicated list: Rooms + Live Orca Sessions + Archives
+/// (hiding internal sessions owned by Rooms and archive duplicates of live Orca/Room sessions!).
 pub fn get_all_sessions(force: bool) -> Value {
-    let (orca_items, orca_error) = load_orca_sessions();
+    let (orca_raw, orca_error) = load_orca_sessions();
     let rooms = crate::rooms::list_rooms_summary();
+    let room_sids = crate::rooms::all_room_orca_session_ids();
+    let room_titles = crate::rooms::all_room_titles();
+
+    // Hide individual Orca sessions that belong to a Multi-Agent Room
+    let orca_items: Vec<Value> = orca_raw
+        .into_iter()
+        .filter(|it| {
+            let sid = it.get("sessionId").and_then(|v| v.as_str()).unwrap_or("");
+            !room_sids.contains(sid)
+        })
+        .collect();
+
     let arch_val = get_archives(force);
     let arch_raw = arch_val
         .get("items")
@@ -2100,8 +2113,8 @@ pub fn get_all_sessions(force: bool) -> Value {
         .cloned()
         .unwrap_or_default();
 
-    // Deduplicate archive items that mirror an already-listed live Orca session
-    let live_sigs: Vec<(String, i64)> = orca_items
+    // Deduplicate archive items that mirror an already-listed live Orca session or internal Room prompt
+    let mut live_sigs: Vec<(String, i64)> = orca_items
         .iter()
         .map(|it| {
             let t = it
@@ -2114,6 +2127,7 @@ pub fn get_all_sessions(force: bool) -> Value {
             (t, u)
         })
         .collect();
+    live_sigs.extend(room_titles);
 
     let mut deduped_arch = Vec::new();
     for item in arch_raw {
@@ -2124,10 +2138,14 @@ pub fn get_all_sessions(force: bool) -> Value {
             .trim()
             .to_lowercase();
         let upd = item.get("updatedAt").and_then(|v| v.as_i64()).unwrap_or(0);
-        let is_dup = !title.is_empty()
-            && live_sigs
-                .iter()
-                .any(|(lt, lu)| lt == &title && (lu - upd).abs() < 120_000);
+        let is_internal_room_prompt = title.starts_with("[team mode")
+            || title.starts_with("[team room")
+            || title.starts_with("[shared room context");
+        let is_dup = is_internal_room_prompt
+            || (!title.is_empty()
+                && live_sigs
+                    .iter()
+                    .any(|(lt, lu)| lt == &title && (lu - upd).abs() < 300_000));
         if !is_dup {
             deduped_arch.push(item);
         }

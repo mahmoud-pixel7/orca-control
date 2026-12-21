@@ -281,6 +281,8 @@ function applyChromeLocale() {
   $('#brandName').textContent = t('brand');
   $('#searchInput').placeholder = t('search');
   $('#newChatBtn').title = t('newChat');
+  const rLim = $('#refreshLimitsBtn');
+  if (rLim) rLim.title = t('refreshLimits');
   $('#themeBtn').innerHTML = S.theme === 'dark' ? IC.sun : IC.moon;
   $('#langBtn').textContent = S.lang === 'ar' ? 'EN' : 'ع';
 
@@ -721,6 +723,7 @@ async function startNewConversation() {
         workspace: S.newWorkspace || null,
         prompt,
         mode: S.newRoomMode || 'team',
+        autoExecute: false,
       });
     }
     S.starting = false;
@@ -862,6 +865,10 @@ function renderChatDetail(forceScroll) {
     const modeChip =
       `<button class="chip clickable mode-chip${isTeam ? ' active' : ''}" data-act="toggle-room-mode" type="button">` +
       `${esc(isTeam ? t('roomModeTeam') : t('roomModeDirect'))}</button>`;
+    const autoRunChip = isTeam
+      ? `<button class="chip clickable${d.autoExecute ? ' active' : ''}" data-act="toggle-room-auto" type="button">` +
+        `${d.autoExecute ? '<span class="sdot ok"></span>' : ''}${esc(t('autoRunChip'))}</button>`
+      : '';
     const partChips = d.participants
       .map((p) => {
         const meta = [p.model, p.effort].filter(Boolean).join(' · ');
@@ -880,7 +887,7 @@ function renderChatDetail(forceScroll) {
         );
       })
       .join('');
-    const roomHtml = modeChip + partChips;
+    const roomHtml = modeChip + autoRunChip + partChips;
     if (roomBar.dataset.html !== roomHtml) {
       roomBar.innerHTML = roomHtml;
       roomBar.dataset.html = roomHtml;
@@ -929,6 +936,7 @@ function renderChatDetail(forceScroll) {
 function stageLabel(stageKey) {
   const map = {
     planning: t('stagePlanning'),
+    discussing: t('stageDiscussing'),
     advising: t('stageAdvising'),
     executing: t('stageExecuting'),
     reviewing: t('stageReviewing'),
@@ -949,13 +957,14 @@ function renderMessages(forceScroll) {
   const items = d.items || [];
   const pending = d.pendingPrompts || [];
   const working = isDetailWorking();
+  const totalChars = items.reduce((acc, it) => acc + (it.text ? it.text.length : 0), 0);
   const sig = JSON.stringify([
     items.length,
-    items.length ? items[items.length - 1].text?.length : 0,
+    totalChars,
     pending.length,
     working,
     d.workflow?.stage || '',
-    d.workflow?.waitingAgent || '',
+    (d.workflow?.waitingNames || []).join(','),
     S.sendingText || '',
     S.echo ? S.echo.text : '',
     S.lang,
@@ -1031,8 +1040,8 @@ function renderMessages(forceScroll) {
     let who;
     if (d.isRoom && d.workflow && d.workflow.active) {
       const st = stageLabel(d.workflow.stage);
-      const ag = d.workflow.waitingAgentName || agentDisplay(d.workflow.waitingAgent);
-      who = ag ? `${st} · ${ag}` : st;
+      const names = (d.workflow.waitingNames || []).join(' · ');
+      who = names ? `${st} · ${names}` : st;
     } else if (d.isRoom) {
       who = (d.participants || []).filter((p) => p.working).map((p) => p.name).join(' · ') || t('working');
     } else {
@@ -1064,11 +1073,13 @@ function ensureComposer() {
 
   wrap.innerHTML =
     `<div class="composer-inner"><div class="composer-box">` +
+    `<div id="queueStrip" class="queue-strip hidden"></div>` +
     `<textarea id="chatInput" rows="1" placeholder="${esc(t('promptPlaceholder'))}" spellcheck="false"></textarea>` +
     `<div class="composer-bar">` +
       `<div class="composer-left" id="composerLeft"></div>` +
       `<div class="composer-right">` +
         `<span class="mic-wrap" data-mic-slot="chatInput">${micSlotHtml('chatInput')}</span>` +
+        `<button class="btn danger sm composer-stop hidden" id="composerStopBtn" data-act="cancel-chat" type="button">${IC.stop} ${esc(t('stopBtn'))}</button>` +
         `<button class="btn primary sm" id="sendBtn" data-act="send" type="button">${IC.send} ${esc(t('sendBtn'))}</button>` +
       `</div>` +
     `</div>` +
@@ -1089,13 +1100,57 @@ function updateComposerControls() {
   const d = S.detail;
   if (!left || !d || !d.live) return;
 
+  // Queued messages strip inside Room composer
+  const qStrip = $('#queueStrip');
+  if (qStrip) {
+    const queued = (d.isRoom && Array.isArray(d.queuedMessages)) ? d.queuedMessages : [];
+    if (queued.length) {
+      const qHtml = queued
+        .map(
+          (q) =>
+            `<span class="queue-pill">` +
+            `<span class="q-lbl">${esc(t('queuedLabel'))}</span>` +
+            `<span class="q-txt" title="${esc(q.text)}">${esc(q.text)}</span>` +
+            `<button class="q-del" data-cancel-queue="${esc(q.id)}" type="button">${IC.x}</button>` +
+            `</span>`
+        )
+        .join('');
+      if (qStrip.dataset.html !== qHtml) {
+        qStrip.innerHTML = qHtml;
+        qStrip.dataset.html = qHtml;
+      }
+      qStrip.classList.remove('hidden');
+    } else {
+      qStrip.classList.add('hidden');
+      if (qStrip.dataset.html) {
+        qStrip.innerHTML = '';
+        qStrip.dataset.html = '';
+      }
+    }
+  }
+
   if (d.isRoom) {
     if ((d.roomMode || 'parallel') === 'team') {
       const lead = (d.participants || []).find((p) => p.role === 'lead') || (d.participants || [])[0];
-      left.innerHTML = `<span class="chip active">${esc(t('teamComposerHint', lead ? lead.name : ''))}</span>`;
+      const leadName = lead ? lead.name : '';
+      const idleWithHistory = !isDetailWorking() && (d.items || []).some((it) => it.role === 'assistant');
+      const roomCtrlHtml =
+        `<span class="chip active">${esc(t('teamComposerHint', leadName))}</span>` +
+        (idleWithHistory
+          ? `<button class="btn sm" data-act="room-discuss" type="button">${IC.repeat} ${esc(t('discussRoundBtn'))}</button>` +
+            `<button class="btn sm auto-on" data-act="room-execute" type="button">${IC.play} ${esc(t('executeLeadBtn', leadName))}</button>`
+          : '');
+      if (left.dataset.html !== roomCtrlHtml) {
+        left.innerHTML = roomCtrlHtml;
+        left.dataset.html = roomCtrlHtml;
+      }
     } else {
       const activeCount = (d.participants || []).filter((p) => p.active).length;
-      left.innerHTML = `<span class="chip">${esc(t('multiSendHint', activeCount))}</span>`;
+      const directHtml = `<span class="chip">${esc(t('multiSendHint', activeCount))}</span>`;
+      if (left.dataset.html !== directHtml) {
+        left.innerHTML = directHtml;
+        left.dataset.html = directHtml;
+      }
     }
   } else {
     const agents = installedAgents();
@@ -1136,10 +1191,13 @@ function updateComposerControls() {
 function syncSendBtn() {
   const ta = $('#chatInput');
   const btn = $('#sendBtn');
+  const stopBtn = $('#composerStopBtn');
   if (!ta || !btn || !S.detail) return;
   const orcaDown = S.state && S.state.orca && !S.state.orca.running;
-  const busy = S.sending || (!S.detail.isRoom && isDetailWorking());
-  btn.disabled = orcaDown || busy || !ta.value.trim();
+  const working = isDetailWorking();
+  if (stopBtn) stopBtn.classList.toggle('hidden', !working);
+  // Keep Send enabled even while working so the user can queue or steer a follow-up anytime!
+  btn.disabled = orcaDown || S.sending || !ta.value.trim();
 }
 
 async function sendActiveMessage() {
@@ -1150,8 +1208,11 @@ async function sendActiveMessage() {
   if (!text) return;
   if (S.state && S.state.orca && !S.state.orca.running) { toast(t('errOrcaDown'), true); return; }
 
+  const wasWorking = isDetailWorking();
   S.sending = true;
-  S.sendingText = text;
+  if (!d.isRoom || !wasWorking) {
+    S.sendingText = text;
+  }
   S.waitBaseline = (d.items || []).filter((x) => x.role === 'assistant').length;
   ta.value = '';
   autosize(ta, 180);
@@ -1160,7 +1221,15 @@ async function sendActiveMessage() {
 
   try {
     if (d.isRoom) {
-      await invoke('send_room_message', { roomId: S.currentId, text, targetAgents: null });
+      const res = await invoke('send_room_message', { roomId: S.currentId, text, targetAgents: null });
+      S.sending = false;
+      S.sendingText = null;
+      if (res && res.queued) {
+        toast(t('queuedToast'));
+      } else {
+        S.echo = { text, at: Date.now() };
+        S.waitUntil = Date.now() + 20000;
+      }
     } else {
       await invoke('send_message', {
         id: S.currentId,
@@ -1169,11 +1238,11 @@ async function sendActiveMessage() {
         model: S.selModel || null,
         effort: S.selEffort || null,
       });
+      S.sending = false;
+      S.sendingText = null;
+      S.echo = { text, at: Date.now() };
+      S.waitUntil = Date.now() + 30000;
     }
-    S.sending = false;
-    S.sendingText = null;
-    S.echo = { text, at: Date.now() };
-    S.waitUntil = Date.now() + 30000;
     await refreshDetail();
     refreshSessions(false);
   } catch (err) {
@@ -1565,7 +1634,15 @@ async function openRoomAgentPopover(anchorEl, agentId) {
    Data Refreshers & Polling
    ========================================================================== */
 async function refreshState(force) {
-  if (S.busyState) return;
+  if (S.busyState) {
+    if (!force) return;
+    let tries = 0;
+    while (S.busyState && tries < 25) {
+      await sleep(100);
+      tries++;
+    }
+    if (S.busyState) return;
+  }
   S.busyState = true;
   try {
     const st = await invoke('get_app_state', { force: !!force });
@@ -1807,6 +1884,18 @@ document.addEventListener('click', async (e) => {
     return;
   }
 
+  // Cancel queued room message
+  const delQ = e.target.closest('[data-cancel-queue]');
+  if (delQ && S.currentId) {
+    try {
+      await invoke('cancel_queued_room_message', { roomId: S.currentId, msgId: delQ.dataset.cancelQueue });
+      await refreshDetail();
+    } catch (err) {
+      toast(friendlyError(err), true);
+    }
+    return;
+  }
+
   // Named actions
   const actEl = e.target.closest('[data-act]');
   if (!actEl) return;
@@ -1870,8 +1959,39 @@ document.addEventListener('click', async (e) => {
   } else if (act === 'toggle-room-mode') {
     if (!S.detail || !S.detail.isRoom || (S.detail.workflow && S.detail.workflow.active)) return;
     const nextMode = (S.detail.roomMode || 'parallel') === 'team' ? 'parallel' : 'team';
-    await invoke('set_room_mode', { roomId: S.currentId, mode: nextMode });
+    await invoke('set_room_mode', { roomId: S.currentId, mode: nextMode, autoExecute: null });
     await refreshDetail();
+  } else if (act === 'toggle-room-auto') {
+    if (!S.detail || !S.detail.isRoom) return;
+    await invoke('set_room_mode', { roomId: S.currentId, mode: null, autoExecute: !S.detail.autoExecute });
+    await refreshDetail();
+  } else if (act === 'room-discuss') {
+    if (!S.detail || !S.detail.isRoom) return;
+    try {
+      await invoke('room_discuss_round', { roomId: S.currentId });
+      S.waitUntil = Date.now() + 18000;
+      await refreshDetail();
+    } catch (err) {
+      toast(friendlyError(err), true);
+    }
+  } else if (act === 'room-execute') {
+    if (!S.detail || !S.detail.isRoom) return;
+    try {
+      await invoke('room_execute_lead', { roomId: S.currentId });
+      S.waitUntil = Date.now() + 18000;
+      await refreshDetail();
+    } catch (err) {
+      toast(friendlyError(err), true);
+    }
+  } else if (act === 'refresh-limits') {
+    const btn = $('#refreshLimitsBtn');
+    if (btn) btn.classList.add('spinning');
+    try {
+      await refreshState(true);
+      toast(t('limitsUpdated'));
+    } finally {
+      if (btn) btn.classList.remove('spinning');
+    }
   } else if (act === 'cancel-handoff') {
     S.selAgent = S.detail ? S.detail.agent : null;
     renderChatDetail(false);

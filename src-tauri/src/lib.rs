@@ -118,10 +118,13 @@ async fn create_room(
     workspace: Option<String>,
     prompt: String,
     mode: Option<String>,
+    auto_execute: Option<bool>,
 ) -> Result<Value, String> {
-    tokio::task::spawn_blocking(move || rooms::create_room(participants, workspace, prompt, mode))
-        .await
-        .map_err(|e| e.to_string())?
+    tokio::task::spawn_blocking(move || {
+        rooms::create_room(participants, workspace, prompt, mode, auto_execute)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -153,8 +156,33 @@ async fn update_room_participant(
 }
 
 #[tauri::command]
-async fn set_room_mode(room_id: String, mode: String) -> Result<Value, String> {
-    tokio::task::spawn_blocking(move || rooms::set_room_mode(&room_id, &mode))
+async fn set_room_mode(
+    room_id: String,
+    mode: Option<String>,
+    auto_execute: Option<bool>,
+) -> Result<Value, String> {
+    tokio::task::spawn_blocking(move || rooms::set_room_mode(&room_id, mode.as_deref(), auto_execute))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn room_discuss_round(room_id: String) -> Result<Value, String> {
+    tokio::task::spawn_blocking(move || rooms::trigger_discuss_round(&room_id))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn room_execute_lead(room_id: String) -> Result<Value, String> {
+    tokio::task::spawn_blocking(move || rooms::trigger_execute_lead(&room_id))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn cancel_queued_room_message(room_id: String, msg_id: String) -> Result<Value, String> {
+    tokio::task::spawn_blocking(move || rooms::cancel_queued_message(&room_id, &msg_id))
         .await
         .map_err(|e| e.to_string())?
 }
@@ -583,6 +611,9 @@ pub fn run() {
             send_room_message,
             update_room_participant,
             set_room_mode,
+            room_discuss_round,
+            room_execute_lead,
+            cancel_queued_room_message,
             promote_to_room,
             cancel_chat,
             rename_chat,
