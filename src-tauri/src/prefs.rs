@@ -19,8 +19,9 @@ pub struct UserPrefs {
     pub recent_workspaces: Vec<String>,
     #[serde(default)]
     pub last_workspace: Option<String>,
-    #[serde(default = "default_true")]
-    pub minimize_to_tray: bool,
+    /// Off: closing the window closes Orca Control and Orca. (Replaces `minimizeToTray`, which was on.)
+    #[serde(default)]
+    pub keep_in_tray: bool,
     #[serde(default = "default_true")]
     pub notifications: bool,
     #[serde(default = "default_orca_mode")]
@@ -51,7 +52,7 @@ impl Default for UserPrefs {
             hidden_providers: Vec::new(),
             recent_workspaces: Vec::new(),
             last_workspace: None,
-            minimize_to_tray: true,
+            keep_in_tray: false,
             notifications: true,
             orca_preferred_mode: default_orca_mode(),
             last_session_id: None,

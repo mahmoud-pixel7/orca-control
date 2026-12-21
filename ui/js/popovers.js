@@ -70,7 +70,7 @@ const PANELS = {
   engine() {
     const o = (S.state && S.state.orca) || {};
     const diag = (S.state && S.state.diagnostics) || {};
-    const btn = (name, icon, label, cls) => `<button class="${cls || ''}" data-act="${name}" data-focus="${name}"${S.engineBusy ? ' disabled' : ''} type="button">${icon} ${esc(label)}</button>`;
+    const btn = (name, icon, label, cls) => `<button class="${cls || ''}" data-act="${name}" data-focus="${name}"${orcaStarting() ? ' disabled' : ''} type="button">${icon} ${esc(label)}</button>`;
     return (
       `<h2>${esc(t('engineTitle'))}</h2>` +
       `<div><div class="pop-line"><span>${esc(t('version'))}</span><bdi>${esc(o.version || '—')}</bdi></div>` +
@@ -89,7 +89,7 @@ const PANELS = {
     const providers = (S.state && S.state.limits && S.state.limits.providers) || [];
     return (
       `<h2>${esc(t('settingsTitle'))}</h2><div>` +
-      toggle('minimizeToTray', t('minimizeToTray'), prefs.minimizeToTray !== false) +
+      toggle('keepInTray', t('keepInTray'), !!prefs.keepInTray) +
       toggle('notifications', t('notifications'), prefs.notifications !== false) +
       `</div>${providers.length ? `<hr><h3>${esc(t('shownLimits'))}</h3><div>${providers.map((x) => toggle('provider', x.name, x.visible, `data-arg="${esc(x.id)}"`)).join('')}</div>` : ''}<hr>` +
       `<button class="btn sm quiet" data-act="refresh-all" type="button">${IC.refresh} ${esc(t('refreshAll'))}</button>`
@@ -237,7 +237,7 @@ async function panelChange(el) {
     return saveChain(p);
   } else if (d.toggle === 'provider') {
     await setProvider(d.arg, el.checked);
-  } else if (d.toggle === 'minimizeToTray' || d.toggle === 'notifications') {
+  } else if (d.toggle === 'keepInTray' || d.toggle === 'notifications') {
     return savePrefs({ [d.toggle]: el.checked });
   } else if (d.toggle === 'awake') {
     p.draft.awake = el.checked;

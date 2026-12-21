@@ -42,10 +42,12 @@ function homeTop() {
   const many = S.picked.length > 1;
   const team = many && S.roomMode === 'team';
   let html = `<header><h1>${esc(t(many ? 'homeTitleRoom' : 'homeTitle'))}</h1><p>${esc(t(!many ? 'homeHint' : team ? 'teamHint' : 'directHint'))}</p></header>`;
-  if (S.state && !orcaUp()) {
+  if (S.state && !orcaUp() && orcaStarting()) {
+    html += `<div class="notice"><span class="spin s"></span><p>${esc(t('orcaOpening'))}</p></div>`;
+  } else if (S.state && !orcaUp()) {
     html +=
       `<div class="notice"><span class="dot bad"></span><p class="grow">${esc(t('orcaDownHome'))}</p>` +
-      `<button class="btn sm primary" data-act="start-headless"${S.engineBusy ? ' disabled' : ''} type="button">${S.engineBusy ? '<span class="spin s"></span>' : IC.play} ${esc(t('startOrca'))}</button></div>`;
+      `<button class="btn sm primary" data-act="start-headless" type="button">${IC.play} ${esc(t('startOrca'))}</button></div>`;
   }
   if (!agents.length) {
     return html + (S.state && !orcaUp() ? '' : `<div class="notice"><span class="spin s"></span><p>${esc(t('loadingAgents'))}</p></div>`);

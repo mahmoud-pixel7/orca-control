@@ -132,8 +132,9 @@ function renderLimits() {
 function renderFoot() {
   const o = (S.state && S.state.orca) || {};
   const stale = ((S.state && S.state.diagnostics) || {}).staleCount > 0;
-  const mode = !S.state ? 'loading' : !o.running ? 'engineStopped' : o.mode === 'desktop' ? 'engineDesktop' : 'engineHeadless';
-  const cls = !S.state ? '' : !o.running ? 'bad' : stale || o.reachable === false ? 'warn' : 'ok';
+  const opening = !o.running && orcaStarting();
+  const mode = !S.state ? 'loading' : opening ? 'orcaOpening' : !o.running ? 'engineStopped' : o.mode === 'desktop' ? 'engineDesktop' : 'engineHeadless';
+  const cls = !S.state || opening ? '' : !o.running ? 'bad' : stale || o.reachable === false ? 'warn' : 'ok';
   paint(
     $('#sideFoot'),
     `<button class="engine" data-pop="engine" data-focus="engine" type="button"><span class="dot ${cls}"></span><span>${esc(t(mode))}</span></button>` +

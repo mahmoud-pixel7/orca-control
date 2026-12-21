@@ -808,6 +808,30 @@ fn session_agents_used(rec: &Value, extra: &[String], current: &str) -> Vec<Stri
     out
 }
 
+/// The agents' own ids for an Orca chat, one for each agent it went through. Their transcript files
+/// carry these ids.
+fn native_ids(rec: &Value) -> Vec<String> {
+    let mut ids: Vec<String> = Vec::new();
+    for link in rec["providerHandleChain"].as_array().into_iter().flatten() {
+        let id = ["threadId", "sessionId", "nativeId"].iter().find_map(|k| link["handle"][*k].as_str());
+        if let Some(id) = id.filter(|id| id.len() >= 8 && !ids.iter().any(|known| known == id)) {
+            ids.push(id.to_string());
+        }
+    }
+    ids
+}
+
+/// When a chat last moved. Orca touches a record's own `updatedAt` whenever it opens or closes, so that
+/// one only counts for a chat with no turn yet.
+fn last_activity(row: &Value, rec: &Value) -> i64 {
+    let at = |v: Option<&Value>| v.and_then(Value::as_i64);
+    at(row.get("updatedAt"))
+        .max(at(rec.pointer("/lastTurn/at")))
+        .or_else(|| at(rec.get("updatedAt")))
+        .or_else(|| at(rec.get("createdAt")))
+        .unwrap_or(0)
+}
+
 pub fn load_orca_sessions() -> (Vec<Value>, Option<String>) {
     let (live_rows, live_error) = load_live_agents();
     let mut live_map: HashMap<String, Value> = HashMap::new();
@@ -862,19 +886,7 @@ pub fn load_orca_sessions() -> (Vec<Value>, Option<String>) {
             .and_then(|v| v.as_str())
             .unwrap_or("codex")
             .to_string();
-        let mut updated = row
-            .get("updatedAt")
-            .or_else(|| rec.get("updatedAt"))
-            .or_else(|| rec.get("createdAt"))
-            .and_then(|v| v.as_i64())
-            .unwrap_or(0);
-        if let Some(at) = rec
-            .get("lastTurn")
-            .and_then(|t| t.get("at"))
-            .and_then(|v| v.as_i64())
-        {
-            updated = updated.max(at);
-        }
+        let updated = last_activity(&row, &rec);
         let mut state = row
             .get("state")
             .and_then(|v| v.as_str())
@@ -908,6 +920,8 @@ pub fn load_orca_sessions() -> (Vec<Value>, Option<String>) {
             "agentName": agent_display_name(&agent),
             "monogram": agent_monogram(&agent),
             "agentsUsed": session_agents_used(&rec, &[], &agent),
+            "nativeIds": native_ids(&rec),
+            "createdAt": rec["createdAt"],
             "live": true,
             "readOnly": false,
             "title": live_title(&row, &rec),
@@ -2134,6 +2148,12 @@ pub fn get_all_sessions(force: bool) -> Value {
     let room_sids = crate::rooms::all_room_orca_session_ids();
     let room_titles = crate::rooms::all_room_titles();
 
+    let native: Vec<String> = orca_raw
+        .iter()
+        .flat_map(|it| it["nativeIds"].as_array().into_iter().flatten())
+        .filter_map(|v| v.as_str().map(str::to_string))
+        .collect();
+
     // Hide individual Orca sessions that belong to a Multi-Agent Room
     let orca_items: Vec<Value> = orca_raw
         .into_iter()
@@ -2151,7 +2171,8 @@ pub fn get_all_sessions(force: bool) -> Value {
         .unwrap_or_default();
 
     // Deduplicate archive items that mirror an already-listed live Orca session or internal Room prompt
-    let mut live_sigs: Vec<(String, i64)> = orca_items
+    // (title, first and last moment); an earlier agent's file ends somewhere inside the chat's life
+    let mut live_sigs: Vec<(String, i64, i64)> = orca_items
         .iter()
         .map(|it| {
             let t = it
@@ -2161,10 +2182,10 @@ pub fn get_all_sessions(force: bool) -> Value {
                 .trim()
                 .to_lowercase();
             let u = it.get("updatedAt").and_then(|v| v.as_i64()).unwrap_or(0);
-            (t, u)
+            (t, it["createdAt"].as_i64().unwrap_or(u).min(u), u)
         })
         .collect();
-    live_sigs.extend(room_titles);
+    live_sigs.extend(room_titles.into_iter().map(|(t, at)| (t, at, at)));
 
     let mut deduped_arch = Vec::new();
     for item in arch_raw {
@@ -2177,12 +2198,15 @@ pub fn get_all_sessions(force: bool) -> Value {
         let upd = item.get("updatedAt").and_then(|v| v.as_i64()).unwrap_or(0);
         let is_internal_room_prompt = title.starts_with("[team mode")
             || title.starts_with("[team room")
-            || title.starts_with("[shared room context");
+            || title.starts_with("[shared room context")
+            || title.starts_with("[conversation context carried over");
+        let id = item["id"].as_str().unwrap_or("");
         let is_dup = is_internal_room_prompt
+            || native.iter().any(|n| id.contains(n.as_str()))
             || (!title.is_empty()
                 && live_sigs
                     .iter()
-                    .any(|(lt, lu)| lt == &title && (lu - upd).abs() < 300_000));
+                    .any(|(lt, from, to)| lt == &title && upd > from - 300_000 && upd < to + 300_000));
         if !is_dup {
             deduped_arch.push(item);
         }
@@ -2515,6 +2539,30 @@ pub fn build_app_state(force: bool) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_chat_knows_the_ids_of_its_transcripts() {
+        let rec = json!({ "providerHandleChain": [
+            { "handle": { "provider": "claude", "sessionId": "e0151088-fc75", "leafUuid": "x" } },
+            { "handle": { "provider": "claude", "sessionId": "e0151088-fc75", "leafUuid": "y" } },
+            { "handle": { "provider": "codex", "threadId": "01a29a6f-8d26" } },
+            { "handle": { "transport": "acp", "nativeId": "ses_d6673168" } },
+            { "handle": {} },
+        ] });
+        assert_eq!(native_ids(&rec), ["e0151088-fc75", "01a29a6f-8d26", "ses_d6673168"]);
+        assert!(native_ids(&json!({})).is_empty());
+    }
+
+    #[test]
+    fn opening_orca_does_not_make_old_chats_look_new() {
+        let rec = json!({ "createdAt": 10, "updatedAt": 900, "lastTurn": { "at": 50 } });
+        assert_eq!(last_activity(&json!({}), &rec), 50);
+        assert_eq!(last_activity(&json!({ "updatedAt": 70 }), &rec), 70);
+        assert_eq!(last_activity(&json!({ "updatedAt": 20 }), &rec), 50);
+        assert_eq!(last_activity(&json!({}), &json!({ "createdAt": 10, "updatedAt": 30 })), 30);
+        assert_eq!(last_activity(&json!({}), &json!({})), 0);
+    }
+
 
     #[test]
     fn opencode_visibility_explicit_show_and_favorites() {

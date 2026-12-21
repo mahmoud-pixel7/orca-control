@@ -114,6 +114,7 @@ const ERROR_TEXT = {
   ORCA_NOT_RUNNING: 'errOrcaDown',
   'Orca runtime unreachable': 'errOrcaDown',
   ORCA_NOT_INSTALLED: 'errOrcaMissing',
+  ORCA_START_FAILED: 'errOrcaStart',
   ORCA_TIMEOUT: 'errOrcaTimeout',
   WORKSPACE_NOT_FOUND: 'errWorkspaceMissing',
   WORKSPACE_REGISTER_FAILED: 'errWorkspaceRegister',
@@ -160,13 +161,15 @@ async function attempt(run, button) {
   }
 }
 
-function confirmDialog({ title, body, action, danger }) {
+/** Resolves to true, false, or 'other' for the optional middle button. */
+function confirmDialog({ title, body, action, danger, other }) {
   return new Promise((resolve) => {
     const dlg = document.createElement('dialog');
     dlg.className = 'confirm';
     dlg.innerHTML =
       `<h2>${esc(title)}</h2>${body ? `<p>${esc(body)}</p>` : ''}` +
       `<div class="row end"><button class="btn" value="no" type="button">${esc(t('cancel'))}</button>` +
+      (other ? `<button class="btn" value="other" type="button">${esc(other)}</button>` : '') +
       `<button class="btn ${danger ? 'danger' : 'primary'}" value="yes" type="button">${esc(action)}</button></div>`;
     document.body.appendChild(dlg);
     const done = (ok) => {
@@ -176,14 +179,14 @@ function confirmDialog({ title, body, action, danger }) {
     };
     dlg.addEventListener('click', (e) => {
       if (e.target === dlg) done(false);
-      else if (e.target.value) done(e.target.value === 'yes');
+      else if (e.target.value) done(e.target.value === 'other' ? 'other' : e.target.value === 'yes');
     });
     dlg.addEventListener('cancel', (e) => {
       e.preventDefault();
       done(false);
     });
     dlg.showModal();
-    $('button[value="yes"]', dlg).focus();
+    $(other ? 'button[value="other"]' : 'button[value="yes"]', dlg).focus();
   });
 }
 
@@ -245,6 +248,7 @@ const mark = (id, cls) =>
 const joinNames = (names) => names.join(S.lang === 'ar' ? '، ' : ', ');
 
 const orcaUp = () => !!(S.state && S.state.orca && S.state.orca.running);
+const orcaStarting = () => !!(S.engineBusy || (S.state && S.state.orca && S.state.orca.starting));
 const busyChats = () => (S.sessions || []).filter((x) => x.state === 'working' || x.state === 'waiting').length;
 
 /** Limits for an agent: `{ left, provider }`, where `left` is the percent still available. */

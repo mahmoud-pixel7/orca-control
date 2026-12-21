@@ -304,3 +304,24 @@ fn ui_command(cmd: &str, a: &Value) -> Result<Value, String> {
         }
     })
 }
+
+/// Lists what the app would close as Orca's hidden browser, without closing it.
+#[test]
+#[ignore]
+fn live_hidden_browser() {
+    let all = crate::processes::orca_processes();
+    println!("  orca processes {}, {} MB", all.len(), crate::processes::memory_mb(&all));
+    println!("  hidden browser {:?}", crate::processes::hidden_browser());
+}
+
+/// Prints the chats as the side list gets them.
+#[test]
+#[ignore]
+fn live_list() {
+    let all = crate::sessions::get_all_sessions(true);
+    let items = all["items"].as_array().cloned().unwrap_or_default();
+    println!("  {} items", items.len());
+    for it in items.iter().take(60) {
+        println!("  {} | {} | {}", it["source"].as_str().unwrap_or(""), it["state"].as_str().unwrap_or(""), it["title"].as_str().unwrap_or("").chars().take(50).collect::<String>());
+    }
+}

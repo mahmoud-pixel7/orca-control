@@ -319,6 +319,7 @@ const toolLine = (a) => (a && (a.tool || a.detail) ? `<span class="tool">${esc([
 function statusHtml() {
   const d = S.detail;
   const w = d.workflow || {};
+  if (S.state && orcaStarting() && (d.offline || !orcaUp())) return `<span class="spin s"></span><p>${esc(t('orcaOpening'))}</p>`;
   if (d.offline || S.detailMisses >= 3 || (S.state && !orcaUp())) {
     return `<span class="dot bad"></span><p>${esc(t('orcaLost'))}</p>${act('start-headless', t('startOrca'), 'primary', S.engineBusy ? 'disabled' : '')}`;
   }

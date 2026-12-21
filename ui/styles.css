@@ -162,11 +162,12 @@ bdi, .tool { unicode-bidi: isolate; }
 .search span { position: absolute; inset-inline-start: 10px; top: 9px; color: var(--text-3); }
 .search input { width: 100%; height: 34px; padding-inline: 33px 10px; border-radius: var(--r-s); border: 1px solid transparent; background: var(--raised); }
 .search input::placeholder { color: var(--text-3); }
-.side-filters { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 10px 14px 6px; }
+.side-filters { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 2px; padding: 10px 14px 6px; }
 .side-filters .tabs { padding: 0; background: none; }
-.side-filters .tabs button { padding: 0 7px; }
+.side-filters .tabs button { padding: 0 5px; }
 .side-filters .tabs button[aria-pressed='true'] { background: var(--raised); box-shadow: none; }
-.side-filters .sel { flex: 1; max-width: 104px; padding: 0; font-size: 12.5px; }
+/* As wide as the chosen name; a long one moves to its own line instead of being cut */
+.side-filters .sel { flex: none; width: auto; max-width: 100%; field-sizing: content; padding-inline-start: 2px; font-size: 12.5px; }
 .side-list { flex: 1; min-height: 0; overflow-y: auto; padding: 0 8px 12px; }
 .side-group { padding: 12px 8px 4px; color: var(--text-3); font-size: 12px; font-weight: 500; }
 .chat-row { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; column-gap: 10px; width: 100%; padding: 7px 8px; border-radius: 10px; text-align: start; }
@@ -375,7 +376,5 @@ dialog::backdrop { background: rgb(0 0 0 / .5); }
 @media (max-width: 1040px) {
   #shell { grid-template-columns: 252px minmax(0, 1fr); }
   .chat-head .btn.quiet span { display: none; }
-  .side-filters { flex-wrap: wrap; }
-  .side-filters .sel { flex: none; max-width: none; padding: 0 4px; }
 }
 @media (prefers-reduced-motion: reduce) { * { animation-duration: 3s !important; transition: none !important; } }

@@ -7,6 +7,7 @@ mod orca_control;
 mod orca_rpc;
 mod paths;
 mod prefs;
+mod processes;
 mod rooms;
 mod sessions;
 mod sqlite_win;
@@ -21,10 +22,11 @@ use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::os::windows::process::CommandExt;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Manager, WindowEvent};
+use tauri::{AppHandle, Emitter, Manager, WindowEvent};
 use tauri_plugin_notification::NotificationExt;
 
 // ---------------------------------------------------------------------------
@@ -544,12 +546,12 @@ fn spawn_approval_watcher(app: AppHandle) {
                         .unwrap_or("Action needed");
                     let (n_title, n_body) = if p.lang == "ar" {
                         (
-                            format!("{agent} مستني إذنك"),
+                            format!("{agent} مستني ردك"),
                             title_txt.to_string(),
                         )
                     } else {
                         (
-                            format!("{agent} needs approval"),
+                            format!("{agent} is waiting for you"),
                             title_txt.to_string(),
                         )
                     };
@@ -565,6 +567,76 @@ fn spawn_approval_watcher(app: AppHandle) {
     });
 }
 
+// ---------------------------------------------------------------------------
+// Closing: Orca goes with the app
+// ---------------------------------------------------------------------------
+
+static CLOSING: AtomicBool = AtomicBool::new(false);
+/// The app was opened again while it was still closing.
+static REOPEN: AtomicBool = AtomicBool::new(false);
+
+/// `(chats and rooms working now, those waiting for a limit to come back)`.
+fn unfinished_work() -> (usize, usize) {
+    // Nothing can be going on in an Orca that is still coming up or does not answer
+    let up = !orca_control::is_starting() && orca_rpc::runtime_rpc("status.get", json!({}), 1_500).is_ok();
+    if !up {
+        return (0, auto_continue::waiting_count());
+    }
+    let sessions = sessions::get_all_sessions(false);
+    let rows = sessions["items"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+    let count = |states: &[&str]| {
+        rows.iter()
+            .filter(|r| r["live"] == json!(true) && r["state"].as_str().map_or(false, |s| states.contains(&s)))
+            .count()
+    };
+    (count(&["working", "waiting"]), count(&["waiting_reset"]) + auto_continue::waiting_count())
+}
+
+/// Closes the app, after asking on the page when that would cut something off.
+fn request_close(app: AppHandle) {
+    std::thread::spawn(move || {
+        let (working, waiting) = unfinished_work();
+        if working + waiting == 0 {
+            quit(app);
+        } else {
+            show_main_window(&app);
+            let _ = app.emit("confirm-close", json!({ "working": working, "waiting": waiting }));
+        }
+    });
+}
+
+fn quit(app: AppHandle) {
+    if CLOSING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.hide();
+    }
+    std::thread::spawn(move || {
+        let _ = hex_dictation::cancel_dictation();
+        orca_control::stop_with_app();
+        let handle = app.clone();
+        let _ = app.run_on_main_thread(move || {
+            if REOPEN.load(Ordering::SeqCst) {
+                // Gives up its place as the only copy first, or the new one would hand over to it
+                tauri_plugin_single_instance::destroy(&handle);
+                let _ = std::env::current_exe().and_then(|exe| std::process::Command::new(exe).spawn());
+            }
+            handle.exit(0);
+        });
+    });
+}
+
+/// The answer to `confirm-close`: close everything, or carry on in the tray.
+#[tauri::command]
+fn close_app(app: AppHandle, keep_running: bool) {
+    if !keep_running {
+        quit(app);
+    } else if let Some(win) = app.get_webview_window("main") {
+        let _ = win.hide();
+    }
+}
+
 fn show_main_window(app: &AppHandle) {
     if let Some(win) = app.get_webview_window("main") {
         let _ = win.unminimize();
@@ -578,7 +650,11 @@ pub fn run() {
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_window_state::Builder::default().build())
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
-            show_main_window(app);
+            if CLOSING.load(Ordering::SeqCst) {
+                REOPEN.store(true, Ordering::SeqCst);
+            } else {
+                show_main_window(app);
+            }
         }))
         .setup(|app| {
             let show_i = MenuItem::with_id(app, "show", "Open Orca Control", true, None::<&str>)?;
@@ -605,10 +681,7 @@ pub fn run() {
                             let _ = orca_control::start_orca("desktop");
                         });
                     }
-                    "quit" => {
-                        let _ = hex_dictation::cancel_dictation();
-                        app.exit(0);
-                    }
+                    "quit" => quit(app.clone()),
                     _ => {}
                 })
                 .on_tray_icon_event(|tray, event| {
@@ -636,6 +709,7 @@ pub fn run() {
                 };
                 let _ = win.set_theme(Some(theme));
             }
+            orca_control::start_with_app(app.handle().clone());
             spawn_approval_watcher(app.handle().clone());
             auto_continue::spawn_watcher(app.handle().clone());
             orca_control::spawn_agent_update_watcher(app.handle().clone());
@@ -644,9 +718,11 @@ pub fn run() {
         })
         .on_window_event(|window, event| {
             if let WindowEvent::CloseRequested { api, .. } = event {
-                if prefs::get_prefs().minimize_to_tray {
-                    api.prevent_close();
+                api.prevent_close();
+                if prefs::get_prefs().keep_in_tray {
                     let _ = window.hide();
+                } else {
+                    request_close(window.app_handle().clone());
                 }
             }
         })
@@ -686,6 +762,7 @@ pub fn run() {
             hex_cancel,
             get_home_path,
             open_link,
+            close_app,
             pick_folder,
         ])
         .run(tauri::generate_context!())

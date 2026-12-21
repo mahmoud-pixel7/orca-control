@@ -1,5 +1,7 @@
 use crate::orca_rpc::{self, cache_get_or_load, cache_invalidate, CREATE_NO_WINDOW};
+use crate::limits::agent_display_name;
 use crate::paths;
+use crate::processes;
 use crate::sqlite_win::{SqlParam, SqliteConn};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
@@ -7,124 +9,68 @@ use std::collections::HashMap;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{Duration, SystemTime};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant, SystemTime};
+use parking_lot::Mutex;
 use tauri::{AppHandle, Emitter};
 
 const DETACHED_PROCESS: u32 = 0x0000_0008;
 const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
 
-/// Detects whether Orca is running in `headless`, `desktop`, or `stopped` mode
-/// and measures real Orca working-set memory (MB).
-pub fn inspect_orca_processes(force: bool) -> (String, f64, u32) {
-    let val = cache_get_or_load("orca:proc_mem", Duration::from_secs(15), force, || {
-        let ps = r#"
-$procs = Get-CimInstance Win32_Process -Filter "Name='Orca.exe' OR Name='orca.exe'" -ErrorAction SilentlyContinue
-$mode = 'stopped'
-$ram = 0
-$cnt = 0
-foreach ($p in $procs) {
-  $cnt++
-  $gp = Get-Process -Id $p.ProcessId -ErrorAction SilentlyContinue
-  if ($gp) { $ram += $gp.WorkingSet64 }
-  $cmd = [string]$p.CommandLine
-  if ($cmd -match '--type=renderer' -and $cmd -notmatch 'browser-sidecar') { $mode = 'desktop' }
-  elseif ($mode -eq 'stopped' -and ($cmd -match 'orcad|serve|daemon|browser-sidecar')) { $mode = 'headless' }
-}
-if ($cnt -gt 0 -and $mode -eq 'stopped') { $mode = 'headless' }
-Write-Output ("$mode|" + [math]::Round($ram / 1MB, 1) + "|$cnt")
-"#;
-        let out = Command::new("powershell.exe")
-            .args(["-NoProfile", "-NonInteractive", "-Command", ps])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .creation_flags(CREATE_NO_WINDOW)
-            .output();
+/// One start or stop at a time
+static ENGINE: Mutex<()> = Mutex::new(());
+/// Orca is on its way up; the page shows that instead of "off"
+static STARTING: AtomicBool = AtomicBool::new(false);
+/// The full Orca window was opened from here, so it is closed from here too
+static OPENED_DESKTOP: AtomicBool = AtomicBool::new(false);
 
-        if let Ok(o) = out {
-            let s = String::from_utf8_lossy(&o.stdout).trim().to_string();
-            let parts: Vec<&str> = s.split('|').collect();
-            if parts.len() >= 3 {
-                let mode = parts[0].to_string();
-                let mb = parts[1].parse::<f64>().unwrap_or(0.0);
-                let cnt = parts[2].parse::<u32>().unwrap_or(0);
-                return json!({ "mode": mode, "ram": mb, "cnt": cnt });
-            }
-        }
-        json!({ "mode": "stopped", "ram": 0.0, "cnt": 0 })
+/// `(memory in MB, number of processes)` of Orca itself, without the agents it runs.
+fn measure_orca() -> (f64, u32) {
+    let v = cache_get_or_load("orca:proc_mem", Duration::from_secs(10), false, || {
+        let list = processes::orca_processes();
+        json!({ "ram": processes::memory_mb(&list), "count": list.len() })
     });
-    let mode = val
-        .get("mode")
-        .and_then(|v| v.as_str())
-        .unwrap_or("stopped")
-        .to_string();
-    let ram = val.get("ram").and_then(|v| v.as_f64()).unwrap_or(0.0);
-    let cnt = val.get("cnt").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
-    (mode, ram, cnt)
+    (v["ram"].as_f64().unwrap_or(0.0), v["count"].as_u64().unwrap_or(0) as u32)
+}
+
+/// Process ID Orca wrote down for its server.
+fn runtime_pid() -> Option<u32> {
+    let raw = std::fs::read(paths::orca_runtime_json()).ok()?;
+    let v: Value = serde_json::from_slice(&raw).ok()?;
+    v.get("pid")?.as_u64().map(|p| p as u32)
 }
 
 pub fn load_status() -> Value {
-    let (proc_mode, ram_mb, proc_count) = inspect_orca_processes(false);
-    match orca_rpc::run_orca_json(&["status".into(), "--json".into()], 8) {
-        Ok(data) => {
-            let result = data.get("result").cloned().unwrap_or_else(|| json!({}));
-            let app = result.get("app").cloned().unwrap_or_else(|| json!({}));
-            let runtime = result.get("runtime").cloned().unwrap_or_else(|| json!({}));
-            let running = app.get("running").and_then(|v| v.as_bool()).unwrap_or(false)
-                || runtime.get("reachable").and_then(|v| v.as_bool()).unwrap_or(false);
-            let reachable = runtime
-                .get("reachable")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
-            let mode = if !running {
-                "stopped".to_string()
-            } else if proc_mode == "stopped" {
-                "headless".to_string()
-            } else {
-                proc_mode
-            };
-            json!({
-                "running": running,
-                "reachable": reachable,
-                "mode": mode,
-                "ramMb": ram_mb,
-                "processCount": proc_count,
-                "state": runtime.get("state").and_then(|v| v.as_str()).unwrap_or("unknown"),
-                "version": runtime.get("appVersion").and_then(|v| v.as_str()),
-                "pid": app.get("pid").and_then(|v| v.as_i64()),
-                "runtimeId": runtime.get("runtimeId").and_then(|v| v.as_str()),
-                "installed": paths::orca_cli().is_file(),
-                "error": Value::Null,
-            })
+    let (ram_mb, count) = measure_orca();
+    let mut out = json!({
+        "running": false,
+        "reachable": false,
+        "starting": STARTING.load(Ordering::Relaxed),
+        "mode": "stopped",
+        "ramMb": ram_mb,
+        "processCount": count,
+        "state": "not_running",
+        "version": Value::Null,
+        "pid": Value::Null,
+        "runtimeId": Value::Null,
+        "installed": paths::orca_cli().is_file(),
+        "error": Value::Null,
+    });
+    match orca_rpc::runtime_rpc("status.get", json!({}), 5_000) {
+        Ok(res) => {
+            // The background server has no window to offer; the full app does
+            let headless = res.get("desktopWindowStatus").and_then(|v| v.as_str()) == Some("blocked");
+            out["running"] = json!(true);
+            out["reachable"] = json!(true);
+            out["mode"] = json!(if headless { "headless" } else { "desktop" });
+            out["state"] = json!("ready");
+            out["version"] = res.get("appVersion").cloned().unwrap_or(Value::Null);
+            out["runtimeId"] = res.get("runtimeId").cloned().unwrap_or(Value::Null);
+            out["pid"] = json!(runtime_pid());
         }
-        // The CLI can time out on a busy machine; a live connection proves Orca is up
-        Err(_) if proc_count > 0 && orca_rpc::runtime_rpc("agent.list", json!({}), 4_000).is_ok() => json!({
-            "running": true,
-            "reachable": true,
-            "mode": if proc_mode == "stopped" { "headless".to_string() } else { proc_mode },
-            "ramMb": ram_mb,
-            "processCount": proc_count,
-            "state": "ready",
-            "version": Value::Null,
-            "pid": Value::Null,
-            "runtimeId": Value::Null,
-            "installed": true,
-            "error": Value::Null,
-        }),
-        Err(err) => json!({
-            "running": false,
-            "reachable": false,
-            "mode": "stopped",
-            "ramMb": ram_mb,
-            "processCount": proc_count,
-            "state": "not_running",
-            "version": Value::Null,
-            "pid": Value::Null,
-            "runtimeId": Value::Null,
-            "installed": paths::orca_cli().is_file(),
-            "error": err,
-        }),
+        Err(err) => out["error"] = json!(err),
     }
+    out
 }
 
 pub fn get_status(force: bool) -> Value {
@@ -132,6 +78,17 @@ pub fn get_status(force: bool) -> Value {
 }
 
 pub fn load_accounts() -> Value {
+    // Same request `orca account list` makes, without starting the command line for it
+    let direct = orca_rpc::runtime_rpc(
+        "accounts.list",
+        json!({ "refreshUsage": false, "refreshStaleUsage": true }),
+        14_000,
+    );
+    match direct {
+        Ok(data) => return json!({ "ok": true, "data": data, "error": Value::Null }),
+        Err(err) if err == "ORCA_NOT_RUNNING" => return json!({ "ok": false, "data": {}, "error": err }),
+        Err(_) => {}
+    }
     match orca_rpc::run_orca_json(&["account".into(), "list".into(), "--json".into()], 14) {
         Ok(data) => {
             if data.get("ok").and_then(|v| v.as_bool()) == Some(false) {
@@ -153,7 +110,35 @@ pub fn get_accounts(force: bool) -> Value {
     cache_get_or_load("orca:accounts", Duration::from_secs(12), force, load_accounts)
 }
 
+/// The agents Orca found and the user did not switch off, in Orca's own order.
+fn enabled_agents(res: &Value) -> Vec<Value> {
+    let off: Vec<&str> = res
+        .pointer("/settings/disabledTuiAgents")
+        .and_then(|v| v.as_array())
+        .map(|a| a.iter().filter_map(|v| v.as_str()).collect())
+        .unwrap_or_default();
+    let default = res.pointer("/settings/defaultTuiAgent").and_then(|v| v.as_str());
+    res.get("agents")
+        .and_then(|v| v.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|v| v.as_str())
+        .filter(|id| !off.contains(id))
+        .map(|id| json!({ "id": id, "name": agent_display_name(id), "default": default == Some(id) }))
+        .collect()
+}
+
 pub fn load_installed_agents() -> Value {
+    match orca_rpc::runtime_rpc("preflight.installedAgents", json!({}), 10_000) {
+        Ok(res) => {
+            let rows = enabled_agents(&res);
+            if !rows.is_empty() {
+                return json!({ "ok": true, "agents": rows, "error": Value::Null });
+            }
+        }
+        Err(err) if err == "ORCA_NOT_RUNNING" => return json!({ "ok": false, "agents": [], "error": err }),
+        Err(_) => {}
+    }
     match orca_rpc::run_orca_json(&["agent".into(), "installed".into(), "--json".into()], 10)
         .and_then(orca_rpc::unwrap_cli_result)
     {
@@ -193,58 +178,94 @@ fn forget_cached_state() {
     orca_rpc::cache_invalidate_prefix("models:");
 }
 
+pub fn is_starting() -> bool {
+    STARTING.load(Ordering::Relaxed)
+}
+
 pub fn stop_orca() -> Result<Value, String> {
-    let _ = Command::new("powershell.exe")
-        .args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            "Get-Process -Name 'Orca','orca','orca-terminal-host' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue",
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .creation_flags(CREATE_NO_WINDOW)
-        .status();
-    std::thread::sleep(Duration::from_millis(900));
-    forget_cached_state();
+    let _one = ENGINE.lock();
+    stop_locked();
     Ok(json!({ "ok": true, "stopped": true }))
 }
 
-/// Starts Orca in either `"headless"` (low-RAM `orca serve --no-pairing --bind 127.0.0.1`)
-/// or `"desktop"` (`Orca.exe`) mode. Safely switches modes if already running in the other mode.
+fn stop_locked() {
+    let running = processes::orca_processes();
+    // The background server finishes cleanly when asked; the full app has no such request
+    if let Some(server) = runtime_pid().filter(|pid| running.iter().any(|p| p.pid == *pid)) {
+        if processes::press_ctrl_c(server) {
+            processes::wait_exit(server, Duration::from_secs(5));
+        }
+    }
+    for _ in 0..3 {
+        let left: Vec<u32> = processes::orca_processes().iter().map(|p| p.pid).collect();
+        if left.is_empty() {
+            break;
+        }
+        processes::kill_trees(&left);
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    OPENED_DESKTOP.store(false, Ordering::Relaxed);
+    forget_cached_state();
+}
+
+/// Starts Orca in either `"headless"` (`orca serve`, without its window and hidden browser) or
+/// `"desktop"` (`Orca.exe`) mode. Safely switches modes if already running in the other mode.
 pub fn start_orca(mode: &str) -> Result<Value, String> {
+    let _one = ENGINE.lock();
     let target_mode = if mode == "desktop" { "desktop" } else { "headless" };
     let current = get_status(true);
-    let running = current
-        .get("running")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-    let cur_mode = current
-        .get("mode")
-        .and_then(|v| v.as_str())
-        .unwrap_or("stopped");
-
-    if running && cur_mode == target_mode {
-        return Ok(json!({ "ok": true, "already": true, "mode": target_mode }));
+    if current["running"] == json!(true) {
+        if current["mode"] == json!(target_mode) {
+            return Ok(json!({ "ok": true, "already": true, "mode": target_mode }));
+        }
+        stop_locked();
     }
-    if running && cur_mode != target_mode {
-        let _ = stop_orca();
-    }
-    // Agents updated while Orca was closed are pointed at their new location first
-    let _ = heal_agent_paths_offline();
-
+    STARTING.store(true, Ordering::Relaxed);
+    let started = launch(target_mode);
+    let started = started.and_then(|()| wait_until_up());
+    STARTING.store(false, Ordering::Relaxed);
+    forget_cached_state();
+    started?;
     if target_mode == "headless" {
+        std::thread::spawn(|| {
+            // The browser comes up on its own a moment after the server
+            for _ in 0..40 {
+                drop_hidden_browser();
+                std::thread::sleep(Duration::from_secs(1));
+            }
+        });
+    }
+    Ok(json!({ "ok": true, "started": true, "mode": target_mode }))
+}
+
+/// Waits for Orca to answer. An Orca that gave up on its own is a failure; one that is only slow is not.
+fn wait_until_up() -> Result<(), String> {
+    let end = Instant::now() + Duration::from_secs(25);
+    while Instant::now() < end && orca_rpc::runtime_rpc("status.get", json!({}), 2_000).is_err() {
+        if processes::orca_processes().is_empty() {
+            return Err("ORCA_START_FAILED".to_string());
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    Ok(())
+}
+
+fn launch(mode: &str) -> Result<(), String> {
+    // Agents updated while Orca was closed are pointed at their new location first
+    let _ = prepare_settings_offline(mode == "headless");
+
+    if mode == "headless" {
         let cli = paths::orca_cli();
         if !cli.is_file() {
             return Err("ORCA_NOT_INSTALLED".to_string());
         }
+        // Its own hidden console, so it can be asked to finish with Ctrl+C
         Command::new(&cli)
             .args(["serve", "--no-pairing", "--bind", "127.0.0.1"])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP)
+            .creation_flags(CREATE_NO_WINDOW)
             .spawn()
             .map_err(|e| format!("Failed to start headless Orca: {e}"))?;
     } else {
@@ -262,10 +283,43 @@ pub fn start_orca(mode: &str) -> Result<Value, String> {
             .creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP)
             .spawn()
             .map_err(|e| format!("Failed to start Orca Desktop: {e}"))?;
+        OPENED_DESKTOP.store(true, Ordering::Relaxed);
     }
+    Ok(())
+}
 
-    forget_cached_state();
-    Ok(json!({ "ok": true, "started": true, "mode": target_mode }))
+fn drop_hidden_browser() {
+    let found = processes::hidden_browser();
+    if !found.is_empty() {
+        processes::kill_trees(&found);
+        cache_invalidate("orca:proc_mem");
+        cache_invalidate("orca:status");
+    }
+}
+
+/// Opens Orca in the background together with Orca Control.
+pub fn start_with_app(app: AppHandle) {
+    if !paths::orca_cli().is_file() {
+        return;
+    }
+    STARTING.store(true, Ordering::Relaxed);
+    std::thread::spawn(move || {
+        // An Orca that is already open, window or not, is used as it is
+        let open = get_status(true)["running"] == json!(true);
+        let result = if open { Ok(Value::Null) } else { start_orca("headless") };
+        STARTING.store(false, Ordering::Relaxed);
+        cache_invalidate("orca:status");
+        let _ = app.emit("orca-changed", json!({ "ok": result.is_ok(), "error": result.err() }));
+    });
+}
+
+/// Closes Orca together with Orca Control. A full Orca window the user opened on their own stays.
+pub fn stop_with_app() {
+    let status = get_status(true);
+    let someone_elses = status["mode"] == json!("desktop") && !OPENED_DESKTOP.load(Ordering::Relaxed);
+    if !someone_elses {
+        let _ = stop_orca();
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -353,17 +407,24 @@ pub fn heal_agent_paths_live() -> Result<Vec<String>, String> {
     Ok(fixed)
 }
 
-/// Same repair straight in Orca's saved settings. Only safe while Orca is closed.
-fn heal_agent_paths_offline() -> Result<Vec<String>, String> {
-    let overrides = read_orca_settings()?
+/// Repairs paths and turns off what Orca Control never uses, straight in Orca's saved settings.
+/// Writes only when something differs, and only while Orca is closed.
+fn prepare_settings_offline(low_ram: bool) -> Result<Vec<String>, String> {
+    if !processes::orca_processes().is_empty() {
+        return Ok(Vec::new());
+    }
+    repair_profile_revision()?;
+    let settings = read_orca_settings()?;
+    let overrides = settings
         .get("agentCmdOverrides")
         .and_then(|v| v.as_object())
         .cloned()
         .unwrap_or_default();
-    if stale_paths(&overrides).is_empty() {
+    let trim = low_ram && !is_trimmed(&settings);
+    if stale_paths(&overrides).is_empty() && !trim {
         return Ok(Vec::new());
     }
-    write_orca_settings(true, false)
+    write_orca_settings(true, trim)
 }
 
 /// Size and time of the agents' executables. When one changes, its model list is read again.
@@ -388,6 +449,7 @@ pub fn spawn_agent_update_watcher(app: AppHandle) {
             }
             if paths::orca_runtime_json().is_file() {
                 updated.extend(heal_agent_paths_live().unwrap_or_default());
+                drop_hidden_browser();
             }
             if !updated.is_empty() {
                 updated.sort();
@@ -428,13 +490,38 @@ pub fn check_agent_paths() -> Value {
         "ok": true,
         "staleCount": stale.len(),
         "items": items,
-        "lowRamApplied": flag("pluginSystemEnabled") == Some(false)
-            && flag("agentBrowserUseEnabled") == Some(false)
-            && flag("experimentalAgentHibernation") == Some(true),
+        "lowRamApplied": is_trimmed(&settings),
         "permissionDefault": settings.get("agentPermissionDefault").and_then(|v| v.as_str()).unwrap_or("default"),
         "autoContinue": flag("nativeChatAutoContinueAfterUsageLimit").unwrap_or(false),
         "keepAwake": flag("keepComputerAwakeWhileAgentsRun").unwrap_or(false),
     })
+}
+
+/// Orca features that cost memory or processor time and that Orca Control never uses. An agent that
+/// has been quiet for three minutes is closed; its chat picks up where it was on the next message.
+fn low_ram_settings() -> [(&'static str, Value); 15] {
+    [
+        // Work cut off by closing waits for the user, instead of using up limits on its own next time
+        ("nativeChatResumeWorkOnRestart", json!(false)),
+        ("pluginSystemEnabled", json!(false)),
+        ("agentBrowserUseEnabled", json!(false)),
+        ("browserExtensionsEnabled", json!(false)),
+        ("browserClientHostedRemoteEnabled", json!(false)),
+        ("mobileEmulatorEnabled", json!(false)),
+        ("artifactsEnabled", json!(false)),
+        ("artifactSharingEnabled", json!(false)),
+        ("richMarkdownSpellcheckEnabled", json!(false)),
+        ("nativeChatLinkPreviews", json!(false)),
+        ("reduceVisualEffects", json!(true)),
+        ("experimentalAgentHibernation", json!(true)),
+        ("agentHibernationIdleMs", json!(600_000)),
+        ("nativeChatIdleStopMinutes", json!(3)),
+        ("terminalScrollbackRows", json!(1000)),
+    ]
+}
+
+fn is_trimmed(settings: &Map<String, Value>) -> bool {
+    low_ram_settings().iter().all(|(k, v)| settings.get(*k) == Some(v))
 }
 
 /// Repairs agent paths and/or applies the low-memory profile. Paths alone never interrupt running
@@ -500,11 +587,10 @@ fn write_orca_settings(repair_paths: bool, apply_low_ram: bool) -> Result<Vec<St
 
     let con = SqliteConn::open_readwrite(&db_path)?;
     let rows = con.query(
-        "select payload, revision from profile_state_documents where domain = 'settings'",
+        "select payload from profile_state_documents where domain = 'settings'",
         &[],
     )?;
     let row = rows.first().ok_or_else(|| "Orca settings row missing".to_string())?;
-    let revision = row.get(1).and_then(|v| v.as_i64()).unwrap_or(1);
     let mut settings: Map<String, Value> = row
         .first()
         .and_then(|v| v.as_str())
@@ -526,44 +612,104 @@ fn write_orca_settings(repair_paths: bool, apply_low_ram: bool) -> Result<Vec<St
         settings.insert("agentCmdOverrides".to_string(), Value::Object(overrides));
     }
     if apply_low_ram {
-        let trim_pairs: [(&str, Value); 14] = [
-            ("pluginSystemEnabled", json!(false)),
-            ("agentBrowserUseEnabled", json!(false)),
-            ("browserExtensionsEnabled", json!(false)),
-            ("browserClientHostedRemoteEnabled", json!(false)),
-            ("mobileEmulatorEnabled", json!(false)),
-            ("artifactsEnabled", json!(false)),
-            ("artifactSharingEnabled", json!(false)),
-            ("richMarkdownSpellcheckEnabled", json!(false)),
-            ("nativeChatLinkPreviews", json!(false)),
-            ("reduceVisualEffects", json!(true)),
-            ("experimentalAgentHibernation", json!(true)),
-            ("agentHibernationIdleMs", json!(600_000)),
-            ("nativeChatIdleStopMinutes", json!(10)),
-            ("terminalScrollbackRows", json!(1000)),
-        ];
-        for (k, v) in trim_pairs {
+        for (k, v) in low_ram_settings() {
             settings.insert(k.to_string(), v);
         }
     }
 
     let payload = serde_json::to_string(&Value::Object(settings)).map_err(|e| e.to_string())?;
-    let hash = hex::encode(Sha256::digest(payload.as_bytes()));
-    con.execute(
-        "update profile_state_documents set payload = ?, content_hash = ?, revision = ?, updated_at = ? where domain = 'settings'",
-        &[
-            SqlParam::Text(&payload),
-            SqlParam::Text(&hash),
-            SqlParam::Int(revision + 1),
-            SqlParam::Int(orca_rpc::now_ms()),
-        ],
-    )?;
+    save_settings(&con, &payload)?;
     Ok(fixed)
+}
+
+/// (the profile's revision, the highest revision among its documents)
+fn profile_revisions(con: &SqliteConn) -> Result<(i64, i64), String> {
+    let meta = con.query("select value from profile_state_meta where key = 'revision'", &[])?;
+    let docs = con.query("select max(revision) from profile_state_documents", &[])?;
+    let profile = meta.first().and_then(|r| r.first()).and_then(|v| v.as_str()).and_then(|s| s.parse().ok());
+    let highest = docs.first().and_then(|r| r.first()).and_then(|v| v.as_i64());
+    Ok((profile.unwrap_or(0), highest.unwrap_or(0)))
+}
+
+fn set_profile_revision(con: &SqliteConn, revision: i64) -> Result<(), String> {
+    con.execute(
+        "insert or replace into profile_state_meta (key, value) values ('revision', ?)",
+        &[SqlParam::Text(&revision.to_string())],
+    )
+}
+
+/// Orca refuses to open a profile holding a document newer than the profile itself, so both move
+/// together or not at all.
+fn save_settings(con: &SqliteConn, payload: &str) -> Result<(), String> {
+    let hash = hex::encode(Sha256::digest(payload.as_bytes()));
+    con.execute("begin immediate", &[])?;
+    let saved = profile_revisions(con).and_then(|(profile, highest)| {
+        let next = profile.max(highest) + 1;
+        con.execute(
+            "update profile_state_documents set payload = ?, content_hash = ?, revision = ?, updated_at = ? where domain = 'settings'",
+            &[
+                SqlParam::Text(payload),
+                SqlParam::Text(&hash),
+                SqlParam::Int(next),
+                SqlParam::Int(orca_rpc::now_ms()),
+            ],
+        )?;
+        set_profile_revision(con, next)
+    });
+    let end = if saved.is_ok() { "commit" } else { "rollback" };
+    saved.and(con.execute(end, &[]))
+}
+
+/// Earlier versions of Orca Control could leave the settings one step ahead of the profile, and Orca
+/// then would not start at all.
+fn repair_profile_revision() -> Result<(), String> {
+    let db_path = paths::orca_profile_db();
+    let (profile, highest) = profile_revisions(&SqliteConn::open_readonly(&db_path)?)?;
+    if highest <= profile {
+        return Ok(());
+    }
+    backup_orca_db(&db_path)?;
+    set_profile_revision(&SqliteConn::open_readwrite(&db_path)?, highest)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Orca answers "document revision 102 exceeds profile revision 101" and does not start otherwise.
+    #[test]
+    fn saved_settings_never_get_ahead_of_the_profile() {
+        let path = std::env::temp_dir().join(format!("orca-control-revision-{}.db", std::process::id()));
+        std::fs::write(&path, b"").unwrap();
+        let con = SqliteConn::open_readwrite(&path).unwrap();
+        for sql in [
+            "create table profile_state_meta (key text primary key, value text)",
+            "create table profile_state_documents (domain text primary key, payload text, revision integer, updated_at integer, content_hash text)",
+            "insert into profile_state_meta values ('revision', '101')",
+            "insert into profile_state_documents values ('settings', '{}', 101, 0, ''), ('ui', '{}', 40, 0, '')",
+        ] {
+            con.execute(sql, &[]).unwrap();
+        }
+        save_settings(&con, r#"{"a":1}"#).unwrap();
+        assert_eq!(profile_revisions(&con).unwrap(), (102, 102));
+        set_profile_revision(&con, 90).unwrap();
+        save_settings(&con, "{}").unwrap();
+        assert_eq!(profile_revisions(&con).unwrap(), (103, 103), "a profile left behind catches up");
+        drop(con);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Shape taken from a live answer.
+    #[test]
+    fn switched_off_agents_are_left_out() {
+        let rows = enabled_agents(&json!({
+            "agents": ["openclaude", "codex", "claude", "grok"],
+            "settings": { "disabledTuiAgents": ["grok", "openclaude"], "defaultTuiAgent": "codex" }
+        }));
+        assert_eq!(rows.iter().map(|r| r["id"].as_str().unwrap()).collect::<Vec<_>>(), ["codex", "claude"]);
+        assert_eq!((&rows[0]["default"], &rows[1]["default"]), (&json!(true), &json!(false)));
+        assert_eq!(enabled_agents(&json!({ "agents": ["codex"], "settings": null })).len(), 1);
+    }
 
     #[test]
     fn agent_paths_follow_updates_but_respect_a_custom_choice() {

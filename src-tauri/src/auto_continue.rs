@@ -118,6 +118,11 @@ pub fn get_rule(session_id: &str) -> Option<AutoContinueRule> {
     store().read().get(session_id).cloned()
 }
 
+/// Chats that carry on by themselves once their limit is back.
+pub fn waiting_count() -> usize {
+    store().read().values().filter(|r| r.enabled && r.status == "waiting_reset").count()
+}
+
 pub fn all_rules_value() -> Value {
     let guard = store().read();
     let mut obj = serde_json::Map::new();

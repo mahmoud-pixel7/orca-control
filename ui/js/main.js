@@ -398,6 +398,23 @@ function listen() {
     refreshState(false);
     refreshDetail();
   });
+  on('orca-changed', async ({ ok, error }) => {
+    await refreshState(true);
+    refreshSessions(true);
+    if (S.mode === 'chat') reloadDetail();
+    if (!ok) toast(friendlyError(error), true);
+  });
+  on('confirm-close', async ({ working, waiting }) => {
+    if ($('dialog.confirm')) return;
+    const answer = await confirmDialog({
+      title: working ? t('busyTitle', working) : t('closeWaitTitle', waiting),
+      body: t(working ? 'busyBody' : 'closeWaitBody'),
+      action: t('closeAnyway'),
+      other: t('closeToTray'),
+      danger: true,
+    });
+    if (answer) invoke('close_app', { keepRunning: answer === 'other' });
+  });
   on('room-updated', ({ roomId }) => {
     refreshSessions(false);
     if (!roomId || roomId === S.currentId) refreshDetail();
@@ -416,7 +433,7 @@ async function poll() {
     if (document.hidden) continue;
     if (S.mode === 'chat' && !(S.detail && !S.detail.live) && (isWorking() || S.detailMisses || tick % 4 === 0)) refreshDetail();
     if (tick % 5 === 0) refreshSessions(false);
-    if (tick % 10 === 0) refreshState(false);
+    if (tick % 10 === 0 || (S.state && !orcaUp() && orcaStarting())) refreshState(false);
   }
 }
 

@@ -13,7 +13,7 @@ A minimal, native Windows desktop control center for **Orca** AI agents — buil
 - **Workspace Folder Picker:** Pick any local project folder right when starting a chat or room, with quick-access recent folders.
 - **Built-in Hex Voice Dictation:** Native microphone button inside the chat composer wired directly to Hex's local `/dictations` API (with live level feedback and zero clipboard hijacking).
 - **Pending Approval Alerts:** Automatically surfaces agents waiting for permission or questions at the top of the window (plus native Windows desktop notifications when minimized to tray) with one-click Allow / Deny responses.
-- **Low-RAM Headless Engine Control:** Launch and run Orca in **Headless (Low-RAM)** mode without its full desktop GUI, switch to full Orca Desktop anytime, trim optional Orca background services, and repair stale agent paths automatically after an agent updates — while Orca is running, without a restart.
+- **Orca Opens and Closes with the App:** Orca starts in the background when Orca Control opens and stops when it closes; closing asks first if a chat is still working or waiting for a limit. Only what the app needs is kept running: Orca's hidden browser is closed, unused features are turned off, and quiet agents are closed after three minutes and resume on the next message. The full Orca window can still be opened anytime, and stale agent paths are repaired automatically after an agent updates.
 - **Read-Only Archive Continuity:** Browse local Codex, Claude, OpenCode, and Antigravity archives without duplicating live Orca sessions — and continue any archived conversation in a new live session with real carried-over context.
 - **100% Local & Private:** Zero external network calls, zero telemetry, zero hardcoded user paths, and zero modification of Orca application binaries.
 
@@ -40,7 +40,7 @@ The standalone executable is produced at:
 src-tauri\target\release\orca-control.exe
 ```
 
-Double-click `orca-control.exe` (or pin a shortcut to your Desktop / Taskbar). Closing the window minimizes Orca Control quietly to the Windows system tray (configurable in Settings).
+Double-click `orca-control.exe` (or pin a shortcut to your Desktop / Taskbar). Closing the window also closes Orca; a setting keeps both running in the Windows system tray instead.
 
 ---
 
@@ -52,7 +52,8 @@ ui/js/               core (state, helpers), side, home, chat, popovers, voice, m
 ui/fonts/            Open-source OFL fonts (IBM Plex Sans Arabic + Instrument Serif)
 src-tauri/src/       Native Rust backend:
   orca_rpc.rs          Named-pipe RPC client, CLI runner, canonical operation envelopes
-  orca_control.rs      Headless/Desktop lifecycle, RAM monitoring, path auto-repair, low-RAM profile
+  orca_control.rs      Headless/Desktop lifecycle tied to the app, path auto-repair, low-RAM profile
+  processes.rs         Finds, measures and ends Orca's processes through Windows
   limits.rs            Dynamic provider-agnostic usage limits + Codex local fallback
   sessions.rs          Live sessions, approval scanner, model catalogs, deduplicated archives
   rooms.rs             Multi-agent room orchestrator with shared cross-agent context
