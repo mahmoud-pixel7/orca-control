@@ -515,7 +515,9 @@ function renderSidebar() {
       const acRule = it.sessionId ? autoMap[it.sessionId] : null;
       if (waiting) metaBits.push(`<span class="sdot bad pulse"></span><span>${esc(t('waitingApproval'))}</span>`);
       else if (working) metaBits.push(`<span class="sdot warn pulse"></span><span>${esc(t('working'))}</span>`);
-      else if (acRule && acRule.enabled && acRule.status === 'waiting_reset') {
+      else if (isRoom && it.state === 'waiting_reset') {
+        metaBits.push(`<span class="sdot warn pulse"></span><span>${esc(t('autoWaitingChip', fmtClock(it.resumeAt)))}</span>`);
+      } else if (acRule && acRule.enabled && acRule.status === 'waiting_reset') {
         metaBits.push(`<span class="sdot warn pulse"></span><span>${esc(t('autoWaitingChip', fmtClock(acRule.resumeAt)))}</span>`);
       }
       metaBits.push(`<span>${esc(isRoom ? t('agentsCount', it.participantCount || 2) : (it.agentName || agentDisplay(it.agent)))}</span>`);
@@ -869,6 +871,11 @@ function renderChatDetail(forceScroll) {
       ? `<button class="chip clickable${d.autoExecute ? ' active' : ''}" data-act="toggle-room-auto" type="button">` +
         `${d.autoExecute ? '<span class="sdot ok"></span>' : ''}${esc(t('autoRunChip'))}</button>`
       : '';
+    const chainCount = (d.leaderChain || []).length;
+    const chainChip = isTeam
+      ? `<button class="chip clickable${d.chainEnabled ? ' active' : ''}" data-pop="room-chain" type="button">` +
+        `${d.chainEnabled ? '<span class="sdot ok"></span>' : ''}${esc(t('chainBtn'))}${d.chainEnabled && chainCount ? ` · ${chainCount}` : ''}</button>`
+      : '';
     const partChips = d.participants
       .map((p) => {
         const meta = [p.model, p.effort].filter(Boolean).join(' · ');
@@ -887,7 +894,7 @@ function renderChatDetail(forceScroll) {
         );
       })
       .join('');
-    const roomHtml = modeChip + autoRunChip + partChips;
+    const roomHtml = modeChip + autoRunChip + chainChip + partChips;
     if (roomBar.dataset.html !== roomHtml) {
       roomBar.innerHTML = roomHtml;
       roomBar.dataset.html = roomHtml;
@@ -912,6 +919,14 @@ function renderChatDetail(forceScroll) {
       `<div class="slim-banner accent">` +
       `<span class="grow">${esc(t('handoffBanner', agentDisplay(S.selAgent)))}</span>` +
       `<button class="btn sm ghost" data-act="cancel-handoff" type="button">${esc(t('cancel'))}</button>` +
+      `</div>`;
+  } else if (d.isRoom && d.workflow && d.workflow.waitingReset) {
+    const targetName = d.workflow.resumeAgentName || agentDisplay(d.workflow.resumeAgent || d.workflow.leadAgent);
+    bannerHtml =
+      `<div class="slim-banner accent">` +
+      `<span class="sdot warn pulse"></span>` +
+      `<span class="grow">${esc(t('autoWaitingBanner', targetName, fmtReset(d.workflow.resumeAt)))}</span>` +
+      `<button class="btn sm ghost" data-act="cancel-chat" type="button">${esc(t('cancel'))}</button>` +
       `</div>`;
   } else if (!d.isRoom && ac && ac.enabled && ac.status === 'waiting_reset') {
     const targetName = agentDisplay(ac.resumeAgent || d.agent);
@@ -944,6 +959,11 @@ function stageLabel(stageKey) {
     approved: t('stageApproved'),
     completed: t('stageCompleted'),
     cancelled: t('stageCancelled'),
+    limit_muted: t('stageLimitMuted'),
+    leader_handoff: t('stageLeaderHandoff'),
+    waiting_reset: t('stageWaitingReset'),
+    resumed: t('stageResumed'),
+    limit_paused: t('stageLimitPaused'),
   };
   return map[stageKey] || stageKey || '';
 }
@@ -1133,7 +1153,10 @@ function updateComposerControls() {
     if ((d.roomMode || 'parallel') === 'team') {
       const lead = (d.participants || []).find((p) => p.role === 'lead') || (d.participants || [])[0];
       const leadName = lead ? lead.name : '';
-      const idleWithHistory = !isDetailWorking() && (d.items || []).some((it) => it.role === 'assistant');
+      const idleWithHistory =
+        !isDetailWorking() &&
+        !(d.workflow && d.workflow.waitingReset) &&
+        (d.items || []).some((it) => it.role === 'assistant');
       const roomCtrlHtml =
         `<span class="chip active">${esc(t('teamComposerHint', leadName))}</span>` +
         (idleWithHistory
@@ -1587,6 +1610,125 @@ async function openAddAgentPopover(anchorEl) {
   renderPop(first, '', '');
 }
 
+function openRoomChainPopover(anchorEl) {
+  const d = S.detail;
+  if (!d || !d.isRoom) return;
+  const initialRect = cloneRect(anchorEl?.getBoundingClientRect());
+  const parts = d.participants || [];
+  const lead = parts.find((p) => p.role === 'lead') || parts[0];
+  if (!lead) return;
+  const others = parts.filter((p) => p.agent !== lead.agent);
+
+  const draft = {
+    enabled: !!d.chainEnabled,
+    deputies: (d.leaderChain || []).filter((id) => others.some((p) => p.agent === id)),
+  };
+
+  const renderPop = () => {
+    const selectedSet = new Set(draft.deputies);
+    const unselected = others.filter((p) => !selectedSet.has(p.agent));
+
+    const depRows = draft.deputies
+      .map((ag, idx) => {
+        const p = others.find((x) => x.agent === ag);
+        if (!p) return '';
+        return (
+          `<div class="chain-row">` +
+            `<input type="checkbox" data-ch-tog="${esc(ag)}" checked>` +
+            `<span class="chain-rank">#${idx + 2}</span>` +
+            `<span class="chain-name">${esc(p.name)}</span>` +
+            `<span class="chain-moves">` +
+              `<button class="chain-move" data-ch-up="${idx}"${idx === 0 ? ' disabled' : ''} type="button">↑</button>` +
+              `<button class="chain-move" data-ch-dn="${idx}"${idx === draft.deputies.length - 1 ? ' disabled' : ''} type="button">↓</button>` +
+            `</span>` +
+          `</div>`
+        );
+      })
+      .join('');
+
+    const offRows = unselected
+      .map(
+        (p) =>
+          `<div class="chain-row dim">` +
+            `<input type="checkbox" data-ch-tog="${esc(p.agent)}">` +
+            `<span class="chain-rank">—</span>` +
+            `<span class="chain-name">${esc(p.name)}</span>` +
+          `</div>`
+      )
+      .join('');
+
+    const html =
+      `<div class="pop-head"><span>${esc(t('chainTitle'))}</span></div>` +
+      `<label class="switch-row"><span>${esc(t('chainEnable'))}</span><input type="checkbox" id="chEnableChk"${draft.enabled ? ' checked' : ''}></label>` +
+      `<div class="pop-sep"></div>` +
+      `<div class="pop-field-lbl">${esc(t('chainFirstLead'))}</div>` +
+      `<div class="chain-row lead-row"><span class="chain-rank">#1</span><span class="chain-name">${esc(lead.name)}</span><span class="role-tag lead">${esc(t('roleLead'))}</span></div>` +
+      (others.length
+        ? `<div class="pop-field-lbl">${esc(t('chainDeputies'))}</div>` +
+          `<div class="chain-list">${depRows}${offRows}</div>`
+        : '') +
+      `<div class="pop-actions-row">` +
+        `<button class="btn primary sm" id="chSaveBtn" type="button">${esc(t('save'))}</button>` +
+      `</div>`;
+
+    openPopover(anchorEl, html, 'room-chain', null, initialRect);
+
+    $('#chEnableChk')?.addEventListener('change', (e) => {
+      draft.enabled = e.target.checked;
+      if (draft.enabled && !draft.deputies.length && others.length) {
+        draft.deputies = [others[0].agent];
+      }
+      renderPop();
+    });
+    $$('#popover [data-ch-tog]').forEach((chk) => {
+      chk.addEventListener('change', () => {
+        const ag = chk.dataset.chTog;
+        if (chk.checked) {
+          if (!draft.deputies.includes(ag)) draft.deputies.push(ag);
+          draft.enabled = true;
+        } else {
+          draft.deputies = draft.deputies.filter((x) => x !== ag);
+        }
+        renderPop();
+      });
+    });
+    $$('#popover [data-ch-up]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const i = Number(btn.dataset.chUp);
+        if (i > 0) {
+          [draft.deputies[i - 1], draft.deputies[i]] = [draft.deputies[i], draft.deputies[i - 1]];
+          renderPop();
+        }
+      });
+    });
+    $$('#popover [data-ch-dn]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const i = Number(btn.dataset.chDn);
+        if (i < draft.deputies.length - 1) {
+          [draft.deputies[i + 1], draft.deputies[i]] = [draft.deputies[i], draft.deputies[i + 1]];
+          renderPop();
+        }
+      });
+    });
+    $('#chSaveBtn')?.addEventListener('click', async () => {
+      closePopover();
+      try {
+        await invoke('set_room_chain', {
+          roomId: S.currentId,
+          enabled: draft.enabled,
+          deputies: draft.deputies,
+        });
+        toast(t('chainSaved'));
+        await refreshDetail();
+      } catch (err) {
+        toast(friendlyError(err), true);
+      }
+    });
+  };
+
+  renderPop();
+}
+
 async function openRoomAgentPopover(anchorEl, agentId) {
   const d = S.detail;
   if (!d || !d.isRoom) return;
@@ -1783,6 +1925,7 @@ document.addEventListener('click', async (e) => {
     else if (kind === 'settings') openSettingsPopover(popBtn);
     else if (kind === 'auto-continue') openAutoContinuePopover(popBtn);
     else if (kind === 'add-agent') openAddAgentPopover(popBtn);
+    else if (kind === 'room-chain') openRoomChainPopover(popBtn);
     else if (kind === 'room-agent') openRoomAgentPopover(popBtn, popBtn.dataset.ragent);
     return;
   }
@@ -1957,7 +2100,7 @@ document.addEventListener('click', async (e) => {
     await refreshSessions(false);
     renderNewChat(false);
   } else if (act === 'toggle-room-mode') {
-    if (!S.detail || !S.detail.isRoom || (S.detail.workflow && S.detail.workflow.active)) return;
+    if (!S.detail || !S.detail.isRoom || (S.detail.workflow && (S.detail.workflow.active || S.detail.workflow.waitingReset))) return;
     const nextMode = (S.detail.roomMode || 'parallel') === 'team' ? 'parallel' : 'team';
     await invoke('set_room_mode', { roomId: S.currentId, mode: nextMode, autoExecute: null });
     await refreshDetail();

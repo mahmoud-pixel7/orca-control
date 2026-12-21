@@ -167,6 +167,17 @@ async fn set_room_mode(
 }
 
 #[tauri::command]
+async fn set_room_chain(
+    room_id: String,
+    enabled: bool,
+    deputies: Vec<String>,
+) -> Result<Value, String> {
+    tokio::task::spawn_blocking(move || rooms::set_room_chain(&room_id, enabled, deputies))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
 async fn room_discuss_round(room_id: String) -> Result<Value, String> {
     tokio::task::spawn_blocking(move || rooms::trigger_discuss_round(&room_id))
         .await
@@ -611,6 +622,7 @@ pub fn run() {
             send_room_message,
             update_room_participant,
             set_room_mode,
+            set_room_chain,
             room_discuss_round,
             room_execute_lead,
             cancel_queued_room_message,

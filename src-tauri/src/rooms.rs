@@ -15,7 +15,9 @@
 //! - **Direct mode (`mode == "parallel"`)**: Sends directly to whichever participants are toggled
 //!   active, sharing full completed peer replies across turns.
 
-use crate::limits::{agent_display_name, agent_monogram};
+use crate::auto_continue;
+use crate::limits::{agent_display_name, agent_monogram, build_dynamic_limits};
+use crate::orca_control::{get_accounts, get_installed_agents};
 use crate::orca_rpc::{self, now_ms, truncate_clean};
 use crate::paths;
 use crate::prefs;
@@ -32,6 +34,10 @@ use tauri_plugin_notification::NotificationExt;
 use uuid::Uuid;
 
 const DEFAULT_MAX_FIX_ROUNDS: u32 = 2;
+const MAX_LIMIT_RECOVERIES: u32 = 4;
+const SAFETY_BUFFER_MS: i64 = 120_000;
+const FALLBACK_RETRY_MS: i64 = 15 * 60 * 1000;
+const STILL_EXHAUSTED_RETRY_MS: i64 = 3 * 60 * 1000;
 const IDLE_NO_REPLY_TIMEOUT_MS: i64 = 65_000;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -104,11 +110,14 @@ pub struct QueuedRoomMessage {
 pub struct TeamWorkflow {
     pub run_id: String,
     pub user_task: String,
-    /// "discussing" | "awaiting_user" | "executing" | "reviewing" | "fixing" | "done" | "cancelled"
+    /// "discussing" | "awaiting_user" | "executing" | "reviewing" | "fixing" | "waiting_reset" | "done" | "cancelled"
     pub stage: String,
     #[serde(default)]
     pub round_num: u32,
     pub lead_agent: String,
+    /// Original Lead #1 at the start of execution, restored when the full leadership chain resets.
+    #[serde(default)]
+    pub original_lead: String,
     #[serde(default)]
     pub advisor_agents: Vec<String>,
     /// Index of the current reviewer when running sequential blind independent reviews
@@ -135,6 +144,14 @@ pub struct TeamWorkflow {
     #[serde(default)]
     pub execution_summary: String,
     #[serde(default)]
+    pub limit_recoveries: u32,
+    #[serde(default)]
+    pub resume_at: Option<i64>,
+    #[serde(default)]
+    pub resume_agent: Option<String>,
+    #[serde(default)]
+    pub resume_stage: Option<String>,
+    #[serde(default)]
     pub started_at: i64,
     #[serde(default)]
     pub step_started_at: i64,
@@ -151,6 +168,10 @@ impl TeamWorkflow {
             "discussing" | "executing" | "reviewing" | "fixing"
         )
     }
+
+    pub fn is_waiting_reset(&self) -> bool {
+        self.stage == "waiting_reset"
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -166,6 +187,12 @@ pub struct Room {
     /// When true in Team mode, automatically executes & reviews after the discussion round.
     #[serde(default)]
     pub auto_execute: bool,
+    /// Optional leadership succession chain when Lead hits a usage limit.
+    #[serde(default)]
+    pub chain_enabled: bool,
+    /// Ordered list of deputy agent IDs after Lead #1.
+    #[serde(default)]
+    pub leader_chain: Vec<String>,
     pub created_at: i64,
     pub updated_at: i64,
     pub participants: Vec<RoomParticipant>,
@@ -273,12 +300,25 @@ pub fn all_room_titles() -> Vec<(String, i64)> {
         .collect()
 }
 
+/// Returns true while any Room is actively running or paused waiting for a limit reset overnight,
+/// keeping Windows awake until the room finishes.
+pub fn any_room_needs_keep_awake() -> bool {
+    let guard = store().lock();
+    guard.iter().any(|r| {
+        r.workflow
+            .as_ref()
+            .map(|w| w.is_running() || w.is_waiting_reset())
+            .unwrap_or(false)
+    })
+}
+
 pub fn list_rooms_summary() -> Vec<Value> {
     let rooms = store().lock().clone();
     let mut out: Vec<Value> = rooms
         .into_iter()
         .map(|r| {
             let wf_running = r.workflow.as_ref().map(|w| w.is_running()).unwrap_or(false);
+            let wf_waiting = r.workflow.as_ref().map(|w| w.is_waiting_reset()).unwrap_or(false);
             let working = wf_running || r.participants.iter().any(|p| p.working);
             let primary_agent = r
                 .participants
@@ -298,7 +338,8 @@ pub fn list_rooms_summary() -> Vec<Value> {
                 "participantCount": r.participants.len(),
                 "roomMode": r.mode,
                 "autoExecute": r.auto_execute,
-                "workflowStage": r.workflow.as_ref().filter(|w| w.is_running()).map(|w| w.stage.clone()),
+                "workflowStage": r.workflow.as_ref().filter(|w| w.is_running() || w.is_waiting_reset()).map(|w| w.stage.clone()),
+                "resumeAt": r.workflow.as_ref().filter(|w| w.is_waiting_reset()).and_then(|w| w.resume_at),
                 "live": true,
                 "readOnly": false,
                 "isRoom": true,
@@ -306,7 +347,7 @@ pub fn list_rooms_summary() -> Vec<Value> {
                 "updatedAt": r.updated_at,
                 "workspace": r.workspace,
                 "workspacePath": r.workspace_path,
-                "state": if working { "working" } else { "done" },
+                "state": if working { "working" } else if wf_waiting { "waiting_reset" } else { "done" },
             })
         })
         .collect();
@@ -391,6 +432,8 @@ pub fn create_room(
         workspace_path: ws_full,
         mode: room_mode.clone(),
         auto_execute: auto_execute.unwrap_or(false),
+        chain_enabled: false,
+        leader_chain: Vec::new(),
         created_at: now,
         updated_at: now,
         participants: room_parts,
@@ -448,7 +491,11 @@ pub fn send_room_message(
             .find(|r| r.id == room_id)
             .ok_or_else(|| "Room not found".to_string())?;
 
-        let busy = room.workflow.as_ref().map(|w| w.is_running()).unwrap_or(false)
+        let busy = room
+            .workflow
+            .as_ref()
+            .map(|w| w.is_running() || w.is_waiting_reset())
+            .unwrap_or(false)
             || room.participants.iter().any(|p| p.working);
 
         if busy && target_agents.is_none() {
@@ -495,9 +542,12 @@ pub fn send_room_message(
                 DispatchAction::TeamDiscuss
             } else {
                 if let Some(ref mut wf) = room.workflow {
-                    if wf.is_running() {
+                    if wf.is_running() || wf.is_waiting_reset() {
                         wf.stage = "cancelled".to_string();
                         wf.waiting_agents.clear();
+                        wf.resume_at = None;
+                        wf.resume_agent = None;
+                        wf.resume_stage = None;
                     }
                 }
                 persist(&guard);
@@ -697,6 +747,54 @@ Fix the concrete issues raised by the reviewers below, verify your changes, and 
     )
 }
 
+fn build_handoff_execute_prompt(
+    room: &Room,
+    new_lead: &RoomParticipant,
+    prev_lead_name: &str,
+    task: &str,
+    review_notes: &[(String, String)],
+    is_fixing: bool,
+) -> String {
+    let peer_ctx = unseen_peer_replies(room, &new_lead.agent, new_lead.last_seen_room_msg_idx);
+    let mut out = format!(
+        "[Team Room — Leadership Handoff (You are now the Lead)]\n\
+The previous Lead ({prev_lead_name}) reached its usage limit mid-task. Per the team's Chain of Command, leadership has transferred to you and you are now the ONLY member editing files.\n\
+1. Inspect the current workspace files and git status/diff to see exactly what {prev_lead_name} already completed.\n\
+2. Seamlessly continue from where {prev_lead_name} stopped without redoing finished work.\n\
+3. Verify your changes and summarize clearly what was completed and verified.\n"
+    );
+    if is_fixing && !review_notes.is_empty() {
+        let rev = review_notes
+            .iter()
+            .map(|(a, txt)| format!("[{}]:\n{}", agent_display_name(a), truncate_clean(txt, 1800)))
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        out.push_str(&format!("\n[Pending Reviewer Feedback to Address]\n{rev}\n"));
+    }
+    if !peer_ctx.is_empty() {
+        out.push_str(&format!("\n[Recent Team Messages]\n{peer_ctx}\n"));
+    }
+    out.push_str(&format!("\n[Original Task]\n{task}"));
+    out
+}
+
+fn build_resume_after_reset_prompt(same_lead: bool, prev_lead_name: &str, task: &str) -> String {
+    if same_lead {
+        format!(
+            "[Team Room — Resumed After Usage Limit Reset]\n\
+Your usage limit has reset. Inspect the current workspace state and seamlessly continue from where you stopped to finish the remaining implementation and verification.\n\n\
+[Task]\n{task}"
+        )
+    } else {
+        format!(
+            "[Team Room — Leadership Returned to Lead #1 After Limit Reset]\n\
+Your usage limit has reset and leadership has returned to you after {prev_lead_name} also hit its limit.\n\
+Inspect the current workspace state (files and changes already made) and seamlessly continue from the latest point to finish the remaining work and verify everything.\n\n\
+[Task]\n{task}"
+        )
+    }
+}
+
 pub fn review_needs_changes(text: &str) -> bool {
     for line in text.lines().rev() {
         let up = line.trim().to_ascii_uppercase();
@@ -815,7 +913,8 @@ fn start_discussion_round(room_id: &str, user_text: &str, peer_reply_round: bool
             user_task: user_text.to_string(),
             stage: "discussing".to_string(),
             round_num,
-            lead_agent,
+            lead_agent: lead_agent.clone(),
+            original_lead: lead_agent,
             advisor_agents,
             review_idx: 0,
             review_notes: Vec::new(),
@@ -826,6 +925,10 @@ fn start_discussion_round(room_id: &str, user_text: &str, peer_reply_round: bool
             max_fix_rounds: DEFAULT_MAX_FIX_ROUNDS,
             auto_execute: room.auto_execute,
             execution_summary: String::new(),
+            limit_recoveries: 0,
+            resume_at: None,
+            resume_agent: None,
+            resume_stage: None,
             started_at: now,
             step_started_at: now,
         });
@@ -902,6 +1005,7 @@ fn start_lead_execution(room_id: &str) {
             stage: "executing".to_string(),
             round_num: room.workflow.as_ref().map(|w| w.round_num).unwrap_or(1),
             lead_agent: lead.agent.clone(),
+            original_lead: lead.agent.clone(),
             advisor_agents: advisors,
             review_idx: 0,
             review_notes: Vec::new(),
@@ -912,6 +1016,10 @@ fn start_lead_execution(room_id: &str) {
             max_fix_rounds: DEFAULT_MAX_FIX_ROUNDS,
             auto_execute: room.auto_execute,
             execution_summary: String::new(),
+            limit_recoveries: 0,
+            resume_at: None,
+            resume_agent: None,
+            resume_stage: None,
             started_at: now,
             step_started_at: now,
         });
@@ -1114,7 +1222,120 @@ fn apply_live_assistant_messages(
     changed
 }
 
-fn sync_room_sessions(room_id: &str) -> Result<(Room, Vec<Value>), String> {
+#[derive(Debug, Clone, Default)]
+struct ParticipantSyncMeta {
+    turn_failed: bool,
+    has_error_note: bool,
+    limit_text_hit: bool,
+    parsed_delay_ms: Option<i64>,
+}
+
+fn inspect_page_for_limit(page: &Value, items: &[Value]) -> ParticipantSyncMeta {
+    let mut meta = ParticipantSyncMeta::default();
+    if page.get("working").and_then(|v| v.as_bool()).unwrap_or(false) {
+        return meta;
+    }
+    let latest = page.get("latestTurn").unwrap_or(&Value::Null);
+    let turn_state = latest.get("state").and_then(|v| v.as_str()).unwrap_or("");
+    meta.turn_failed = turn_state == "failed" || turn_state == "error";
+
+    let mut texts: Vec<String> = Vec::new();
+    for key in ["error", "errorMessage", "message", "reason", "stopReason"] {
+        if let Some(s) = latest.get(key).and_then(|v| v.as_str()) {
+            if !s.trim().is_empty() {
+                texts.push(s.to_string());
+            }
+        }
+    }
+    if let Some(err_obj) = latest.get("error").and_then(|v| v.as_object()) {
+        for key in ["message", "text", "code", "reason"] {
+            if let Some(s) = err_obj.get(key).and_then(|v| v.as_str()) {
+                if !s.trim().is_empty() {
+                    texts.push(s.to_string());
+                }
+            }
+        }
+    }
+
+    let last_user_idx = items.iter().rposition(|it| {
+        it.get("type").and_then(|v| v.as_str()) == Some("message")
+            && it.get("role").and_then(|v| v.as_str()) == Some("user")
+    });
+    let tail = match last_user_idx {
+        Some(idx) => &items[idx + 1..],
+        None => items,
+    };
+    for it in tail {
+        let ty = it.get("type").and_then(|v| v.as_str()).unwrap_or("");
+        let tone = it.get("tone").and_then(|v| v.as_str()).unwrap_or("");
+        let txt = it.get("text").and_then(|v| v.as_str()).unwrap_or("");
+        if ty == "note" {
+            if tone == "error" {
+                meta.has_error_note = true;
+            }
+            if !txt.trim().is_empty() {
+                texts.push(txt.to_string());
+            }
+        } else if ty == "message"
+            && it.get("role").and_then(|v| v.as_str()) == Some("assistant")
+            && (meta.turn_failed || txt.len() < 360)
+            && !txt.trim().is_empty()
+        {
+            texts.push(txt.to_string());
+        }
+    }
+
+    let joined = texts.join("\n");
+    if !joined.is_empty() && auto_continue::text_indicates_rate_limit(&joined) {
+        meta.limit_text_hit = true;
+        meta.parsed_delay_ms = auto_continue::parse_retry_delay_ms(&joined);
+    }
+    meta
+}
+
+/// Pure helper selecting the next deputy from `leader_chain` after `current_lead` when
+/// `chain_enabled` is true. Returns `None` if chain is disabled or no deputy is ready.
+pub fn pick_next_chain_successor<F>(
+    chain_enabled: bool,
+    original_lead: &str,
+    leader_chain: &[String],
+    current_lead: &str,
+    participant_ids: &[String],
+    is_ready: F,
+) -> Option<String>
+where
+    F: Fn(&str) -> bool,
+{
+    if !chain_enabled || leader_chain.is_empty() {
+        return None;
+    }
+    let mut ordered = Vec::new();
+    if participant_ids.iter().any(|p| p == original_lead) {
+        ordered.push(original_lead.to_string());
+    }
+    for d in leader_chain {
+        if participant_ids.iter().any(|p| p == d) && !ordered.iter().any(|x| x == d) {
+            ordered.push(d.clone());
+        }
+    }
+    if ordered.len() <= 1 {
+        return None;
+    }
+    let cur_pos = ordered
+        .iter()
+        .position(|x| x == current_lead)
+        .unwrap_or(0);
+    for cand in ordered.iter().skip(cur_pos + 1) {
+        if cand != current_lead && is_ready(cand) {
+            return Some(cand.clone());
+        }
+    }
+    None
+}
+
+fn sync_room_sessions(
+    room_id: &str,
+) -> Result<(Room, Vec<Value>, HashMap<String, ParticipantSyncMeta>), String> {
     let _sync = sync_guard().lock();
 
     let snapshot = {
@@ -1143,6 +1364,7 @@ fn sync_room_sessions(room_id: &str) -> Result<(Room, Vec<Value>), String> {
     }
 
     let mut pending_prompts = Vec::new();
+    let mut sync_meta: HashMap<String, ParticipantSyncMeta> = HashMap::new();
     let mut results = Vec::new();
     for h in handles {
         if let Ok(item) = h.join() {
@@ -1168,6 +1390,7 @@ fn sync_room_sessions(room_id: &str) -> Result<(Room, Vec<Value>), String> {
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
             let (items, prompts) = sessions::parse_orca_history(page);
+            sync_meta.insert(agent.clone(), inspect_page_for_limit(page, &items));
             for mut pr in prompts {
                 if let Some(obj) = pr.as_object_mut() {
                     obj.insert("sessionId".into(), json!(sid));
@@ -1206,7 +1429,7 @@ fn sync_room_sessions(room_id: &str) -> Result<(Room, Vec<Value>), String> {
         result_room
     };
 
-    Ok((updated_room, pending_prompts))
+    Ok((updated_room, pending_prompts, sync_meta))
 }
 
 fn agent_round_reply(room: &Room, agent_id: &str, since_idx: usize) -> String {
@@ -1221,10 +1444,222 @@ fn agent_round_reply(room: &Room, agent_id: &str, since_idx: usize) -> String {
     parts.join("\n\n")
 }
 
-/// Checks if a running synchronized round has finished across ALL `waiting_agents`, advances
-/// cleanly to the next stage (or pauses for user / drains queued messages!).
+fn participant_hit_limit(
+    agent: &str,
+    model: Option<&str>,
+    baseline: usize,
+    synced_count: usize,
+    working: bool,
+    last_error: Option<&str>,
+    meta: Option<&ParticipantSyncMeta>,
+    limits: &Value,
+) -> (bool, Option<i64>) {
+    if working {
+        return (false, None);
+    }
+    if let Some(err_txt) = last_error {
+        if err_txt != "RATE_LIMIT" && auto_continue::text_indicates_rate_limit(err_txt) {
+            return (true, auto_continue::parse_retry_delay_ms(err_txt));
+        }
+    }
+    if let Some(m) = meta {
+        if m.limit_text_hit {
+            return (true, m.parsed_delay_ms);
+        }
+        if m.turn_failed || m.has_error_note || synced_count <= baseline {
+            let tel = auto_continue::inspect_provider_telemetry(agent, model, limits);
+            if tel.available && tel.exhausted {
+                return (true, None);
+            }
+        }
+    } else if last_error.is_some() {
+        let tel = auto_continue::inspect_provider_telemetry(agent, model, limits);
+        if tel.available && tel.exhausted {
+            return (true, None);
+        }
+    }
+    (false, None)
+}
+
+fn send_room_notification(app: &AppHandle, ar_title: &str, en_title: &str, ar_body: &str, en_body: &str) {
+    let p = prefs::get_prefs();
+    if !p.notifications {
+        return;
+    }
+    let (title, body) = if p.lang == "ar" {
+        (ar_title, ar_body)
+    } else {
+        (en_title, en_body)
+    };
+    let _ = app.notification().builder().title(title).body(body).show();
+}
+
+/// Handles a Room paused in `waiting_reset` once its scheduled reset timestamp arrives.
+fn handle_room_waiting_reset(room_id: &str, wf: &TeamWorkflow, app: &AppHandle) {
+    let Some(target_at) = wf.resume_at else {
+        return;
+    };
+    if now_ms() < target_at {
+        return;
+    }
+
+    let fresh_accounts = get_accounts(true);
+    let installed = get_installed_agents(false);
+    let installed_rows = installed
+        .get("agents")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let user_prefs = prefs::get_prefs();
+    let fresh_limits = build_dynamic_limits(&fresh_accounts, &installed_rows, true, &user_prefs);
+
+    let target_agent = wf
+        .resume_agent
+        .clone()
+        .or_else(|| {
+            if !wf.original_lead.is_empty() {
+                Some(wf.original_lead.clone())
+            } else {
+                None
+            }
+        })
+        .unwrap_or_else(|| wf.lead_agent.clone());
+
+    let (target_model, prev_lead) = {
+        let guard = store().lock();
+        let Some(r) = guard.iter().find(|r| r.id == room_id) else {
+            return;
+        };
+        let m = r
+            .participants
+            .iter()
+            .find(|p| p.agent == target_agent)
+            .and_then(|p| p.model.clone());
+        (m, wf.lead_agent.clone())
+    };
+
+    let tel = auto_continue::inspect_provider_telemetry(
+        &target_agent,
+        target_model.as_deref(),
+        &fresh_limits,
+    );
+    if tel.available && tel.exhausted {
+        let next_at = tel
+            .resets_at
+            .map(|t| t + SAFETY_BUFFER_MS)
+            .unwrap_or_else(|| now_ms() + STILL_EXHAUSTED_RETRY_MS);
+        let mut guard = store().lock();
+        if let Some(r) = guard.iter_mut().find(|r| r.id == room_id) {
+            if let Some(ref mut w) = r.workflow {
+                if w.run_id == wf.run_id && w.is_waiting_reset() {
+                    w.resume_at = Some(next_at);
+                    r.updated_at = now_ms();
+                    persist(&guard);
+                }
+            }
+        }
+        let _ = app.emit("room-updated", json!({ "roomId": room_id }));
+        return;
+    }
+
+    // Limit cleared! Restore target_agent as Lead (and re-enable any limit-muted members whose limits cleared!)
+    let dispatch = {
+        let mut guard = store().lock();
+        let Some(room) = guard.iter_mut().find(|r| r.id == room_id) else {
+            return;
+        };
+        let Some(mut w) = room.workflow.take() else {
+            return;
+        };
+        if w.run_id != wf.run_id || !w.is_waiting_reset() {
+            room.workflow = Some(w);
+            return;
+        }
+
+        let now = now_ms();
+        let resume_stage = w
+            .resume_stage
+            .clone()
+            .unwrap_or_else(|| "executing".to_string());
+        let same_lead = target_agent == prev_lead;
+        let prompt = build_resume_after_reset_prompt(
+            same_lead,
+            &agent_display_name(&prev_lead),
+            &w.user_task,
+        );
+
+        let mut baselines = HashMap::new();
+        let msg_count_now = room.messages.len();
+        for p in &mut room.participants {
+            if p.agent == target_agent {
+                p.role = "lead".to_string();
+                p.active = true;
+                p.working = true;
+                p.last_error = None;
+                p.last_seen_room_msg_idx = msg_count_now;
+                baselines.insert(p.agent.clone(), p.synced_assistant_count);
+            } else {
+                p.role = "advisor".to_string();
+                p.working = false;
+                // Automatically re-enable advisors that were only temporarily muted for a rate limit if their limit cleared
+                if !p.active && p.last_error.as_deref() == Some("RATE_LIMIT") {
+                    let ptel = auto_continue::inspect_provider_telemetry(
+                        &p.agent,
+                        p.model.as_deref(),
+                        &fresh_limits,
+                    );
+                    if !(ptel.available && ptel.exhausted) {
+                        p.active = true;
+                        p.last_error = None;
+                    }
+                }
+            }
+        }
+
+        push_stage_message(
+            room,
+            "resumed",
+            Some(&target_agent),
+            agent_display_name(&target_agent),
+        );
+        let round_start = room.messages.len();
+
+        w.stage = resume_stage;
+        w.lead_agent = target_agent.clone();
+        w.waiting_agents = vec![target_agent.clone()];
+        w.baselines = baselines;
+        w.round_start_msg_idx = round_start;
+        w.limit_recoveries += 1;
+        w.resume_at = None;
+        w.resume_agent = None;
+        w.resume_stage = None;
+        w.step_started_at = now;
+
+        let run_id = w.run_id.clone();
+        room.workflow = Some(w);
+        persist(&guard);
+        Some((target_agent.clone(), prompt, run_id))
+    };
+
+    if let Some((agent, prompt, run_id)) = dispatch {
+        dispatch_single_participant(room_id, &agent, &prompt, Some(run_id));
+        let aname = agent_display_name(&agent);
+        send_room_notification(
+            app,
+            &format!("استؤنف العمل في الغرفة مع {aname}"),
+            &format!("Room resumed with {aname}"),
+            "رجع الحد المتاح والقائد كمّل الشغل تلقائيًا.",
+            "Limit reset confirmed; the Lead resumed execution automatically.",
+        );
+        let _ = app.emit("room-updated", json!({ "roomId": room_id }));
+    }
+}
+
+/// Checks if a running synchronized round has finished across ALL `waiting_agents`, detects any
+/// advisor/lead rate-limit exhaustion cleanly, applies Chain of Command or Wait-for-Reset, and
+/// advances to the next stage (or pauses for user / drains queued messages!).
 fn step_room_orchestrator(room_id: &str, app: &AppHandle) {
-    let Ok((synced, pending)) = sync_room_sessions(room_id) else {
+    let Ok((synced, pending, sync_meta)) = sync_room_sessions(room_id) else {
         return;
     };
     if !pending.is_empty() {
@@ -1244,7 +1679,6 @@ fn step_room_orchestrator(room_id: &str, app: &AppHandle) {
     }
 
     let Some(wf) = synced.workflow.clone() else {
-        // Idle team room with queued messages? Drain!
         let any_working = synced.participants.iter().any(|p| p.working);
         if !any_working && !synced.queued_messages.is_empty() {
             if let Some(next_q) = pop_next_queued(room_id) {
@@ -1254,6 +1688,11 @@ fn step_room_orchestrator(room_id: &str, app: &AppHandle) {
         }
         return;
     };
+
+    if wf.is_waiting_reset() {
+        handle_room_waiting_reset(room_id, &wf, app);
+        return;
+    }
 
     if !wf.is_running() {
         if !synced.queued_messages.is_empty() && !synced.participants.iter().any(|p| p.working) {
@@ -1265,14 +1704,292 @@ fn step_room_orchestrator(room_id: &str, app: &AppHandle) {
         return;
     }
 
-    // Verify ALL waiting agents in this synchronized round have 100% finished!
-    let elapsed = now_ms() - wf.step_started_at;
+    // Load cached limits cheaply to spot any rate-limit stops immediately
+    let accounts = get_accounts(false);
+    let installed = get_installed_agents(false);
+    let installed_rows = installed
+        .get("agents")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let user_prefs = prefs::get_prefs();
+    let limits = build_dynamic_limits(&accounts, &installed_rows, true, &user_prefs);
+
+    // 1. Check if any NON-LEAD waiting agent hit a rate limit during Discussion or Blind Review ->
+    //    auto-mute immediately & post a calm stage note so the rest of the team never stalls!
+    let mut newly_muted_limits: Vec<String> = Vec::new();
+    let mut lead_limit_hit: Option<Option<i64>> = None;
+
     for ag in &wf.waiting_agents {
         let Some(p) = synced.participants.iter().find(|x| &x.agent == ag) else {
             continue;
         };
+        if p.working || (p.orca_session_id.is_none() && p.last_error.is_none()) {
+            continue;
+        }
+        let baseline = wf.baselines.get(ag).copied().unwrap_or(0);
+        let (hit, delay) = participant_hit_limit(
+            ag,
+            p.model.as_deref(),
+            baseline,
+            p.synced_assistant_count,
+            p.working,
+            p.last_error.as_deref(),
+            sync_meta.get(ag),
+            &limits,
+        );
+        if hit {
+            if (wf.stage == "executing" || wf.stage == "fixing") && ag == &wf.lead_agent {
+                lead_limit_hit = Some(delay);
+            } else if p.last_error.as_deref() != Some("RATE_LIMIT") {
+                newly_muted_limits.push(ag.clone());
+            }
+        }
+    }
+
+    if !newly_muted_limits.is_empty() {
+        let mut guard = store().lock();
+        if let Some(room) = guard.iter_mut().find(|r| r.id == room_id) {
+            for ag in &newly_muted_limits {
+                if let Some(p) = room.participants.iter_mut().find(|x| &x.agent == ag) {
+                    if !(room.mode == "team" && p.role == "lead") {
+                        p.active = false;
+                    }
+                    p.working = false;
+                    p.last_error = Some("RATE_LIMIT".to_string());
+                }
+                push_stage_message(room, "limit_muted", Some(ag), agent_display_name(ag));
+            }
+            persist(&guard);
+        }
+        let _ = app.emit("room-updated", json!({ "roomId": room_id }));
+        // Continue below: remaining agents or next reviewer proceed immediately!
+    }
+
+    // 2. LEAD HIT ITS USAGE LIMIT DURING EXECUTION OR FIXING!
+    //    NEVER launch reviews on incomplete work — apply Chain of Command (if enabled) OR Wait for Reset!
+    if let Some(parsed_delay) = lead_limit_hit {
+        let fresh_accounts = get_accounts(true);
+        let fresh_limits =
+            build_dynamic_limits(&fresh_accounts, &installed_rows, true, &user_prefs);
+
+        let mut handoff_dispatch: Option<(String, String, String)> = None;
+        let mut notify_info: Option<(String, String, String, String)> = None;
+
+        {
+            let mut guard = store().lock();
+            let Some(room) = guard.iter_mut().find(|r| r.id == room_id) else {
+                return;
+            };
+            let Some(mut w) = room.workflow.take() else {
+                return;
+            };
+            if w.run_id != wf.run_id || !w.is_running() {
+                room.workflow = Some(w);
+                return;
+            }
+
+            let now = now_ms();
+            let cur_lead = w.lead_agent.clone();
+            let cur_lead_name = agent_display_name(&cur_lead);
+            let orig_lead = if w.original_lead.is_empty() {
+                cur_lead.clone()
+            } else {
+                w.original_lead.clone()
+            };
+            w.original_lead = orig_lead.clone();
+
+            if w.limit_recoveries >= MAX_LIMIT_RECOVERIES {
+                w.stage = "cancelled".to_string();
+                w.waiting_agents.clear();
+                for p in &mut room.participants {
+                    p.working = false;
+                }
+                push_stage_message(room, "limit_paused", Some(&cur_lead), cur_lead_name);
+                room.workflow = Some(w);
+                persist(&guard);
+                let _ = app.emit("room-updated", json!({ "roomId": room_id }));
+                return;
+            }
+
+            let participant_ids: Vec<String> =
+                room.participants.iter().map(|p| p.agent.clone()).collect();
+            let successor = pick_next_chain_successor(
+                room.chain_enabled,
+                &orig_lead,
+                &room.leader_chain,
+                &cur_lead,
+                &participant_ids,
+                |cand| {
+                    let c_model = room
+                        .participants
+                        .iter()
+                        .find(|p| p.agent == cand)
+                        .and_then(|p| p.model.as_deref());
+                    auto_continue::is_agent_ready_for_handoff(
+                        cand,
+                        c_model,
+                        &fresh_accounts,
+                        &installed_rows,
+                        &fresh_limits,
+                    )
+                },
+            );
+
+            if let Some(next_lead) = successor {
+                // Transfer leadership per Chain of Command!
+                let is_fixing = w.stage == "fixing";
+                let snapshot_room = room.clone();
+                let next_part = snapshot_room
+                    .participants
+                    .iter()
+                    .find(|p| p.agent == next_lead)
+                    .cloned();
+                if let Some(np) = next_part {
+                    let prompt = build_handoff_execute_prompt(
+                        &snapshot_room,
+                        &np,
+                        &cur_lead_name,
+                        &w.user_task,
+                        &w.review_notes,
+                        is_fixing,
+                    );
+                    let msg_count_now = room.messages.len();
+                    let mut baselines = HashMap::new();
+                    for p in &mut room.participants {
+                        if p.agent == next_lead {
+                            p.role = "lead".to_string();
+                            p.active = true;
+                            p.working = true;
+                            p.last_error = None;
+                            p.last_seen_room_msg_idx = msg_count_now;
+                            baselines.insert(p.agent.clone(), p.synced_assistant_count);
+                        } else if p.agent == cur_lead {
+                            p.role = "advisor".to_string();
+                            p.active = false;
+                            p.working = false;
+                            p.last_error = Some("RATE_LIMIT".to_string());
+                        } else {
+                            p.role = "advisor".to_string();
+                            p.working = false;
+                        }
+                    }
+                    let next_name = agent_display_name(&next_lead);
+                    push_stage_message(
+                        room,
+                        "leader_handoff",
+                        Some(&next_lead),
+                        format!("{cur_lead_name} → {next_name}"),
+                    );
+                    let round_start = room.messages.len();
+
+                    w.lead_agent = next_lead.clone();
+                    w.waiting_agents = vec![next_lead.clone()];
+                    w.baselines = baselines;
+                    w.round_start_msg_idx = round_start;
+                    w.limit_recoveries += 1;
+                    w.step_started_at = now;
+                    let run_id = w.run_id.clone();
+
+                    handoff_dispatch = Some((next_lead, prompt, run_id));
+                    notify_info = Some((
+                        format!("انتقلت القيادة إلى {next_name}"),
+                        format!("Leadership transferred to {next_name}"),
+                        format!("انتهى حد {cur_lead_name} وبدأ {next_name} إكمال التنفيذ تلقائيًا."),
+                        format!("{cur_lead_name} hit its limit; {next_name} took over per Chain of Command."),
+                    ));
+                }
+            } else {
+                // Either Chain of Command is OFF (wait for current Lead), OR every member in the
+                // Chain ran out (wait for Lead #1 to reset and restart from Lead #1!).
+                let wait_target = if room.chain_enabled {
+                    orig_lead.clone()
+                } else {
+                    cur_lead.clone()
+                };
+                let wait_model = room
+                    .participants
+                    .iter()
+                    .find(|p| p.agent == wait_target)
+                    .and_then(|p| p.model.as_deref());
+                let tel = auto_continue::inspect_provider_telemetry(
+                    &wait_target,
+                    wait_model,
+                    &fresh_limits,
+                );
+                let resume_at = if wait_target != cur_lead && tel.available && !tel.exhausted {
+                    // Lead #1 already refreshed while deputies were working -> resume almost immediately
+                    now + 5_000
+                } else {
+                    tel.resets_at
+                        .map(|t| t + SAFETY_BUFFER_MS)
+                        .or_else(|| {
+                            if wait_target == cur_lead {
+                                parsed_delay.map(|d| now + d + SAFETY_BUFFER_MS)
+                            } else {
+                                None
+                            }
+                        })
+                        .unwrap_or_else(|| now + FALLBACK_RETRY_MS)
+                };
+
+                for p in &mut room.participants {
+                    p.working = false;
+                    if p.agent == cur_lead {
+                        p.last_error = Some("RATE_LIMIT".to_string());
+                    }
+                }
+                let wait_name = agent_display_name(&wait_target);
+                push_stage_message(room, "waiting_reset", Some(&wait_target), wait_name.clone());
+
+                w.resume_stage = Some(w.stage.clone());
+                w.stage = "waiting_reset".to_string();
+                w.resume_at = Some(resume_at);
+                w.resume_agent = Some(wait_target);
+                w.waiting_agents.clear();
+                w.step_started_at = now;
+
+                notify_info = Some((
+                    format!("الغرفة في انتظار تجديد حد {wait_name}"),
+                    format!("Room waiting for {wait_name} limit reset"),
+                    "هتستأنف الغرفة التنفيذ تلقائيًا فور تجديد الحد.".to_string(),
+                    "Room will automatically resume execution once the limit resets.".to_string(),
+                ));
+            }
+
+            room.workflow = Some(w);
+            persist(&guard);
+        }
+
+        if let Some((agent, prompt, run_id)) = handoff_dispatch {
+            dispatch_single_participant(room_id, &agent, &prompt, Some(run_id));
+        }
+        if let Some((ar_t, en_t, ar_b, en_b)) = notify_info {
+            send_room_notification(app, &ar_t, &en_t, &ar_b, &en_b);
+        }
+        let _ = app.emit("room-updated", json!({ "roomId": room_id }));
+        return;
+    }
+
+    // Re-read current room state if any advisor was just muted above
+    let synced_now = if !newly_muted_limits.is_empty() {
+        store()
+            .lock()
+            .iter()
+            .find(|r| r.id == room_id)
+            .cloned()
+            .unwrap_or(synced)
+    } else {
+        synced
+    };
+
+    // Verify ALL waiting agents in this synchronized round have 100% finished!
+    let elapsed = now_ms() - wf.step_started_at;
+    for ag in &wf.waiting_agents {
+        let Some(p) = synced_now.participants.iter().find(|x| &x.agent == ag) else {
+            continue;
+        };
         if p.last_error.is_some() {
-            // Failed agent is considered settled so it doesn't stall the entire room
             continue;
         }
         if p.working || p.orca_session_id.is_none() {
@@ -1285,8 +2002,7 @@ fn step_room_orchestrator(room_id: &str, app: &AppHandle) {
     }
 
     // Every participant in the round has FINISHED their complete reply!
-    // Check if there is a queued user message waiting to interrupt/follow up right after discussion
-    if wf.stage == "discussing" && !synced.queued_messages.is_empty() {
+    if wf.stage == "discussing" && !synced_now.queued_messages.is_empty() {
         if let Some(next_q) = pop_next_queued(room_id) {
             start_discussion_round(room_id, &next_q.text, false);
             let _ = app.emit("room-updated", json!({ "roomId": room_id }));
@@ -1319,16 +2035,14 @@ fn step_room_orchestrator(room_id: &str, app: &AppHandle) {
         match w.stage.as_str() {
             "discussing" => {
                 if w.auto_execute || room.auto_execute {
-                    // Auto-execute ON -> immediately move to Lead Execution
                     kick_lead_exec = true;
                 } else {
-                    // Default interactive mode -> pause cleanly & wait for user!
                     w.stage = "awaiting_user".to_string();
                     w.waiting_agents.clear();
                 }
             }
             "executing" | "fixing" => {
-                let summary = agent_round_reply(&synced, &lead_agent, w.round_start_msg_idx);
+                let summary = agent_round_reply(&synced_now, &lead_agent, w.round_start_msg_idx);
                 w.execution_summary = summary.clone();
                 let advisors: Vec<String> = room
                     .participants
@@ -1343,8 +2057,6 @@ fn step_room_orchestrator(room_id: &str, app: &AppHandle) {
                     push_stage_message(room, "completed", None, String::new());
                     notify_done = Some(true);
                 } else {
-                    // Run reviewers ONE AT A TIME and 100% BLIND to each other's reviews so heavy
-                    // verification (tests, browsers, emulators) never collides or overloads the PC!
                     let first_rev = advisors[0].clone();
                     let msg_count_now = room.messages.len();
                     let prompt =
@@ -1379,18 +2091,40 @@ fn step_room_orchestrator(room_id: &str, app: &AppHandle) {
                 }
             }
             "reviewing" => {
-                // Capture the current blind reviewer's independent audit
+                // Capture the current blind reviewer's audit ONLY if it didn't stop due to a rate limit
                 if let Some(cur_rev) = w.waiting_agents.first().cloned() {
-                    let txt = agent_round_reply(&synced, &cur_rev, w.round_start_msg_idx);
-                    if !txt.is_empty() {
-                        w.review_notes.push((cur_rev, txt));
+                    let was_limit_err = synced_now
+                        .participants
+                        .iter()
+                        .find(|p| p.agent == cur_rev)
+                        .and_then(|p| p.last_error.as_deref())
+                        == Some("RATE_LIMIT");
+                    if !was_limit_err {
+                        let txt = agent_round_reply(&synced_now, &cur_rev, w.round_start_msg_idx);
+                        if !txt.is_empty() {
+                            w.review_notes.push((cur_rev, txt));
+                        }
                     }
                 }
                 w.review_idx += 1;
 
-                if let Some(next_rev) = w.advisor_agents.get(w.review_idx).cloned() {
-                    // Launch the NEXT blind reviewer sequentially — gets ONLY the Lead's summary,
-                    // never seeing earlier reviewers' opinions!
+                // Skip any reviewer that is no longer active
+                let mut next_rev_opt = None;
+                while let Some(cand) = w.advisor_agents.get(w.review_idx).cloned() {
+                    let is_active = room
+                        .participants
+                        .iter()
+                        .find(|p| p.agent == cand)
+                        .map(|p| p.active)
+                        .unwrap_or(false);
+                    if is_active {
+                        next_rev_opt = Some(cand);
+                        break;
+                    }
+                    w.review_idx += 1;
+                }
+
+                if let Some(next_rev) = next_rev_opt {
                     let msg_count_now = room.messages.len();
                     let prompt = build_review_prompt(
                         &w.user_task,
@@ -1422,7 +2156,6 @@ fn step_room_orchestrator(room_id: &str, app: &AppHandle) {
                     w.round_start_msg_idx = round_start;
                     w.step_started_at = now;
                 } else {
-                    // All blind reviewers have finished independently — combine verdicts!
                     let needs_fix = w
                         .review_notes
                         .iter()
@@ -1431,7 +2164,6 @@ fn step_room_orchestrator(room_id: &str, app: &AppHandle) {
                     if !needs_fix {
                         w.stage = "done".to_string();
                         w.waiting_agents.clear();
-                        // Advance every participant's seen pointer cleanly past completed reviews
                         let done_idx = room.messages.len();
                         for p in &mut room.participants {
                             p.last_seen_room_msg_idx = done_idx;
@@ -1497,20 +2229,22 @@ fn step_room_orchestrator(room_id: &str, app: &AppHandle) {
     let _ = app.emit("room-updated", json!({ "roomId": room_id }));
 
     if let Some(approved) = notify_done {
-        let p = prefs::get_prefs();
-        if p.notifications {
-            let (title, body) = if p.lang == "ar" {
-                if approved {
-                    ("اكتملت مهمة الفريق", "انتهى التنفيذ واعتمدت المراجعة بنجاح.")
-                } else {
-                    ("انتهت جولات الفريق", "انتهت جولات التنفيذ والمراجعة، راجع النتيجة.")
-                }
-            } else if approved {
-                ("Team task completed", "Implementation finished and review approved.")
-            } else {
-                ("Team rounds finished", "Execution and review rounds finished.")
-            };
-            let _ = app.notification().builder().title(title).body(body).show();
+        if approved {
+            send_room_notification(
+                app,
+                "اكتملت مهمة الفريق",
+                "Team task completed",
+                "انتهى التنفيذ واعتمدت المراجعة بنجاح.",
+                "Implementation finished and review approved.",
+            );
+        } else {
+            send_room_notification(
+                app,
+                "انتهت جولات الفريق",
+                "Team rounds finished",
+                "انتهت جولات التنفيذ والمراجعة، راجع النتيجة.",
+                "Execution and review rounds finished.",
+            );
         }
     }
 }
@@ -1548,7 +2282,10 @@ pub fn spawn_team_watcher(app: AppHandle) {
             guard
                 .iter()
                 .filter(|r| {
-                    r.workflow.as_ref().map(|w| w.is_running()).unwrap_or(false)
+                    r.workflow
+                        .as_ref()
+                        .map(|w| w.is_running() || w.is_waiting_reset())
+                        .unwrap_or(false)
                         || r.participants.iter().any(|p| p.working)
                         || !r.queued_messages.is_empty()
                 })
@@ -1572,12 +2309,17 @@ pub fn spawn_team_watcher(app: AppHandle) {
 // ---------------------------------------------------------------------------
 
 pub fn get_room_detail(room_id: &str) -> Result<Value, String> {
-    let (updated_room, pending_prompts) = sync_room_sessions(room_id)?;
+    let (updated_room, pending_prompts, _) = sync_room_sessions(room_id)?;
 
     let wf_running = updated_room
         .workflow
         .as_ref()
         .map(|w| w.is_running())
+        .unwrap_or(false);
+    let wf_waiting = updated_room
+        .workflow
+        .as_ref()
+        .map(|w| w.is_waiting_reset())
         .unwrap_or(false);
     let working_any = wf_running || updated_room.participants.iter().any(|p| p.working);
 
@@ -1653,9 +2395,14 @@ pub fn get_room_detail(room_id: &str) -> Result<Value, String> {
         json!({
             "stage": w.stage,
             "active": w.is_running(),
+            "waitingReset": w.is_waiting_reset(),
             "awaitingUser": w.stage == "awaiting_user",
             "roundNum": w.round_num,
             "leadAgent": w.lead_agent,
+            "originalLead": w.original_lead,
+            "resumeAt": w.resume_at,
+            "resumeAgent": w.resume_agent,
+            "resumeAgentName": w.resume_agent.as_deref().map(agent_display_name),
             "waitingNames": waiting_names,
             "fixRound": w.fix_round,
             "maxFixRounds": w.max_fix_rounds,
@@ -1668,6 +2415,8 @@ pub fn get_room_detail(room_id: &str) -> Result<Value, String> {
         "isRoom": true,
         "roomMode": updated_room.mode,
         "autoExecute": updated_room.auto_execute,
+        "chainEnabled": updated_room.chain_enabled,
+        "leaderChain": updated_room.leader_chain,
         "workflow": workflow_out,
         "queuedMessages": updated_room.queued_messages,
         "live": true,
@@ -1677,11 +2426,44 @@ pub fn get_room_detail(room_id: &str) -> Result<Value, String> {
         "workspace": updated_room.workspace,
         "workspacePath": updated_room.workspace_path,
         "working": working_any,
-        "state": if !pending_prompts.is_empty() { "waiting" } else if working_any { "working" } else { "done" },
+        "state": if !pending_prompts.is_empty() { "waiting" } else if working_any { "working" } else if wf_waiting { "waiting_reset" } else { "done" },
         "participants": participants_out,
         "items": items,
         "pendingPrompts": pending_prompts,
     }))
+}
+
+pub fn set_room_chain(
+    room_id: &str,
+    enabled: bool,
+    deputies: Vec<String>,
+) -> Result<Value, String> {
+    let mut guard = store().lock();
+    let room = guard
+        .iter_mut()
+        .find(|r| r.id == room_id)
+        .ok_or_else(|| "Room not found".to_string())?;
+    let lead_id = room
+        .participants
+        .iter()
+        .find(|p| p.role == "lead")
+        .map(|p| p.agent.clone())
+        .unwrap_or_default();
+    let mut cleaned = Vec::new();
+    for d in deputies {
+        let trimmed = d.trim().to_string();
+        if !trimmed.is_empty()
+            && trimmed != lead_id
+            && room.participants.iter().any(|p| p.agent == trimmed)
+            && !cleaned.iter().any(|x| x == &trimmed)
+        {
+            cleaned.push(trimmed);
+        }
+    }
+    room.chain_enabled = enabled;
+    room.leader_chain = cleaned.clone();
+    persist(&guard);
+    Ok(json!({ "ok": true, "chainEnabled": enabled, "leaderChain": cleaned }))
 }
 
 pub fn set_room_mode(
@@ -1751,6 +2533,7 @@ pub fn update_room_participants(
                 return Err("Room must keep at least one agent".to_string());
             }
             room.participants.retain(|p| p.agent != agent);
+            room.leader_chain.retain(|x| x != agent);
             ensure_single_lead(&mut room.participants);
         }
         "set_lead" => {
@@ -1763,6 +2546,7 @@ pub fn update_room_participants(
                         p.role = "advisor".to_string();
                     }
                 }
+                room.leader_chain.retain(|x| x != agent);
             }
         }
         "update" => {
@@ -1788,6 +2572,7 @@ pub fn update_room_participants(
                             "advisor".to_string()
                         };
                     }
+                    room.leader_chain.retain(|x| x != agent);
                 }
             }
         }
@@ -1804,9 +2589,12 @@ pub fn cancel_room(room_id: &str) -> Result<Value, String> {
             return Err("Room not found".to_string());
         };
         if let Some(ref mut wf) = room.workflow {
-            if wf.is_running() {
+            if wf.is_running() || wf.is_waiting_reset() {
                 wf.stage = "cancelled".to_string();
                 wf.waiting_agents.clear();
+                wf.resume_at = None;
+                wf.resume_agent = None;
+                wf.resume_stage = None;
                 push_stage_message(room, "cancelled", None, String::new());
             }
         }
@@ -1961,6 +2749,8 @@ pub fn promote_session_to_room(
         workspace_path: ws_path,
         mode: "team".to_string(),
         auto_execute: false,
+        chain_enabled: false,
+        leader_chain: Vec::new(),
         created_at: now,
         updated_at: now,
         participants,
@@ -2032,6 +2822,8 @@ mod tests {
             workspace_path: ".".into(),
             mode: "team".into(),
             auto_execute: false,
+            chain_enabled: false,
+            leader_chain: Vec::new(),
             created_at: 1,
             updated_at: 1,
             participants: vec![RoomParticipant {
@@ -2066,5 +2858,35 @@ mod tests {
         assert_eq!(room.messages.len(), 1);
         assert_eq!(room.messages[0].text, "رأيي إن كلود يبقى القائد وأنا المراجع.");
         assert!(!room.participants[0].working);
+    }
+
+    #[test]
+    fn chain_of_command_follows_order_and_respects_toggle() {
+        let parts = vec!["claude".into(), "codex".into(), "antigravity".into(), "opencode2".into()];
+        let deputies = vec!["codex".into(), "antigravity".into()];
+
+        // Chain OFF -> never hands off (freezes for Lead reset)
+        assert_eq!(
+            pick_next_chain_successor(false, "claude", &deputies, "claude", &parts, |_| true),
+            None
+        );
+
+        // Chain ON -> Claude hits limit -> hands off to #2 (Codex)
+        assert_eq!(
+            pick_next_chain_successor(true, "claude", &deputies, "claude", &parts, |_| true),
+            Some("codex".into())
+        );
+
+        // Codex already exhausted -> skips to #3 (Antigravity), never touches OpenCode2 (not in chain)
+        assert_eq!(
+            pick_next_chain_successor(true, "claude", &deputies, "claude", &parts, |a| a != "codex"),
+            Some("antigravity".into())
+        );
+
+        // Everyone in chain exhausted -> returns None (triggers wait for Lead #1 reset!)
+        assert_eq!(
+            pick_next_chain_successor(true, "claude", &deputies, "antigravity", &parts, |_| true),
+            None
+        );
     }
 }

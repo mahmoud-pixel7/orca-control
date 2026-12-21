@@ -249,10 +249,10 @@ pub fn notify_manual_message(session_id: &str) {
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone)]
-struct ProviderTelemetry {
-    available: bool,
-    exhausted: bool,
-    resets_at: Option<i64>,
+pub struct ProviderTelemetry {
+    pub available: bool,
+    pub exhausted: bool,
+    pub resets_at: Option<i64>,
 }
 
 fn model_matches_bucket(model: &str, bucket_name: &str) -> bool {
@@ -275,7 +275,7 @@ fn model_matches_bucket(model: &str, bucket_name: &str) -> bool {
     false
 }
 
-fn inspect_provider_telemetry(
+pub fn inspect_provider_telemetry(
     agent_id: &str,
     model: Option<&str>,
     limits: &Value,
@@ -562,7 +562,7 @@ fn detect_limit_stop(
     })
 }
 
-fn is_agent_ready_for_handoff(
+pub fn is_agent_ready_for_handoff(
     agent_id: &str,
     model: Option<&str>,
     accounts: &Value,
@@ -643,7 +643,8 @@ pub fn spawn_watcher(app: AppHandle) {
                     .collect()
             };
 
-            let needs_awake = active_rules.iter().any(|r| r.keep_awake);
+            let needs_awake =
+                active_rules.iter().any(|r| r.keep_awake) || crate::rooms::any_room_needs_keep_awake();
             update_windows_keep_awake(needs_awake, &mut keeping_awake);
 
             if active_rules.is_empty() {
