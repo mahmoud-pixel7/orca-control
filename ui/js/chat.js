@@ -1,0 +1,545 @@
+'use strict';
+
+/* An open conversation: one agent, or a room of several. */
+
+const seenDetails = new Map(); // last known state of recent chats, so switching back is instant
+
+/* ---------- Messages sent but not yet in the transcript ---------- */
+const sameText = (a, b) => String(a || '').trim() === String(b || '').trim();
+const countOf = (items, text) => (items || []).filter((x) => x.role === 'user' && sameText(x.text, text)).length;
+
+function addPending(id, text, seen) {
+  const entry = { text, seen, at: Date.now() };
+  (S.pending[id] = S.pending[id] || []).push(entry);
+  return entry;
+}
+
+function dropPending(id, entry) {
+  S.pending[id] = (S.pending[id] || []).filter((p) => p !== entry);
+}
+
+function settlePending(id, detail) {
+  S.pending[id] = (S.pending[id] || []).filter(
+    (p) =>
+      p.sending ||
+      (countOf(detail.items, p.text) <= p.seen &&
+        !(detail.queuedMessages || []).some((q) => sameText(q.text, p.text)) &&
+        Date.now() - p.at < 45e3)
+  );
+}
+
+const pendingHere = () => S.pending[S.currentId] || [];
+const isWorking = () => !!S.detail && S.detail.live && (S.detail.working || pendingHere().length > 0);
+const isTeam = () => !!S.detail && S.detail.isRoom && S.detail.roomMode === 'team';
+const autoRule = () => {
+  const d = S.detail;
+  const rule = d && !d.isRoom && (d.autoContinue || (S.state && S.state.autoContinue && S.state.autoContinue[d.sessionId]));
+  return rule && rule.enabled ? rule : null;
+};
+
+/* ---------- Opening and refreshing ---------- */
+function openChat(id) {
+  if (!id || (S.mode === 'chat' && S.currentId === id && S.detail)) return;
+  closePopover();
+  S.mode = 'chat';
+  S.currentId = id;
+  S.detail = seenDetails.get(id) || null;
+  S.detailMisses = 0;
+  S.sel = { agent: '', model: '', effort: '', touched: false };
+  $('#canvas').innerHTML =
+    '<header class="chat-head" id="chatHead"></header><div class="members" id="members"></div>' +
+    '<div class="stream"><div class="messages" id="messages"><div id="msgs"></div></div>' +
+    `<button class="btn sm jump" id="jump" data-act="jump" type="button" hidden>${IC.down} ${esc(t('jumpDown'))}</button></div>` +
+    '<div class="dock" id="dock" hidden><div><div class="status" id="status" role="status"></div><div id="composerSlot"></div></div></div>';
+  $('#messages').addEventListener('scroll', syncJump, { passive: true });
+  if (S.detail) renderChat(true);
+  else paint($('#msgs'), pendingHere().length ? '' : '<div class="blank"><span class="spin"></span></div>');
+  renderSidebar();
+  renderApprovalBar();
+  refreshDetail(true);
+  invoke('save_prefs', { next: (S.prefs = Object.assign({ theme: S.theme, lang: S.lang }, S.prefs, { lastSessionId: id })) }).catch(() => {});
+}
+
+const loading = new Map();
+
+/** Reads the open chat again. Calls made while one is running share it. */
+function refreshDetail(first) {
+  const id = S.currentId;
+  if (S.mode !== 'chat' || !id) return Promise.resolve();
+  if (loading.has(id)) return loading.get(id);
+  const job = invoke('get_session_detail', { id })
+    .then((detail) => {
+      settlePending(id, detail);
+      seenDetails.delete(id);
+      seenDetails.set(id, detail);
+      if (seenDetails.size > 12) seenDetails.delete(seenDetails.keys().next().value);
+      if (S.currentId !== id || S.mode !== 'chat') return;
+      S.detailMisses = 0;
+      S.detail = detail;
+      renderChat(first);
+    })
+    .catch((err) => {
+      if (S.currentId !== id || S.mode !== 'chat') return;
+      S.detailMisses += 1;
+      if (S.detail) renderStatus();
+      else {
+        paint(
+          $('#msgs'),
+          `<div class="blank"><p>${esc(friendlyError(err))}</p><button class="btn" data-act="retry-chat" type="button">${IC.refresh} ${esc(t('tryAgain'))}</button></div>`
+        );
+      }
+    })
+    .finally(() => loading.delete(id));
+  loading.set(id, job);
+  return job;
+}
+
+/** Reads the chat after a change, skipping an answer that was already on its way before it. */
+async function reloadDetail() {
+  if (loading.has(S.currentId)) await loading.get(S.currentId);
+  return refreshDetail();
+}
+
+/* ---------- Top of the chat ---------- */
+function renderHead() {
+  const d = S.detail;
+  if ($('#chatHead input')) return; // being renamed
+  const sub = [];
+  if (!d.isRoom) sub.push(`<span>${esc(d.agentName || agentName(d.agent))}</span>`);
+  if (d.workspace && d.workspace !== '~') sub.push(`<span dir="ltr" title="${esc(d.workspacePath || d.workspace)}">${esc(d.workspace)}</span>`);
+  if (d.contextUsage) sub.push(`<span>${esc(t('memoryFull', Math.round(d.contextUsage.percentage)))}</span>`);
+  const rule = autoRule();
+  const btn = (pop, icon, label, cls) =>
+    `<button class="btn sm ${cls || 'quiet'}" data-pop="${pop}" data-focus="${pop}" title="${esc(label)}" type="button">${icon} <span>${esc(label)}</span></button>`;
+  let actions = '';
+  if (d.live && !d.isRoom) actions += btn('auto', rule ? '<i class="dot ok"></i>' : IC.repeat, t('autoTitle'));
+  if (d.live && d.isRoom) actions += btn('room', IC.gear, t('roomSettings'));
+  if (d.live) actions += btn('add-agent', IC.plus, t('addAgent'));
+  if (d.live) actions += `<button class="icon-btn" data-pop="chat-menu" data-focus="chat-menu" title="${esc(t('more'))}" aria-label="${esc(t('more'))}" type="button">${IC.more}</button>`;
+  paint(
+    $('#chatHead'),
+    `${d.isRoom ? '' : mark(d.agent)}<div class="grow"><h1 class="chat-title any" id="chatTitle">${esc(d.title || t('newChat'))}</h1><div class="chat-sub">${sub.join('')}</div></div>${actions}`
+  );
+}
+
+function memberNote(p) {
+  if (p.turnState === 'limit') return `<small class="fail">${esc(p.limitResetsAt ? t('resumesAt', fmtClock(p.limitResetsAt)) : t('limitReached'))}</small>`;
+  if (!p.active) return `<small>${esc(t('muted'))}</small>`;
+  if (p.turnState === 'failed') return `<small class="fail">${esc(t('failed'))}</small>`;
+  const m = findModel(p.agent, p.model);
+  return p.model ? `<small dir="ltr">${esc((m && m.id === p.model && m.label) || p.model)}</small>` : '';
+}
+
+function renderMembers() {
+  const d = S.detail;
+  for (const p of d.participants || []) {
+    const before = S.models[p.agent];
+    if (p.model && !before) ensureModels(p.agent).then((now) => now !== before && S.detail && S.detail.id === d.id && renderMembers());
+  }
+  paint(
+    $('#members'),
+    !d.isRoom
+      ? ''
+      : d.participants
+          .map(
+            (p) =>
+              `<button class="member${p.active ? '' : ' off'}" data-pop="member" data-arg="${esc(p.agent)}" data-focus="member-${esc(p.agent)}" type="button">` +
+              `${mark(p.agent, 's')}<span>${esc(p.name)}</span>${isTeam() && p.role === 'lead' ? `<small class="lead">${esc(t('roleLead'))}</small>` : ''}` +
+              `${p.working ? '<span class="dot busy"></span>' : ''}${memberNote(p)}</button>`
+          )
+          .join('')
+  );
+}
+
+/* ---------- Transcript ---------- */
+const STAGE_TONE = {
+  approved: 'good', approved_partial: 'warn', completed: 'good', unreviewed: 'warn', unresolved: 'warn',
+  interrupted: 'warn', waiting_reset: 'warn', limit_hit: 'warn', limit_paused: 'bad', agent_failed: 'bad', stop_failed: 'bad', nobody_active: 'warn',
+};
+
+function stageText(it) {
+  const who = it.agentName || '';
+  const extra = it.text || '';
+  if (it.stage === 'limit_hit') return t('stage_limit_hit', who, fmtReset(extra));
+  if (it.stage === 'agent_failed') return t('stage_agent_failed', who, friendlyError(extra));
+  if (it.stage === 'option_ignored') return t('stage_option_ignored', who, warningText(extra));
+  const label = t('stage_' + it.stage);
+  if (label === 'stage_' + it.stage) return extra || who;
+  const tail = extra || who;
+  return tail ? `${label} · ${tail}` : label;
+}
+
+const warningText = (code) => (t('warn_' + code) === 'warn_' + code ? code : t('warn_' + code));
+
+function showWarnings(res) {
+  for (const w of res.warnings || []) toast(warningText(String(w)), true);
+}
+
+function itemHtml(it, speaker) {
+  if (it.type === 'message' && it.role === 'user') {
+    return `<div class="said me"><div class="md">${window.MD.render(it.text, t('copy'))}</div></div>`;
+  }
+  if (it.type === 'message') {
+    const id = it.agent || speaker;
+    const known = it.model && modelList(id).find((m) => m.id === it.model);
+    const info = [known ? known.label || known.id : it.model, it.effort, fmtClock(it.at)].filter(Boolean).join(' · ');
+    return (
+      `<div class="said who" data-agent="${agentKey(id)}"><header>${mark(id, 's')}<b>${esc(it.agentName || agentName(id))}</b><small><bdi>${esc(info)}</bdi></small>` +
+      `<button class="icon-btn" data-copy-msg title="${esc(t('copy'))}" aria-label="${esc(t('copy'))}" type="button">${svg('<rect x="8.5" y="8.5" width="11" height="11" rx="2"/><path d="M15.5 8.5v-2a2 2 0 0 0-2-2h-7a2 2 0 0 0-2 2v7a2 2 0 0 0 2 2h2"/>', 14)}</button></header>` +
+      `<div class="md">${window.MD.render(it.text, t('copy'))}</div></div>`
+    );
+  }
+  if (it.type === 'switch') return `<div class="event"><span>${esc(t('switched', agentName(it.from), agentName(it.to)))}</span></div>`;
+  if (it.type === 'stage') return `<div class="event ${STAGE_TONE[it.stage] || ''}"><span>${esc(stageText(it))}</span></div>`;
+  if (it.type === 'divider') return `<div class="event"><span>${esc(it.hiddenCount ? t('hiddenMsgs', it.hiddenCount) : it.text || '…')}</span></div>`;
+  if (it.type === 'note') {
+    if (it.tone === 'stopped') return `<div class="event"><span>${esc(t('stoppedHere'))}</span></div>`;
+    return it.tone === 'error' ? `<div class="fault any">${esc(friendlyError(it.text))}</div>` : `<div class="event"><span>${esc(it.text)}</span></div>`;
+  }
+  return '';
+}
+
+/** A request for permission, or one or more questions, waiting for the person. */
+function askHtml(pr) {
+  const sid = pr.sessionId || S.detail.sessionId;
+  const who = pr.agent || S.detail.agent;
+  const key = `data-sid="${esc(sid)}" data-item="${esc(pr.itemId)}" data-rev="${esc(pr.revision)}"`;
+  const head = `<header>${mark(who, 's')} ${esc(t(pr.kind === 'question' ? 'asksYou' : 'asksPermission', agentName(who)))}</header>`;
+  if (pr.kind !== 'question') {
+    const raw = pr.detail && typeof pr.detail.command === 'string' ? pr.detail.command : pr.detail;
+    const detail = typeof raw === 'string' ? raw : raw ? JSON.stringify(raw, null, 2) : '';
+    return (
+      `<section class="ask">${head}<h3 class="any">${esc(pr.title || t('waitingYou'))}</h3>` +
+      (pr.description ? `<div class="md">${window.MD.render(pr.description, t('copy'))}</div>` : '') +
+      (detail && !sameText(detail, pr.description) ? `<pre>${esc(detail.slice(0, 6000))}</pre>` : '') +
+      `<div class="row">${(pr.options || [])
+        .map((o, i) => `<button class="btn sm ${i ? '' : 'primary'}" data-approve="${esc(o.id)}" ${key} type="button">${esc(o.label)}</button>`)
+        .join('')}</div></section>`
+    );
+  }
+  const fields = (pr.questions || []).map((q, i) => {
+    const type = q.multiSelect ? 'checkbox' : 'radio';
+    const options = q.options || [];
+    return (
+      `<fieldset data-q="${esc(q.id || '')}"${q.skippable ? ' data-skip' : ''}><legend class="any">${esc(q.question || pr.title || '')}</legend>` +
+      options
+        .map(
+          (o) =>
+            `<label class="choice"><input type="${type}" name="q${i}-${esc(pr.itemId)}" value="${esc(o.id)}"><span class="any">${esc(o.label)}</span>${o.description ? `<small class="any">${esc(o.description)}</small>` : ''}</label>`
+        )
+        .join('') +
+      (q.freeTextQuestionId || q.freeTextInput || !options.length
+        ? `<input class="input any" data-other placeholder="${esc((q.freeTextInput && q.freeTextInput.placeholder) || t(options.length ? 'otherAnswer' : 'yourAnswer'))}">`
+        : '') +
+      '</fieldset>'
+    );
+  });
+  return `<section class="ask"><form data-answer ${key}>${head}${fields.join('')}<div class="row"><button class="btn sm primary" type="submit">${esc(t('sendAnswer'))}</button></div></form></section>`;
+}
+
+async function sendAnswer(form) {
+  const answers = [];
+  for (const fs of $$('fieldset', form)) {
+    const optionIds = $$('input:checked', fs).map((x) => x.value);
+    const other = (($('[data-other]', fs) || {}).value || '').trim();
+    if (!optionIds.length && !other) {
+      if ('skip' in fs.dataset && $$('fieldset', form).length > 1) continue;
+      return toast(t('answerAll'), true);
+    }
+    answers.push(Object.assign({ questionId: fs.dataset.q, optionIds }, other ? { other } : {}));
+  }
+  const only = answers.length === 1 && answers[0].optionIds.length === 1 && !answers[0].other && !$('input[type=checkbox]', form);
+  if (!answers.length) return toast(t('answerAll'), true);
+  const ok = await attempt(
+    () =>
+      invoke('respond_question', {
+        sessionId: form.dataset.sid,
+        itemId: form.dataset.item,
+        revision: Number(form.dataset.rev),
+        optionId: only ? answers[0].optionIds[0] : null,
+        answers: only ? null : answers,
+      }),
+    $('button[type=submit]', form)
+  );
+  if (ok) afterAnswer();
+}
+
+function afterAnswer() {
+  toast(t('answerSent'));
+  reloadDetail();
+  refreshState(true);
+}
+
+/** Updates only the entries that changed, so selected text and half-written answers survive. */
+function paintList(box, blocks) {
+  blocks.forEach((html, i) => {
+    const old = box.children[i];
+    if (old && old._html === html) return;
+    const holder = document.createElement('div');
+    holder.innerHTML = html;
+    const node = holder.firstElementChild;
+    node._html = html;
+    if (old) old.replaceWith(node);
+    else box.appendChild(node);
+  });
+  while (box.children.length > blocks.length) box.lastElementChild.remove();
+  box._html = null;
+}
+
+function renderMessages(toEnd) {
+  const d = S.detail;
+  const box = $('#messages');
+  const nearEnd = box.scrollHeight - box.scrollTop - box.clientHeight < 140;
+  const blocks = [];
+  if (d.hasOlder) blocks.push(`<div class="event"><span>${esc(t('olderInOrca'))}</span></div>`);
+  let speaker = (d.agentsUsed && d.agentsUsed[0]) || d.agent;
+  for (const it of d.items || []) {
+    if (it.type === 'switch' && it.to) speaker = it.to;
+    const html = itemHtml(it, speaker);
+    if (html) blocks.push(html);
+  }
+  for (const p of pendingHere()) blocks.push(`<div class="said me wait"><div class="md">${window.MD.render(p.text, t('copy'))}</div></div>`);
+  for (const pr of d.pendingPrompts || []) blocks.push(askHtml(pr));
+  if (!blocks.length) blocks.push(`<div class="blank"><p>${esc(t('emptyChat'))}</p></div>`);
+  paintList($('#msgs'), blocks);
+  if (toEnd || nearEnd) box.scrollTop = box.scrollHeight;
+  syncJump();
+}
+
+function syncJump() {
+  const box = $('#messages');
+  if (box) $('#jump').hidden = box.scrollHeight - box.scrollTop - box.clientHeight < 240;
+}
+
+/* ---------- The line above the box: what is happening, and the next step ---------- */
+const act = (name, label, cls, extra) => `<button class="btn sm ${cls || ''}" data-act="${name}" data-focus="${name}" ${extra || ''} type="button">${esc(label)}</button>`;
+const since = (ms) => (ms ? `<time data-since="${Number(ms)}">${fmtElapsed(Date.now() - ms)}</time>` : '');
+const toolLine = (a) => (a && (a.tool || a.detail) ? `<span class="tool">${esc([a.tool, a.detail].filter(Boolean).join(' · ').slice(0, 90))}</span>` : '');
+
+function statusHtml() {
+  const d = S.detail;
+  const w = d.workflow || {};
+  if (d.offline || S.detailMisses >= 3 || (S.state && !orcaUp())) {
+    return `<span class="dot bad"></span><p>${esc(t('orcaLost'))}</p>${act('start-headless', t('startOrca'), 'primary', S.engineBusy ? 'disabled' : '')}`;
+  }
+  if (S.stopping.has(S.currentId)) return `<span class="spin s"></span><p>${esc(t('stopping'))}</p>`;
+  if ((d.pendingPrompts || []).length) return `<span class="dot warn"></span><p>${esc(t('answerAbove'))}</p>`;
+  if (isWorking()) {
+    if (!d.isRoom) {
+      const name = agentName(d.working ? d.agent : S.sel.agent || d.agent);
+      return `<span class="dot busy"></span><p>${esc(d.working ? t('agentWorking', name) : t('sendingTo', name))} ${toolLine(d.activity)}</p>`;
+    }
+    const busy = d.participants.filter((p) => p.working);
+    const stage = isTeam() && w.active ? `${t('stage_' + w.stage)}: ` : '';
+    const started = w.stepStartedAt || Math.min(...busy.map((p) => p.turnStartedAt || Infinity));
+    const who = joinNames(busy.map((p) => `<bdi>${esc(p.name)} ${toolLine(p.activity)}</bdi>`));
+    return `<span class="dot busy"></span><p>${esc(stage)}${who || esc(t('sending'))}</p>${since(Number.isFinite(started) ? started : 0)}`;
+  }
+  if (w.waitingReset) {
+    return `<span class="dot warn"></span><p>${esc(t('waitingReset', w.resumeAgentName || '', fmtReset(w.resumeAt)))}</p>${act('stop', t('dontWait'))}`;
+  }
+  if (d.isRoom && w.canContinue) {
+    return `<span class="dot warn"></span><p>${esc(t('roomStoppedEarly'))}</p>${act('room-execute', t('continueWork'), 'primary')}${w.canReview ? act('room-review', t('reviewAgain')) : ''}`;
+  }
+  if (d.isRoom && w.canReview) {
+    return `<span class="dot warn"></span><p>${esc(t(w.stage === 'unresolved' ? 'notesOpen' : 'notReviewed'))}</p>${act('room-review', t('reviewAgain'), 'primary')}`;
+  }
+  if (isTeam() && (d.items || []).some((x) => x.role === 'assistant')) {
+    const lead = d.participants.find((p) => p.role === 'lead') || d.participants[0];
+    const go = act('room-execute', t('letExecute', lead.name), w.awaitingUser ? 'primary' : '');
+    return `<p>${w.awaitingUser ? esc(t('planReady')) : ''}</p>${act('room-discuss', t('discussMore'), 'quiet')}${go}`;
+  }
+  const rule = autoRule();
+  if (rule && rule.status === 'waiting_reset') {
+    return `<span class="dot warn"></span><p>${esc(t('waitingReset', agentName(rule.resumeAgent || d.agent), fmtReset(rule.resumeAt)))}</p>${act('clear-auto', t('dontWait'))}`;
+  }
+  if (S.sel.touched && S.sel.agent !== d.agent) {
+    return `<p>${esc(t('willSwitch', agentName(S.sel.agent)))}</p>${act('cancel-handoff', t('cancel'), 'quiet')}`;
+  }
+  if (d.state === 'limit') {
+    return `<span class="dot bad"></span><p>${esc(t('limitNow', agentName(d.agent), fmtReset(d.limitResetsAt)))}</p><button class="btn sm primary" data-pop="auto" data-focus="auto-now" type="button">${esc(t('continueAfter'))}</button>`;
+  }
+  if (d.state === 'error') return `<span class="dot bad"></span><p>${esc(t('turnBroke'))}</p>${act('reuse-last', t('reuseLast'))}`;
+  return '';
+}
+
+function renderStatus() {
+  if ($('#status')) paint($('#status'), statusHtml());
+}
+
+/* ---------- Writing box ---------- */
+function renderComposer() {
+  const d = S.detail;
+  const dock = $('#dock');
+  dock.hidden = false;
+  if (!d.live) {
+    paint(
+      $('#composerSlot'),
+      `<div class="notice"><p class="grow">${esc(t('archiveNote'))}</p><button class="btn sm primary" data-act="continue-archive" type="button">${esc(t('continueNew'))}</button></div>`
+    );
+    $('#status').hidden = true;
+    return;
+  }
+  if (!$('#field')) {
+    $('#composerSlot').innerHTML = composerHtml(t(d.isRoom ? 'roomPlaceholder' : 'chatPlaceholder'));
+    wireComposer();
+    $('#field').focus();
+  }
+  paint(
+    $('#queue'),
+    (d.queuedMessages || [])
+      .map(
+        (q) =>
+          `<div><small>${esc(t('queued'))}</small><span class="any" title="${esc(q.text)}">${esc(q.text)}</span>` +
+          `<button class="icon-btn" data-unqueue="${esc(q.id)}" title="${esc(t('removeQueued'))}" aria-label="${esc(t('removeQueued'))}" type="button">${IC.x}</button></div>`
+      )
+      .join('')
+  );
+  renderTools();
+  syncSend();
+}
+
+function renderTools() {
+  const d = S.detail;
+  if (!d || !d.live || !$('#tools')) return;
+  if (d.isRoom) {
+    const to = d.participants.filter((p) => p.active).length;
+    paint($('#tools'), `<span class="hint">${esc(t(isTeam() ? 'toTeam' : 'toMembers', to))}</span>`);
+    return;
+  }
+  if (!S.sel.touched) S.sel = { agent: d.agent, model: d.model || '', effort: d.effort || '', touched: false };
+  const agents = installedAgents().map(
+    (a) => `<option value="${esc(a.id)}"${a.id === S.sel.agent ? ' selected' : ''}${a.available ? '' : ' disabled'}>${esc(a.name)}</option>`
+  );
+  if (!agents.length) agents.push(option(d.agent, agentName(d.agent), true));
+  paint($('#tools'), `<select class="sel plain" id="chatAgent" data-focus="chatAgent" aria-label="${esc(t('agent'))}">${agents.join('')}</select>${modelPickers(S.sel, 'chat')}`);
+  const before = S.models[S.sel.agent];
+  ensureModels(S.sel.agent).then((now) => {
+    if (now !== before) renderTools();
+  });
+}
+
+function syncSend() {
+  const field = $('#field');
+  if (!field) return;
+  const empty = !field.value.trim();
+  const working = S.mode === 'chat' && isWorking();
+  const off = empty || S.starting || (S.state && !orcaUp());
+  const stop = working && !S.stopping.has(S.currentId) ? act('stop', t('stop'), 'danger') : '';
+  const label = t(S.mode === 'new' ? 'start' : working ? 'queueIt' : 'send');
+  paint(
+    $('#sendSlot'),
+    `${stop}<button class="send" data-act="send" data-focus="send" title="${esc(label)}" aria-label="${esc(label)}"${off ? ' disabled' : ''} type="button">${S.starting ? '<span class="spin s"></span>' : IC.up}</button>`
+  );
+}
+
+function renderChat(toEnd) {
+  if (S.mode !== 'chat' || !S.detail) return;
+  renderHead();
+  renderMembers();
+  renderComposer();
+  renderStatus();
+  renderMessages(toEnd);
+}
+
+/* ---------- Actions ---------- */
+async function sendMessage() {
+  const id = S.currentId;
+  const d = S.detail;
+  const field = $('#field');
+  const text = field ? field.value.trim() : '';
+  if (!d || !d.live || !text) return;
+  if (!orcaUp()) return toast(t('errOrcaDown'), true);
+  field.value = '';
+  field.dispatchEvent(new Event('input'));
+  clearTimeout(saveDraft.timer);
+  const entry = addPending(id, text, countOf(d.items, text) + pendingHere().filter((p) => sameText(p.text, text)).length);
+  entry.sending = true;
+  const sel = S.sel;
+  renderChat(true);
+  try {
+    const res = d.isRoom
+      ? await invoke('send_room_message', { roomId: id, text, targetAgents: null })
+      : await invoke('send_message', { id, text, agent: sel.agent || d.agent, model: sel.model || null, effort: sel.effort || null });
+    entry.sending = false;
+    entry.at = Date.now();
+    if (res && res.queued) dropPending(id, entry);
+    showWarnings(res || {});
+    if (sel === S.sel) S.sel.touched = false;
+    Memo.set('drafts', S.drafts);
+  } catch (err) {
+    dropPending(id, entry);
+    putInBox(id, text);
+    toast(friendlyError(err), true);
+  }
+  if (S.currentId === id) {
+    await reloadDetail();
+    renderChat();
+  }
+  refreshSessions(false);
+}
+
+async function stopChat() {
+  const id = S.currentId;
+  if (S.stopping.has(id)) return;
+  S.stopping.add(id);
+  renderStatus();
+  syncSend();
+  const res = await attempt(() => invoke('cancel_chat', { id }));
+  S.stopping.delete(id);
+  if (res) {
+    S.pending[id] = [];
+    if (res.dropped && res.dropped.length) {
+      putInBox(id, res.dropped.join('\n\n'));
+      toast(t('queueReturned'));
+    }
+    if (res.stillRunning && res.stillRunning.length) toast(t('stillRunning', joinNames(res.stillRunning.map(agentName))), true);
+    else if (res.ok === false) toast(t('stillRunning', agentName(S.detail && S.detail.agent)), true);
+  }
+  if (S.currentId === id) {
+    await reloadDetail();
+    renderChat();
+  }
+  refreshSessions(false);
+}
+
+async function roomCommand(cmd, button) {
+  if (await attempt(() => invoke(cmd, { roomId: S.currentId }), button)) await reloadDetail();
+}
+
+function renameChat() {
+  const title = $('#chatTitle');
+  if (!title || !S.detail.live || $('input', title)) return;
+  const id = S.currentId;
+  const old = S.detail.title || '';
+  title.innerHTML = '<input dir="auto">';
+  const input = $('input', title);
+  input.value = old;
+  input.setAttribute('aria-label', t('rename'));
+  input.focus();
+  input.select();
+  let done = false;
+  const finish = async (save) => {
+    if (done) return;
+    done = true;
+    const name = input.value.trim();
+    const changed = save && name && name !== old;
+    input.remove();
+    $('#chatHead')._html = null;
+    if (S.currentId === id) {
+      if (changed) S.detail.title = name;
+      renderHead();
+    }
+    if (changed) {
+      await attempt(() => invoke('rename_chat', { id, title: name }));
+      if (S.currentId === id) reloadDetail();
+      refreshSessions(false);
+    }
+  };
+  input.addEventListener('keydown', (e) => {
+    e.stopPropagation();
+    if (e.key === 'Enter' && !e.isComposing) finish(true);
+    else if (e.key === 'Escape') finish(false);
+  });
+  input.addEventListener('blur', () => finish(true));
+}

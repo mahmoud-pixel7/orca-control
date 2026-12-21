@@ -454,63 +454,62 @@ fn standard_opencode_efforts() -> Vec<Value> {
     ]
 }
 
-pub fn get_agent_models(agent_id: &str, force: bool) -> Value {
-    let raw_key = format!("models_raw:{agent_id}");
-    let mut raw_models: Vec<Value> = Vec::new();
-
-    if !force {
-        let cached = cache_get_or_load(&raw_key, Duration::from_secs(180), false, || Value::Null);
-        if let Some(arr) = cached.as_array() {
-            if !arr.is_empty() {
-                raw_models = arr.clone();
+fn load_raw_models(agent_id: &str) -> Value {
+    let mut error = String::new();
+    let mut take = |res: Result<Value, String>| -> Vec<Value> {
+        match res {
+            Ok(v) => v.get("models").and_then(|m| m.as_array()).cloned().unwrap_or_default(),
+            Err(e) => {
+                error = e;
+                Vec::new()
             }
         }
-    }
-
-    if raw_models.is_empty() {
-        // Primary: Orca runtime RPC `agentSession.modelCatalog` (18s timeout for cold ACP session discovery)
-        if let Ok(res) = orca_rpc::runtime_rpc(
-            "agentSession.modelCatalog",
-            json!({ "agent": agent_id }),
-            18_000,
-        ) {
-            if let Some(models) = res.get("models").and_then(|v| v.as_array()) {
-                raw_models = models.clone();
-            }
-        }
-        // Fallback 1: `orca agent models --agent <id> --json`
-        if raw_models.is_empty() {
-            if let Ok(res) = orca_rpc::run_orca_json(
-                &[
-                    "agent".into(),
-                    "models".into(),
-                    "--agent".into(),
-                    agent_id.to_string(),
-                    "--json".into(),
-                ],
+    };
+    // Orca probes the installed agent itself, so a newer CLI brings its new models along
+    let mut models = take(orca_rpc::runtime_rpc(
+        "agentSession.modelCatalog",
+        json!({ "agent": agent_id }),
+        18_000,
+    ));
+    if models.is_empty() {
+        models = take(
+            orca_rpc::run_orca_json(
+                &["agent".into(), "models".into(), "--agent".into(), agent_id.to_string(), "--json".into()],
                 14,
             )
-            .and_then(orca_rpc::unwrap_cli_result)
-            {
-                if let Some(models) = res.get("models").and_then(|v| v.as_array()) {
-                    raw_models = models.clone();
-                }
-            }
-        }
-        // Fallback 2 (for OpenCode): direct `opencode-cli.exe models`
-        if raw_models.is_empty() && (agent_id == "opencode2" || agent_id == "opencode") {
-            raw_models = opencode_cli_models_fallback();
-        }
+            .and_then(orca_rpc::unwrap_cli_result),
+        );
+    }
+    if models.is_empty() && (agent_id == "opencode2" || agent_id == "opencode") {
+        models = opencode_cli_models_fallback();
+    }
+    json!({
+        "ok": !models.is_empty(),
+        "models": models,
+        "reason": if error.is_empty() { "MODELS_EMPTY".to_string() } else { error },
+    })
+}
 
-        if !raw_models.is_empty() {
-            let _ = cache_get_or_load(&raw_key, Duration::from_secs(180), true, || {
-                Value::Array(raw_models.clone())
-            });
+pub fn get_agent_models(agent_id: &str, force: bool) -> Value {
+    let raw = cache_get_or_load(
+        &format!("models:{agent_id}"),
+        Duration::from_secs(180),
+        force,
+        || load_raw_models(agent_id),
+    );
+    let raw_models = raw.get("models").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+    // Always normalize live so OpenCode visibility toggles in `opencode.sqlite` reflect immediately
+    let mut out = normalize_model_list(agent_id, &raw_models);
+    if raw_models.is_empty() {
+        let reason = raw.get("reason").and_then(|v| v.as_str()).unwrap_or("");
+        // Some agents pick their model on their own; that is not a failure
+        if reason.contains("does not support --model") {
+            out["fixedModel"] = json!(true);
+        } else {
+            out["error"] = json!(reason);
         }
     }
-
-    // Always normalize live so OpenCode visibility toggles in `opencode.sqlite` reflect immediately!
-    normalize_model_list(agent_id, &raw_models)
+    out
 }
 
 fn normalize_model_list(agent_id: &str, models: &[Value]) -> Value {
@@ -951,6 +950,7 @@ pub fn parse_orca_history(page: &Value) -> (Vec<Value>, Vec<Value>) {
     let Some(entries) = page.get("items").and_then(|v| v.as_array()) else {
         return (items, pending_prompts);
     };
+    let page_working = page.get("working").and_then(|v| v.as_bool()).unwrap_or(false);
 
     for entry in entries {
         let Some(body) = entry.get("body").and_then(|v| v.as_object()) else {
@@ -964,8 +964,27 @@ pub fn parse_orca_history(page: &Value) -> (Vec<Value>, Vec<Value>) {
             .and_then(|v| v.as_str())
             .unwrap_or("");
         let revision = entry.get("revision").and_then(|v| v.as_i64()).unwrap_or(0);
+        let failure_kind = entry
+            .pointer("/body/failure/kind")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        // Agents that stop without a receipt leave this warning behind even though the turn ended
+        if failure_kind == "cancelUnconfirmed" && !page_working {
+            continue;
+        }
 
         match kind {
+            "turn" => {
+                if body.get("state").and_then(|v| v.as_str()) == Some("interrupted") {
+                    items.push(json!({
+                        "type": "note",
+                        "tone": "stopped",
+                        "text": "",
+                        "itemId": item_id,
+                        "at": body.get("completedAt").and_then(|v| v.as_i64()).or(observed),
+                    }));
+                }
+            }
             "message" => {
                 let role = body.get("role").and_then(|v| v.as_str()).unwrap_or("");
                 if role != "user" && role != "assistant" {
@@ -991,10 +1010,12 @@ pub fn parse_orca_history(page: &Value) -> (Vec<Value>, Vec<Value>) {
                     "type": "message",
                     "role": role,
                     "text": joined,
+                    "itemId": item_id,
                     "at": observed,
                 }));
             }
             "status" => {
+                let tone = body.get("tone").and_then(|v| v.as_str()).unwrap_or("");
                 let text = body.get("text").and_then(|v| v.as_str()).unwrap_or("");
                 if let Some(sw) = body.get("harnessSwitch").and_then(|v| v.as_object()) {
                     items.push(json!({
@@ -1007,8 +1028,10 @@ pub fn parse_orca_history(page: &Value) -> (Vec<Value>, Vec<Value>) {
                 } else if !text.trim().is_empty() {
                     items.push(json!({
                         "type": "note",
-                        "tone": "",
+                        "tone": tone,
+                        "failure": failure_kind,
                         "text": text.trim(),
+                        "itemId": item_id,
                         "at": observed,
                     }));
                 }
@@ -1024,7 +1047,9 @@ pub fn parse_orca_history(page: &Value) -> (Vec<Value>, Vec<Value>) {
                     items.push(json!({
                         "type": "note",
                         "tone": if kind == "error" { "error" } else { "" },
+                        "failure": failure_kind,
                         "text": text,
+                        "itemId": item_id,
                         "at": observed,
                     }));
                 }
@@ -1054,7 +1079,12 @@ pub fn parse_orca_history(page: &Value) -> (Vec<Value>, Vec<Value>) {
                         "itemId": item_id,
                         "revision": revision,
                         "kind": kind,
-                        "title": body.get("title").and_then(|v| v.as_str()).unwrap_or("Permission requested"),
+                        "title": body
+                            .get("title")
+                            .or_else(|| body.get("question"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or(""),
+                        "questions": if kind == "question" { prompt_questions(body) } else { Value::Null },
                         "description": body.get("description").and_then(|v| v.as_str()),
                         "toolName": body.get("toolName").and_then(|v| v.as_str()),
                         "detail": body.get("detail"),
@@ -1068,6 +1098,69 @@ pub fn parse_orca_history(page: &Value) -> (Vec<Value>, Vec<Value>) {
     }
 
     (items, pending_prompts)
+}
+
+/// Every question the agent asked at once, each with its own choices. The answer must name them by ID.
+fn prompt_questions(body: &serde_json::Map<String, Value>) -> Value {
+    match body.get("questions").and_then(|v| v.as_array()).filter(|a| !a.is_empty()) {
+        Some(all) => json!(all),
+        None => json!([{
+            "id": "",
+            "question": body.get("question"),
+            "options": body.get("options"),
+            "multiSelect": false,
+            "freeTextQuestionId": body.get("freeTextQuestionId"),
+            "freeTextInput": body.get("freeTextInput"),
+        }]),
+    }
+}
+
+/// What a running agent is doing right now (its newest tool call), so a long quiet stretch still
+/// shows life.
+pub fn current_activity(page: &Value) -> Value {
+    if !page.get("working").and_then(|v| v.as_bool()).unwrap_or(false) {
+        return Value::Null;
+    }
+    let last = page.get("items").and_then(|v| v.as_array()).and_then(|a| {
+        a.iter().rev().map(|it| it.get("body").unwrap_or(&Value::Null)).find(|b| {
+            matches!(b.get("kind").and_then(|v| v.as_str()), Some("tool-call" | "message"))
+        })
+    });
+    let Some(body) = last.filter(|b| b.get("kind").and_then(|v| v.as_str()) == Some("tool-call")) else {
+        return Value::Null;
+    };
+    let input = body.get("input").unwrap_or(&Value::Null);
+    let detail = ["description", "command", "file_path", "path", "pattern", "query", "url"]
+        .iter()
+        .find_map(|k| input.get(*k).and_then(|v| v.as_str()))
+        .unwrap_or("");
+    json!({
+        "tool": body.get("name").and_then(|v| v.as_str()).unwrap_or(""),
+        "detail": truncate_clean(detail, 110),
+    })
+}
+
+/// Messages waiting behind the running turn, plus ones Orca handed back.
+fn queued_messages(page: &Value) -> Vec<Value> {
+    page.get("queuedMessages")
+        .and_then(|v| v.as_array())
+        .into_iter()
+        .flatten()
+        .filter(|q| q.get("state").and_then(|v| v.as_str()) != Some("returned"))
+        .map(|q| {
+            json!({
+                "id": q.get("messageId"),
+                "text": q.pointer("/body/blocks/0/text").and_then(|v| v.as_str()).unwrap_or(""),
+            })
+        })
+        .collect()
+}
+
+pub fn count_messages(entries: &[Value]) -> usize {
+    entries
+        .iter()
+        .filter(|it| it.pointer("/body/kind").and_then(|v| v.as_str()) == Some("message"))
+        .count()
 }
 
 /// Scans all active/open Orca sessions for pending approvals or questions!
@@ -1154,12 +1247,7 @@ pub fn build_orca_detail(session_id: &str) -> Result<Value, String> {
         return Err(live_error.unwrap_or_else(|| "ORCA_NOT_RUNNING".to_string()));
     }
 
-    let hist = orca_rpc::runtime_rpc(
-        "agentSession.history",
-        json!({ "sessionId": session_id, "direction": "tail", "limit": 160 }),
-        8000,
-    )?;
-    let page = hist.get("page").cloned().unwrap_or_else(|| json!({}));
+    let page = orca_rpc::history_back_to(session_id, 8, 8_000, |entries| count_messages(entries) >= 60)?;
     let (items, pending_prompts) = parse_orca_history(&page);
 
     let options = orca_rpc::runtime_rpc(
@@ -1173,16 +1261,14 @@ pub fn build_orca_detail(session_id: &str) -> Result<Value, String> {
         .get("working")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
-    let latest_turn = page.get("latestTurn").unwrap_or(&Value::Null);
-    let turn_state = latest_turn
-        .get("state")
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
+    let turn = crate::turns::latest_report(&page);
     let state = if !pending_prompts.is_empty() {
         "waiting".to_string()
     } else if working {
         "working".to_string()
-    } else if turn_state == "failed" || turn_state == "error" {
+    } else if turn.limit.is_some() {
+        "limit".to_string()
+    } else if turn.phase == crate::turns::TurnPhase::Failed {
         "error".to_string()
     } else {
         let s = row.get("state").and_then(|v| v.as_str()).unwrap_or("");
@@ -1314,6 +1400,10 @@ pub fn build_orca_detail(session_id: &str) -> Result<Value, String> {
         "permissionMode": permission_mode,
         "contextUsage": context_usage,
         "items": items,
+        "hasOlder": page.get("hasOlder").and_then(|v| v.as_bool()).unwrap_or(false),
+        "activity": current_activity(&page),
+        "queuedMessages": queued_messages(&page),
+        "limitResetsAt": turn.limit.as_ref().and_then(|l| l.resets_at),
         "pendingPrompts": pending_prompts,
         "autoContinue": crate::auto_continue::get_rule(session_id),
     }))
@@ -1435,30 +1525,41 @@ fn resolve_default_model_id(agent: &str) -> Option<String> {
         .map(|s| s.to_string())
 }
 
-fn set_session_option_with_retry(sid: &str, key: &str, value: Value) {
-    if orca_rpc::set_session_option(sid, key, value.clone()).is_err() {
-        std::thread::sleep(Duration::from_millis(450));
-        let _ = orca_rpc::set_session_option(sid, key, value);
+/// Applies a model or effort; `false` means the agent refused it and keeps its current one.
+fn set_session_option_with_retry(sid: &str, key: &str, value: Value) -> bool {
+    if orca_rpc::set_session_option(sid, key, value.clone()).is_ok() {
+        return true;
     }
+    std::thread::sleep(Duration::from_millis(450));
+    orca_rpc::set_session_option(sid, key, value).is_ok()
 }
 
+/// A slow `orca status` must not block work, so a live connection counts as running.
+fn require_orca() -> Result<(), String> {
+    let is_running =
+        |s: &Value| s.get("running").and_then(|v| v.as_bool()) == Some(true);
+    if is_running(&get_status(false)) || orca_rpc::runtime_rpc("agent.list", json!({}), 4_000).is_ok() {
+        return Ok(());
+    }
+    Err("ORCA_NOT_RUNNING".to_string())
+}
+
+/// Opens an empty chat with the chosen model, then posts the first message under `message_id`.
 pub fn launch_orca_session(
     agent: &str,
     workspace: Option<&str>,
     prompt: &str,
     model: Option<&str>,
     effort: Option<&str>,
+    message_id: &str,
 ) -> Result<Value, String> {
     let prompt_clean = prompt.trim();
     if prompt_clean.is_empty() {
         return Err("EMPTY_PROMPT".to_string());
     }
-    let status = get_status(false);
-    if status.get("running").and_then(|v| v.as_bool()) != Some(true) {
-        return Err("ORCA_NOT_RUNNING".to_string());
-    }
-    let accounts = get_accounts(false);
-    if agent == "claude" && claude_needs_signin(&accounts) {
+    require_orca()?;
+    let _ = crate::orca_control::heal_agent_paths_live();
+    if agent == "claude" && claude_needs_signin(&get_accounts(false)) {
         return Err("CLAUDE_SIGNIN_REQUIRED".to_string());
     }
 
@@ -1474,111 +1575,69 @@ pub fn launch_orca_session(
         .filter(|s| !s.is_empty())
         .map(|s| s.to_string());
     let effort_clean = effort.map(|s| s.trim()).filter(|s| !s.is_empty());
-
-    // Orca requires `--model` whenever `--effort` is passed: resolve default model so effort is never dropped
+    // Orca requires `--model` whenever `--effort` is passed
     if effort_clean.is_some() && effective_model.is_none() {
         effective_model = resolve_default_model_id(agent);
     }
 
-    let needs_post_launch_options = (agent == "opencode2" || agent == "opencode")
-        && (effective_model.is_some() || effort_clean.is_some());
-
-    let sid: String = if needs_post_launch_options {
-        // OpenCode sets model & effort via session options after launch, then receives the first prompt
-        let create_args = vec![
-            "agent".into(),
-            "launch".into(),
-            "--agent".into(),
-            agent.to_string(),
-            "--worktree".into(),
-            ws_arg.clone(),
-            "--surface".into(),
-            "chat".into(),
-            "--json".into(),
-        ];
-        let res = orca_rpc::run_orca_json(&create_args, 50).and_then(orca_rpc::unwrap_cli_result)?;
-        let created_sid = res
-            .get("outcome")
-            .and_then(|o| o.get("sessionId"))
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| {
-                res.get("receipt")
-                    .and_then(|r| r.get("detail"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("Orca did not return a session ID")
-                    .to_string()
-            })?
-            .to_string();
+    let mut args: Vec<String> = vec![
+        "agent".into(),
+        "launch".into(),
+        "--agent".into(),
+        agent.to_string(),
+        "--worktree".into(),
+        ws_arg,
+        "--surface".into(),
+        "chat".into(),
+        "--json".into(),
+    ];
+    // OpenCode only takes its model and effort once the chat exists
+    let options_after = agent == "opencode2" || agent == "opencode";
+    if !options_after {
         if let Some(ref m) = effective_model {
-            set_session_option_with_retry(&created_sid, "model", json!(m));
+            args.extend(["--model".into(), m.clone()]);
+            if let Some(e) = effort_clean {
+                args.extend(["--effort".into(), e.to_string()]);
+            }
         }
+    }
+    let res = orca_rpc::run_orca_json(&args, 50).and_then(orca_rpc::unwrap_cli_result)?;
+    let sid = res
+        .pointer("/outcome/sessionId")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| {
+            res.pointer("/receipt/detail")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Orca did not return a session ID")
+                .to_string()
+        })?
+        .to_string();
+
+    let mut warnings: Vec<&str> = Vec::new();
+    if options_after {
+        if let Some(ref m) = effective_model {
+            if !set_session_option_with_retry(&sid, "model", json!(m)) {
+                warnings.push("MODEL_NOT_APPLIED");
+            }
+        }
+    }
+    if options_after || effective_model.is_none() {
         if let Some(e) = effort_clean {
-            set_session_option_with_retry(&created_sid, "effort", json!(e));
-        }
-        let _ = orca_rpc::run_orca_json(
-            &[
-                "agent".into(),
-                "send".into(),
-                "--id".into(),
-                format!("orca_session_id:{created_sid}"),
-                format!("--text={prompt_clean}"),
-                "--json".into(),
-            ],
-            40,
-        )
-        .and_then(orca_rpc::unwrap_cli_result)?;
-        created_sid
-    } else {
-        let mut args = vec![
-            "agent".into(),
-            "launch".into(),
-            "--agent".into(),
-            agent.to_string(),
-            "--worktree".into(),
-            ws_arg.clone(),
-            "--surface".into(),
-            "chat".into(),
-            format!("--prompt={prompt_clean}"),
-        ];
-        if let Some(ref m) = effective_model {
-            args.push("--model".into());
-            args.push(m.clone());
-            if let Some(e) = effort_clean {
-                args.push("--effort".into());
-                args.push(e.to_string());
+            if !set_session_option_with_retry(&sid, "effort", json!(e)) {
+                warnings.push("EFFORT_NOT_APPLIED");
             }
         }
-        args.push("--json".into());
-
-        let res = orca_rpc::run_orca_json(&args, 50).and_then(orca_rpc::unwrap_cli_result)?;
-        let launched_sid = res
-            .get("outcome")
-            .and_then(|o| o.get("sessionId"))
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| {
-                let detail = res
-                    .get("receipt")
-                    .and_then(|r| r.get("detail"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("Orca did not return a session ID");
-                detail.to_string()
-            })?
-            .to_string();
-        // If effort was requested but default model couldn't be resolved before launch, apply effort now
-        if effective_model.is_none() {
-            if let Some(e) = effort_clean {
-                set_session_option_with_retry(&launched_sid, "effort", json!(e));
-            }
-        }
-        launched_sid
-    };
+    }
+    orca_rpc::send_text(&sid, message_id, prompt_clean)?;
 
     crate::prefs::remember_workspace(&ws_path.to_string_lossy());
     Ok(json!({
         "ok": true,
         "id": format!("orca:{sid}"),
         "sessionId": sid,
+        "messageId": message_id,
         "agent": agent,
+        "warnings": warnings,
         "workspace": paths::path_label(&ws_path.to_string_lossy()),
         "workspacePath": ws_path.to_string_lossy().to_string(),
     }))
@@ -1590,36 +1649,33 @@ pub fn send_orca_message(
     target_agent: Option<&str>,
     model: Option<&str>,
     effort: Option<&str>,
+    message_id: &str,
 ) -> Result<Value, String> {
     let sid = parse_orca_session_id(raw_id)?;
     let text_clean = text.trim();
     if text_clean.is_empty() {
         return Err("EMPTY_PROMPT".to_string());
     }
-    let status = get_status(false);
-    if status.get("running").and_then(|v| v.as_bool()) != Some(true) {
-        return Err("ORCA_NOT_RUNNING".to_string());
-    }
-    let accounts = get_accounts(false);
+    require_orca()?;
+    let _ = crate::orca_control::heal_agent_paths_live();
 
     let (live_rows, _) = load_live_agents();
     let row = live_rows
         .iter()
         .find(|r| r.get("orcaSessionId").and_then(|v| v.as_str()) == Some(sid.as_str()));
     let (records, _) = load_orca_session_records();
-    let rec = records.get(&sid);
     let current_agent = row
         .and_then(|r| r.get("agent"))
-        .or_else(|| rec.and_then(|r| r.get("provider")))
+        .or_else(|| records.get(&sid).and_then(|r| r.get("provider")))
         .and_then(|v| v.as_str())
+        .or(target_agent)
         .unwrap_or("codex")
         .to_string();
-
     let desired_agent = target_agent
         .filter(|s| !s.trim().is_empty())
         .unwrap_or(&current_agent);
 
-    if desired_agent == "claude" && claude_needs_signin(&accounts) {
+    if desired_agent == "claude" && claude_needs_signin(&get_accounts(false)) {
         return Err("CLAUDE_SIGNIN_REQUIRED".to_string());
     }
 
@@ -1629,62 +1685,43 @@ pub fn send_orca_message(
         .map(|s| s.to_string());
     let effort_clean = effort.map(|s| s.trim()).filter(|s| !s.is_empty());
 
+    let mut warnings: Vec<&str> = Vec::new();
     let switching = desired_agent != current_agent;
     if switching {
         if effort_clean.is_some() && effective_model.is_none() {
             effective_model = resolve_default_model_id(desired_agent);
         }
-        let _ = orca_rpc::set_target_selection(
-            &sid,
-            desired_agent,
-            effective_model.as_deref(),
-            effort_clean,
-        )?;
+        orca_rpc::set_target_selection(&sid, desired_agent, effective_model.as_deref(), effort_clean)?;
     } else if effective_model.is_some() || effort_clean.is_some() {
-        // Only issue setOption RPCs when model or effort actually changed compared to active session
-        let cur_opts = orca_rpc::runtime_rpc(
-            "agentSession.options",
-            json!({ "sessionId": sid }),
-            4000,
-        )
-        .ok()
-        .and_then(|o| o.get("current").cloned())
-        .unwrap_or(Value::Null);
-        let cur_m = cur_opts.get("model").and_then(|v| v.as_str());
-        let cur_e = cur_opts.get("effort").and_then(|v| v.as_str());
-
-        if let Some(ref m) = effective_model {
-            if cur_m != Some(m.as_str()) {
-                set_session_option_with_retry(&sid, "model", json!(m));
-            }
-        }
-        if let Some(e) = effort_clean {
-            if cur_e != Some(e) {
-                set_session_option_with_retry(&sid, "effort", json!(e));
+        // Only touch options that differ from what the chat already uses
+        let current = orca_rpc::runtime_rpc("agentSession.options", json!({ "sessionId": sid }), 4000)
+            .ok()
+            .and_then(|o| o.get("current").cloned())
+            .unwrap_or(Value::Null);
+        let wanted = [
+            ("model", effective_model.as_deref(), "MODEL_NOT_APPLIED"),
+            ("effort", effort_clean, "EFFORT_NOT_APPLIED"),
+        ];
+        for (key, value, warning) in wanted {
+            let Some(v) = value else { continue };
+            if current.get(key).and_then(|c| c.as_str()) != Some(v)
+                && !set_session_option_with_retry(&sid, key, json!(v))
+            {
+                warnings.push(warning);
             }
         }
     }
 
-    let res = orca_rpc::run_orca_json(
-        &[
-            "agent".into(),
-            "send".into(),
-            "--id".into(),
-            format!("orca_session_id:{sid}"),
-            format!("--text={text_clean}"),
-            "--json".into(),
-        ],
-        40,
-    )
-    .and_then(orca_rpc::unwrap_cli_result)?;
+    orca_rpc::send_text(&sid, message_id, text_clean)?;
 
     Ok(json!({
         "ok": true,
         "id": format!("orca:{sid}"),
         "sessionId": sid,
+        "messageId": message_id,
         "agent": desired_agent,
+        "warnings": warnings,
         "switchedFrom": if switching { json!(current_agent) } else { Value::Null },
-        "status": res.get("status"),
     }))
 }
 
@@ -2449,11 +2486,18 @@ pub fn build_app_state(force: bool) -> Value {
 
     let limits = crate::limits::build_dynamic_limits(&accounts, &installed_rows, orca_running, &prefs);
     let diagnostics = crate::orca_control::check_agent_paths();
-    let pending_prompts = if orca_running {
+    let mut pending_prompts = if orca_running {
         scan_all_pending_prompts()
     } else {
         Vec::new()
     };
+    for p in &mut pending_prompts {
+        // A member's own chat is hidden; its question is answered in the room
+        let room = p.get("sessionId").and_then(|v| v.as_str()).and_then(crate::rooms::room_of_session);
+        if let Some(room_id) = room {
+            p["id"] = json!(room_id);
+        }
+    }
 
     json!({
         "generatedAt": now_ms(),

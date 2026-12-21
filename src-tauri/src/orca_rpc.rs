@@ -1,5 +1,5 @@
 use crate::paths;
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -7,7 +7,7 @@ use std::fs::OpenOptions;
 use std::io::{Read, Write};
 use std::os::windows::process::CommandExt;
 use std::process::{Command, Stdio};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
@@ -24,14 +24,18 @@ pub fn now_ms() -> i64 {
 // Thread-safe TTL Cache
 // ---------------------------------------------------------------------------
 
+const FAILURE_TTL: Duration = Duration::from_secs(3);
+
 struct TtlCache {
-    items: Mutex<HashMap<String, (Instant, Value)>>,
+    items: Mutex<HashMap<String, (Instant, bool, Value)>>,
+    flights: Mutex<HashMap<String, Arc<Mutex<()>>>>,
 }
 
 impl TtlCache {
     fn new() -> Self {
         Self {
             items: Mutex::new(HashMap::new()),
+            flights: Mutex::new(HashMap::new()),
         }
     }
 
@@ -39,18 +43,31 @@ impl TtlCache {
     where
         F: FnOnce() -> Value,
     {
+        let asked_at = Instant::now();
         if !force {
-            let guard = self.items.lock();
-            if let Some((at, val)) = guard.get(key) {
-                if at.elapsed() < ttl {
+            if let Some((at, failed, val)) = self.items.lock().get(key) {
+                let keep = if *failed { ttl.min(FAILURE_TTL) } else { ttl };
+                if at.elapsed() < keep {
                     return val.clone();
                 }
             }
         }
+        // One loader per key: callers that arrive meanwhile wait and share the fresh value
+        let flight = self.flights.lock().entry(key.to_string()).or_default().clone();
+        let _flight = flight.lock();
+        if let Some((at, _, val)) = self.items.lock().get(key) {
+            if *at >= asked_at {
+                return val.clone();
+            }
+        }
         let fresh = loader();
+        // A failed lookup is only remembered briefly so one hiccup never hides agents or limits
+        let failed = fresh.is_null()
+            || fresh.get("ok").and_then(|v| v.as_bool()) == Some(false)
+            || fresh.get("error").map_or(false, |v| v.is_string());
         self.items
             .lock()
-            .insert(key.to_string(), (Instant::now(), fresh.clone()));
+            .insert(key.to_string(), (Instant::now(), failed, fresh.clone()));
         fresh
     }
 
@@ -186,7 +203,50 @@ pub fn unwrap_cli_result(data: Value) -> Result<Value, String> {
 // Orca Runtime Named Pipe RPC
 // ---------------------------------------------------------------------------
 
-static RPC_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+const MAX_PARALLEL_RPC: usize = 8;
+const ERROR_PIPE_BUSY: i32 = 231;
+
+static RPC_ACTIVE: Mutex<usize> = Mutex::new(0);
+static RPC_FREED: Condvar = Condvar::new();
+
+/// Bounds parallel pipe connections. Slow lookups (model catalogs) stay outside the bound so they can
+/// never hold up sending, streaming or Stop.
+struct RpcSlot(bool);
+
+impl RpcSlot {
+    fn take(method: &str) -> Self {
+        if method == "agentSession.modelCatalog" {
+            return Self(false);
+        }
+        let mut active = RPC_ACTIVE.lock();
+        while *active >= MAX_PARALLEL_RPC {
+            RPC_FREED.wait(&mut active);
+        }
+        *active += 1;
+        Self(true)
+    }
+}
+
+impl Drop for RpcSlot {
+    fn drop(&mut self) {
+        if self.0 {
+            *RPC_ACTIVE.lock() -= 1;
+            RPC_FREED.notify_one();
+        }
+    }
+}
+
+fn open_pipe(pipe: &str) -> std::io::Result<std::fs::File> {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        match OpenOptions::new().read(true).write(true).open(pipe) {
+            Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY) && Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            other => return other,
+        }
+    }
+}
 
 fn runtime_meta() -> Result<(String, String), String> {
     let meta_path = paths::orca_runtime_json();
@@ -227,11 +287,7 @@ fn runtime_rpc_once(method: &str, params: &Value, timeout_ms: u64) -> Result<Val
     let mut payload = serde_json::to_string(&req).map_err(|e| (false, e.to_string()))?;
     payload.push('\n');
 
-    let mut fh = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(&pipe)
-        .map_err(|e| (true, format!("Pipe open error: {e}")))?;
+    let mut fh = open_pipe(&pipe).map_err(|e| (true, format!("Pipe open error: {e}")))?;
 
     fh.write_all(payload.as_bytes())
         .map_err(|e| (true, format!("Pipe write error: {e}")))?;
@@ -287,8 +343,7 @@ fn runtime_rpc_once(method: &str, params: &Value, timeout_ms: u64) -> Result<Val
 }
 
 pub fn runtime_rpc(method: &str, params: Value, timeout_ms: u64) -> Result<Value, String> {
-    let lock = RPC_LOCK.get_or_init(|| Mutex::new(()));
-    let _guard = lock.lock();
+    let _slot = RpcSlot::take(method);
     let mut last_err = String::new();
     for attempt in 0..3 {
         match runtime_rpc_once(method, &params, timeout_ms) {
@@ -346,7 +401,20 @@ fn canonicalize(val: &Value) -> Value {
     }
 }
 
+pub fn new_operation_id() -> String {
+    format!("{}-{}", now_ms(), Uuid::new_v4().simple())
+}
+
 pub fn operation_envelope(session_id: &str, fingerprint_method: &str, fields: Value) -> Value {
+    operation_envelope_with_id(session_id, fingerprint_method, fields, &new_operation_id())
+}
+
+fn operation_envelope_with_id(
+    session_id: &str,
+    fingerprint_method: &str,
+    fields: Value,
+    operation_id: &str,
+) -> Value {
     let payload = json!({
         "method": fingerprint_method,
         "sessionId": session_id,
@@ -360,7 +428,7 @@ pub fn operation_envelope(session_id: &str, fingerprint_method: &str, fields: Va
 
     json!({
         "sessionId": session_id,
-        "clientOperationId": format!("{}-{}", now_ms(), Uuid::new_v4().simple()),
+        "clientOperationId": operation_id,
         "expectedRuntimeFence": Value::Null,
         "payloadFingerprint": fingerprint,
     })
@@ -400,9 +468,211 @@ pub fn set_session_option(session_id: &str, key: &str, value: Value) -> Result<V
     )
 }
 
-pub fn cancel_session(session_id: &str) -> Result<Value, String> {
+/// Sends a message under an ID chosen by the caller. Sending the same ID again never posts twice, so
+/// a lost answer is safe to retry, and the ID is what `turns` follows afterwards.
+pub fn send_text(session_id: &str, message_id: &str, text: &str) -> Result<(), String> {
+    let body = json!({
+        "kind": "message",
+        "role": "user",
+        "blocks": [{ "type": "text", "text": text }],
+    });
+    let mut last = String::new();
+    for attempt in 0..3 {
+        let envelope = operation_envelope_with_id(
+            session_id,
+            "agentSession.send",
+            json!({ "body": body }),
+            message_id,
+        );
+        let params = json!({ "envelope": envelope, "body": body });
+        match runtime_action("agentSession.send", params, 25_000) {
+            Ok(_) => return Ok(()),
+            Err(e) if e == "ORCA_TIMEOUT" || e.starts_with("Orca runtime unreachable") => last = e,
+            Err(e) => return Err(e),
+        }
+        std::thread::sleep(Duration::from_millis(300 * (attempt + 1)));
+    }
+    Err(last)
+}
+
+pub fn delete_queued_message(session_id: &str, message_id: &str) -> Result<Value, String> {
+    let method = "agentSession.queuedMessageDelete";
+    let envelope = operation_envelope(session_id, method, json!({ "messageId": message_id }));
+    runtime_action(method, json!({ "envelope": envelope, "messageId": message_id }), 8_000)
+}
+
+pub const HISTORY_PAGE_MAX: usize = 200;
+
+pub fn history_page(session_id: &str, limit: usize, timeout_ms: u64) -> Result<Value, String> {
+    let res = runtime_rpc(
+        "agentSession.history",
+        json!({ "sessionId": session_id, "direction": "tail", "limit": limit.min(HISTORY_PAGE_MAX) }),
+        timeout_ms,
+    )?;
+    Ok(res.get("page").cloned().unwrap_or_else(|| json!({})))
+}
+
+const HISTORY_CACHE_ITEMS: usize = 4000;
+const HISTORY_CACHE_SESSIONS: usize = 24;
+
+struct CachedHistory {
+    epoch: String,
+    items: Vec<Value>,
+    has_older: bool,
+    used: Instant,
+}
+
+static HISTORY: OnceLock<Mutex<HashMap<String, CachedHistory>>> = OnceLock::new();
+
+fn page_items(page: &Value) -> Vec<Value> {
+    page.get("items").and_then(|v| v.as_array()).cloned().unwrap_or_default()
+}
+
+fn item_id(item: &Value) -> Option<&str> {
+    item.get("itemId").and_then(|v| v.as_str())
+}
+
+/// Joins a fresh newest page onto items read earlier. `None` when the two do not touch.
+fn join_history(known: &[Value], tail: &[Value]) -> Option<Vec<Value>> {
+    let first = item_id(tail.first()?)?;
+    let at = known.iter().position(|it| item_id(it) == Some(first))?;
+    let mut joined = known[..at].to_vec();
+    joined.extend_from_slice(tail);
+    Some(joined)
+}
+
+/// Newest history of a chat, reaching back until `enough` is satisfied. Orca serves at most 200
+/// entries at a time and counts every tool call, so one long turn can fill a page by itself; pages
+/// read once are remembered and only the newest one is fetched again.
+pub fn history_back_to<F>(session_id: &str, max_pages: usize, timeout_ms: u64, enough: F) -> Result<Value, String>
+where
+    F: Fn(&[Value]) -> bool,
+{
+    let mut page = history_page(session_id, HISTORY_PAGE_MAX, timeout_ms)?;
+    let epoch = page.get("epoch").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let mut items = page_items(&page);
+    let mut has_older = page.get("hasOlder").and_then(|v| v.as_bool()).unwrap_or(false);
+    let mut cursor = page.pointer("/window/oldest").cloned().unwrap_or(Value::Null);
+    let cache = HISTORY.get_or_init(|| Mutex::new(HashMap::new()));
+
+    if has_older {
+        if let Some(known) = cache.lock().get(session_id).filter(|c| c.epoch == epoch) {
+            if let Some(joined) = join_history(&known.items, &items) {
+                items = joined;
+                has_older = known.has_older;
+                cursor = Value::Null;
+            }
+        }
+    }
+    let mut pages = 1;
+    while has_older && !cursor.is_null() && pages < max_pages && !enough(&items) {
+        let older = runtime_rpc(
+            "agentSession.history",
+            json!({
+                "sessionId": session_id, "direction": "before",
+                "limit": HISTORY_PAGE_MAX, "cursor": cursor,
+            }),
+            timeout_ms,
+        )?;
+        let older = older.get("page").cloned().unwrap_or(Value::Null);
+        let mut merged = page_items(&older);
+        if merged.is_empty() {
+            break;
+        }
+        merged.append(&mut items);
+        items = merged;
+        has_older = older.get("hasOlder").and_then(|v| v.as_bool()).unwrap_or(false);
+        cursor = older.pointer("/window/oldest").cloned().unwrap_or(Value::Null);
+        pages += 1;
+    }
+    if items.len() > HISTORY_CACHE_ITEMS {
+        items.drain(..items.len() - HISTORY_CACHE_ITEMS);
+        has_older = true;
+    }
+    if items.len() > HISTORY_PAGE_MAX {
+        let mut guard = cache.lock();
+        guard.insert(
+            session_id.to_string(),
+            CachedHistory { epoch, items: items.clone(), has_older, used: Instant::now() },
+        );
+        if guard.len() > HISTORY_CACHE_SESSIONS {
+            if let Some(oldest) = guard.iter().min_by_key(|(_, c)| c.used).map(|(k, _)| k.clone()) {
+                guard.remove(&oldest);
+            }
+        }
+    }
+    page["items"] = Value::Array(items);
+    page["hasOlder"] = Value::Bool(has_older);
+    Ok(page)
+}
+
+/// Calls off Orca's own "continue after the limit resets" for this chat. Rooms and stopped chats
+/// decide for themselves when to resume; otherwise the work could start twice or come back to life.
+pub fn cancel_limit_continue(session_id: &str, page: &Value) {
+    if let Some((turn_item_id, resets_at)) = crate::turns::limit_cut(page) {
+        let _ = runtime_rpc(
+            "agentSession.cancelUsageLimitContinue",
+            json!({ "sessionId": session_id, "turnItemId": turn_item_id, "resetsAt": resets_at }),
+            6_000,
+        );
+    }
+}
+
+fn cancel_once(session_id: &str) -> Result<Value, String> {
     let envelope = operation_envelope(session_id, "agentSession.cancel", json!({}));
     runtime_action("agentSession.cancel", json!({ "envelope": envelope }), 10_000)
+}
+
+/// What Stop really did: whether the agent is idle now, and the texts of messages that were waiting.
+#[derive(Debug, Default)]
+pub struct StopResult {
+    pub stopped: bool,
+    pub dropped: Vec<String>,
+}
+
+/// Stops the running turn and removes every message waiting behind it. Orca only pauses that queue
+/// on Stop and lets it run after the next message, which would bring stopped work back.
+pub fn stop_session(session_id: &str) -> Result<StopResult, String> {
+    let mut result = StopResult::default();
+    let mut last_err: Option<String> = None;
+    for attempt in 0..4u64 {
+        let page = history_page(session_id, 30, 6_000)?;
+        cancel_limit_continue(session_id, &page);
+        for q in page.get("queuedMessages").and_then(|v| v.as_array()).into_iter().flatten() {
+            let Some(id) = q.get("messageId").and_then(|v| v.as_str()) else { continue };
+            if delete_queued_message(session_id, id).is_ok() {
+                let text = q
+                    .pointer("/body/blocks/0/text")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                if !text.is_empty() {
+                    result.dropped.push(text);
+                }
+            }
+        }
+        if !page.get("working").and_then(|v| v.as_bool()).unwrap_or(false) {
+            result.stopped = true;
+            return Ok(result);
+        }
+        last_err = cancel_once(session_id).err();
+        std::thread::sleep(Duration::from_millis(500 + attempt * 500));
+    }
+    let page = history_page(session_id, 5, 6_000)?;
+    result.stopped = !page.get("working").and_then(|v| v.as_bool()).unwrap_or(false);
+    match last_err {
+        Some(e) if !result.stopped => Err(e),
+        _ => Ok(result),
+    }
+}
+
+/// Points Orca at an agent's executable while it runs, without a restart.
+pub fn set_agent_command(agent: &str, command: &str) -> Result<Value, String> {
+    runtime_rpc(
+        "settings.mutateAgentLaunch",
+        json!({ "type": "command", "agent": agent, "value": command }),
+        8_000,
+    )
 }
 
 pub fn respond_to_approval(
@@ -435,7 +705,6 @@ pub fn respond_to_question(
     expected_revision: i64,
     option_id: Option<&str>,
     answers: Option<Value>,
-    feedback: Option<&str>,
 ) -> Result<Value, String> {
     let mut fields = Map::new();
     fields.insert("itemId".to_string(), json!(item_id));
@@ -445,9 +714,6 @@ pub fn respond_to_question(
     }
     if let Some(a) = answers {
         fields.insert("answers".to_string(), a);
-    }
-    if let Some(f) = feedback.filter(|s| !s.is_empty()) {
-        fields.insert("feedback".to_string(), json!(f));
     }
     let fields_val = Value::Object(fields.clone());
     let envelope = operation_envelope(session_id, "agentSession.respondTo:question", fields_val);
@@ -480,5 +746,70 @@ pub fn truncate_clean(s: &str, max_chars: usize) -> String {
         format!("{}…", taken.trim_end())
     } else {
         taken
+    }
+}
+
+/// Shortens long agent text for another agent's prompt. Keeps line breaks and code intact, and keeps
+/// both the start and the end, because conclusions and verdicts come last.
+pub fn clip_middle(s: &str, max_chars: usize) -> String {
+    let text = s.trim();
+    let total = text.chars().count();
+    if total <= max_chars {
+        return text.to_string();
+    }
+    let head = max_chars * 3 / 5;
+    let tail = max_chars - head;
+    let start: String = text.chars().take(head).collect();
+    let end: String = text.chars().skip(total - tail).collect();
+    format!("{}\n\n[… {} characters omitted …]\n\n{}", start.trim_end(), total - max_chars, end.trim_start())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clip_keeps_layout_and_both_ends() {
+        let code = "fn main() {\n    run();\n}";
+        assert_eq!(clip_middle(code, 100), code);
+        let long = format!("START\n{}\nVERDICT: APPROVED", "x\n".repeat(5000));
+        let cut = clip_middle(&long, 1000);
+        assert!(cut.starts_with("START\n") && cut.ends_with("VERDICT: APPROVED"));
+        assert!(cut.chars().count() < 1100);
+    }
+
+    #[test]
+    fn long_history_joins_without_gaps_or_repeats() {
+        let it = |n: usize, rev: usize| json!({ "itemId": format!("i{n}"), "revision": rev });
+        let known: Vec<Value> = (0..400).map(|n| it(n, 0)).collect();
+        let tail: Vec<Value> = (250..450).map(|n| it(n, 1)).collect();
+        let joined = join_history(&known, &tail).unwrap();
+        assert_eq!(joined.len(), 450);
+        assert_eq!(joined[249]["revision"], 0);
+        assert_eq!(joined[250]["revision"], 1);
+        let far: Vec<Value> = (600..800).map(|n| it(n, 0)).collect();
+        assert!(join_history(&known, &far).is_none());
+    }
+
+    #[test]
+    fn cache_shares_one_load_and_forgets_failures_quickly() {
+        let cache = Arc::new(TtlCache::new());
+        let loads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let threads: Vec<_> = (0..6)
+            .map(|_| {
+                let (c, n) = (cache.clone(), loads.clone());
+                std::thread::spawn(move || {
+                    c.get_or_load("k", Duration::from_secs(60), false, || {
+                        n.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        std::thread::sleep(Duration::from_millis(150));
+                        json!({ "ok": true })
+                    })
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        assert_eq!(loads.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 }

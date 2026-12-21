@@ -14,7 +14,12 @@ pub fn roaming_app_data() -> PathBuf {
 }
 
 pub fn app_data_dir() -> PathBuf {
-    let dir = local_app_data().join("OrcaControl");
+    // Tests must never touch the real rooms, rules and settings
+    let dir = if cfg!(test) {
+        std::env::temp_dir().join(format!("OrcaControl-test-{}", std::process::id()))
+    } else {
+        local_app_data().join("OrcaControl")
+    };
     let _ = std::fs::create_dir_all(&dir);
     dir
 }
@@ -140,52 +145,36 @@ pub fn detect_opencode_cli() -> Option<PathBuf> {
         .or_else(|| find_on_path("opencode-cli.exe"))
 }
 
+/// Version of a Claude Code executable from its folder: `...\\claude-code\\2.1.354\\...\\claude.exe`.
+pub fn claude_code_version(exe: &Path) -> Option<Vec<u32>> {
+    let mut parts = exe.components().map(|c| c.as_os_str().to_string_lossy().to_string());
+    parts.find(|p| p.eq_ignore_ascii_case("claude-code"))?;
+    parts.next()?.split('.').map(|n| n.parse().ok()).collect()
+}
+
 /// Auto-discovers the newest installed Claude Code CLI binary (survives Claude Desktop updates).
+/// The version number decides, because an update can leave older folders with newer dates.
 pub fn detect_claude_cli() -> Option<PathBuf> {
-    let claude_data = local_app_data().join("Claude-Data");
-    let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
-    if claude_data.is_dir() {
-        if let Ok(entries) = std::fs::read_dir(&claude_data) {
-            for entry in entries.flatten() {
-                let cc_dir = entry.path().join("claude-code");
-                if !cc_dir.is_dir() {
-                    continue;
-                }
-                if let Ok(vers) = std::fs::read_dir(&cc_dir) {
-                    for ver in vers.flatten() {
-                        let direct = ver.path().join("claude.exe");
-                        if direct.is_file() {
-                            if let Ok(meta) = direct.metadata() {
-                                if let Ok(mt) = meta.modified() {
-                                    if best.as_ref().map_or(true, |(b, _)| mt > *b) {
-                                        best = Some((mt, direct));
-                                    }
-                                }
-                            }
-                        }
-                        if let Ok(sub) = std::fs::read_dir(ver.path()) {
-                            for s in sub.flatten() {
-                                let nested = s.path().join("claude.exe");
-                                if nested.is_file() {
-                                    if let Ok(meta) = nested.metadata() {
-                                        if let Ok(mt) = meta.modified() {
-                                            if best.as_ref().map_or(true, |(b, _)| mt > *b) {
-                                                best = Some((mt, nested));
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-    if let Some((_, p)) = best {
-        return Some(p);
-    }
-    find_on_path("claude.exe").or_else(|| find_on_path("claude.cmd"))
+    let subdirs = |dir: PathBuf| -> Vec<PathBuf> {
+        std::fs::read_dir(dir)
+            .map(|rows| rows.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect())
+            .unwrap_or_default()
+    };
+    subdirs(local_app_data().join("Claude-Data"))
+        .into_iter()
+        .flat_map(|profile| subdirs(profile.join("claude-code")))
+        .flat_map(|version| {
+            let nested = subdirs(version.clone());
+            std::iter::once(version).chain(nested)
+        })
+        .map(|dir| dir.join("claude.exe"))
+        .filter(|exe| exe.is_file())
+        .max_by_key(|exe| {
+            let modified = exe.metadata().and_then(|m| m.modified()).ok();
+            (claude_code_version(exe), modified)
+        })
+        .or_else(|| find_on_path("claude.exe"))
+        .or_else(|| find_on_path("claude.cmd"))
 }
 
 /// Auto-discovers the Antigravity CLI (`agy.exe`).

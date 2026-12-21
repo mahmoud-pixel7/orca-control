@@ -1,0 +1,446 @@
+'use strict';
+
+/* Reading data on a timer, reacting to clicks, and starting up. */
+
+let stateJob = null;
+async function refreshState(force) {
+  if (stateJob) {
+    await stateJob;
+    if (!force) return;
+  }
+  stateJob = invoke('get_app_state', { force: !!force })
+    .then((st) => {
+      S.state = st;
+      if (!S.prefs && st.prefs) {
+        S.prefs = st.prefs;
+        S.theme = st.prefs.theme || 'dark';
+        S.lang = st.prefs.lang || 'ar';
+      } else if (st.prefs) {
+        S.prefs.recentWorkspaces = st.prefs.recentWorkspaces;
+      }
+      renderShell();
+      renderHome();
+      if (S.mode === 'chat') {
+        renderStatus();
+        renderTools();
+        syncSend();
+      }
+    })
+    .catch(() => {})
+    .finally(() => (stateJob = null));
+  await stateJob;
+}
+
+let sessionsJob = null;
+function refreshSessions(force) {
+  if (!sessionsJob) {
+    sessionsJob = invoke('get_sessions', { force: !!force })
+      .then((res) => {
+        S.sessions = res.items || [];
+      })
+      .catch(() => {
+        S.sessions = S.sessions || [];
+      })
+      .finally(() => {
+        sessionsJob = null;
+        renderSidebar();
+      });
+  }
+  return sessionsJob;
+}
+
+/* ---------- Orca itself ---------- */
+async function engineCommand({ run, until, done }) {
+  if (S.engineBusy) return;
+  S.engineBusy = true;
+  closePopover();
+  const redraw = () => (S.mode === 'new' ? renderHome() : renderStatus());
+  redraw();
+  const ok = await attempt(run);
+  if (ok && until) {
+    const end = Date.now() + 25e3;
+    do {
+      await sleep(900);
+      await refreshState(true);
+    } while (!until((S.state && S.state.orca) || {}) && Date.now() < end);
+  }
+  await refreshState(true);
+  S.engineBusy = false;
+  redraw();
+  if (ok) {
+    const reached = !until || until((S.state && S.state.orca) || {});
+    toast(t(reached ? done : 'errOrcaTimeout'), !reached);
+  }
+  refreshSessions(true);
+  if (S.mode === 'chat') reloadDetail();
+}
+
+/** Asks first when the action would cut off agents that are working. */
+async function engineAction(name) {
+  const running = orcaUp();
+  const busy = running ? busyChats() : 0;
+  const restart = name.startsWith('start-') || name === 'apply-lowram';
+  if (busy && (restart || name === 'stop-orca')) {
+    const ok = await confirmDialog({ title: t('busyTitle', busy), body: t('busyBody'), action: t(name === 'stop-orca' ? 'stopOrca' : 'restartAnyway'), danger: true });
+    if (!ok) return;
+  }
+  const up = (o) => o.running && o.reachable !== false;
+  if (name.startsWith('start-')) {
+    const mode = name.slice(6);
+    await engineCommand({ run: () => invoke('start_orca', { mode }), until: up, done: 'orcaStarted' });
+    savePrefs({ orcaPreferredMode: mode });
+  } else if (name === 'stop-orca') {
+    await engineCommand({ run: () => invoke('stop_orca'), done: 'orcaStopped' });
+  } else {
+    await engineCommand({
+      run: () => invoke('repair_and_optimize_orca', { repairPaths: name === 'repair-paths', applyLowRam: name === 'apply-lowram' }),
+      until: running ? up : null,
+      done: 'repairedOk',
+    });
+    S.models = {};
+    if (S.mode === 'new') renderHome();
+    else renderTools();
+  }
+}
+
+/* ---------- Named buttons ---------- */
+const ACTIONS = {
+  'toggle-theme': () => {
+    S.theme = S.theme === 'dark' ? 'light' : 'dark';
+    renderChrome();
+    savePrefs({ theme: S.theme });
+  },
+  'toggle-lang': () => {
+    S.lang = S.lang === 'ar' ? 'en' : 'ar';
+    savePrefs({ lang: S.lang });
+    renderShell();
+    if (S.mode === 'new') return showHome();
+    const id = S.currentId;
+    S.currentId = null;
+    openChat(id);
+  },
+  'new-chat': () => showHome(true),
+  'more-rows': () => {
+    S.listLimit = (S.listLimit || 150) + 200;
+    renderSidebar();
+  },
+  'refresh-limits': async () => {
+    $('#limits')._busy = true;
+    renderLimits();
+    await refreshState(true);
+    $('#limits')._busy = false;
+    renderLimits();
+  },
+  'refresh-all': async () => {
+    closePopover();
+    S.models = {};
+    await Promise.all([refreshState(true), refreshSessions(true)]);
+    if (S.mode === 'chat') await reloadDetail();
+    toast(t('refreshed'));
+  },
+  'retry-models': async (el) => {
+    const id = el.dataset.agentId;
+    el.disabled = true;
+    const res = await ensureModels(id, true);
+    if (!modelList(id).length && !(res && res.fixedModel)) toast(t('modelsFailedWhy', agentName(id), friendlyError((res && res.error) || '')), true);
+    if (el.isConnected) el.disabled = false;
+    renderHome();
+    if (S.mode === 'chat') renderTools();
+    renderPopover();
+  },
+  'browse-folder': async (el) => {
+    const picked = await attempt(() => invoke('pick_folder', { initial: S.workspace || null }), el);
+    if (typeof picked !== 'string') return;
+    S.workspace = picked;
+    closePopover();
+    renderHome();
+  },
+  send: () => (S.mode === 'new' ? startConversation() : sendMessage()),
+  stop: stopChat,
+  jump: () => {
+    const box = $('#messages');
+    box.scrollTo({ top: box.scrollHeight, behavior: 'smooth' });
+  },
+  rename: () => {
+    closePopover();
+    renameChat();
+  },
+  reveal: async (el) => {
+    if (S.state && S.state.orca && S.state.orca.mode === 'headless') return toast(t('headlessNote'));
+    if (await attempt(() => invoke('reveal_in_orca', { id: S.currentId }), el)) closePopover();
+  },
+  'delete-room': async () => {
+    const id = S.currentId;
+    const name = (S.detail && S.detail.title) || '';
+    closePopover();
+    if (!(await confirmDialog({ title: t('deleteRoomTitle', name), body: t(isWorking() ? 'deleteRoomBusy' : 'deleteRoomBody'), action: t('deleteRoom'), danger: true }))) return;
+    if (!(await attempt(() => invoke('delete_room', { roomId: id })))) return;
+    saveDraft(id, '');
+    seenDetails.delete(id);
+    S.sessions = (S.sessions || []).filter((x) => x.id !== id);
+    if (S.currentId === id) showHome();
+    refreshSessions(true);
+  },
+  'room-discuss': (el) => roomCommand('room_discuss_round', el),
+  'room-execute': (el) => roomCommand('room_execute_lead', el),
+  'room-review': (el) => roomCommand('room_review', el),
+  'cancel-handoff': () => {
+    S.sel.touched = false;
+    renderTools();
+    renderStatus();
+  },
+  'clear-auto': async (el) => {
+    if (!(await attempt(() => invoke('clear_auto_continue', { id: S.currentId }), el))) return;
+    closePopover();
+    toast(t('autoStopped'));
+    if (S.detail) S.detail.autoContinue = null;
+    await refreshState(false);
+    reloadDetail();
+  },
+  'reuse-last': () => {
+    const last = (S.detail.items || []).filter((x) => x.role === 'user').pop();
+    if (last) putInBox(S.currentId, last.text);
+  },
+  'continue-archive': () => {
+    const d = S.detail;
+    if (d.workspacePath) S.workspace = d.workspacePath;
+    const a = installedAgents().find((x) => x.available && agentKey(x.id) === agentKey(d.agent));
+    if (a) S.picked = [{ agent: a.id, model: '', effort: '', role: 'lead' }];
+    if (d.handoffPrompt) saveDraft('new', d.handoffPrompt);
+    showHome(true);
+  },
+  'retry-chat': () => {
+    paint($('#msgs'), '<div class="blank"><span class="spin"></span></div>');
+    refreshDetail(true);
+  },
+  mic: toggleMic,
+  'mic-cancel': cancelMic,
+};
+for (const name of ['start-headless', 'start-desktop', 'stop-orca', 'repair-paths', 'apply-lowram']) ACTIONS[name] = () => engineAction(name);
+Object.assign(ACTIONS, PANEL_ACTIONS);
+
+/* ---------- Clicks ---------- */
+function copyText(text, el) {
+  navigator.clipboard.writeText(text).then(
+    () => {
+      toast(t('copied'));
+      el.blur();
+    },
+    () => toast(t('copyFailed'), true)
+  );
+}
+
+function pickAgent(id) {
+  const at = S.picked.findIndex((p) => p.agent === id);
+  if (at < 0) S.picked.push({ agent: id, model: '', effort: '', role: 'advisor' });
+  else if (S.picked.length > 1) S.picked.splice(at, 1);
+  renderHome();
+}
+
+document.addEventListener('click', async (e) => {
+  const el = e.target.closest('button, a, #popBack');
+  if (!el) return;
+  const d = el.dataset;
+  if (el.id === 'popBack') return closePopover();
+  if (el.tagName === 'A') {
+    e.preventDefault();
+    return attempt(() => invoke('open_link', { url: el.href }));
+  }
+  if ('copy' in d) return copyText($('code', el.closest('.code')).textContent, el);
+  if ('copyMsg' in d) {
+    const node = el.closest('.said');
+    return copyText($('.md', node).innerText, el);
+  }
+  if (d.pop) return openPopover(el, d.pop, d.arg);
+  if (d.openId) return openChat(d.openId);
+  if (d.act) return ACTIONS[d.act](el);
+  if (d.scope) {
+    S.scope = d.scope;
+    renderChrome();
+    return renderSidebar();
+  }
+  if (d.pickAgent) return pickAgent(d.pickAgent);
+  if (d.roomMode) {
+    S.roomMode = d.roomMode;
+    return renderHome();
+  }
+  if (d.lead) {
+    S.picked.forEach((p) => (p.role = p.agent === d.lead ? 'lead' : 'advisor'));
+    return renderHome();
+  }
+  if (d.folder) {
+    S.workspace = d.folder;
+    closePopover();
+    return renderHome();
+  }
+  if (d.draft) {
+    const p = S.popover;
+    if (p.kind !== 'room') {
+      p.draft[d.draft] = d.value;
+      return renderPopover();
+    }
+    const w = S.detail.workflow || {};
+    if (isWorking() || w.waitingReset) return toast(t('errRoomBusy'), true);
+    return panelRoomChange(() => invoke('set_room_mode', { roomId: S.currentId, mode: d.value, autoExecute: null }));
+  }
+  if (d.deputyUp) {
+    const p = S.popover;
+    const list = p.draft.deputies.filter((id) => S.detail.participants.some((x) => x.agent === id && x.role !== 'lead'));
+    const i = Number(d.deputyUp);
+    [list[i - 1], list[i]] = [list[i], list[i - 1]];
+    p.draft.deputies = list;
+    return saveChain(p);
+  }
+  if (d.unqueue) {
+    const cmd = S.detail.isRoom ? ['cancel_queued_room_message', { roomId: S.currentId, msgId: d.unqueue }] : ['cancel_queued_message', { id: S.currentId, msgId: d.unqueue }];
+    if (await attempt(() => invoke(...cmd), el)) reloadDetail();
+    return;
+  }
+  if (d.approve) {
+    $$('button', el.parentElement).forEach((b) => (b.disabled = true));
+    const ok = await attempt(() => invoke('respond_approval', { sessionId: d.sid, itemId: d.item, revision: Number(d.rev), optionId: d.approve }));
+    $$('button', el.parentElement).forEach((b) => (b.disabled = false));
+    if (ok) afterAnswer();
+    else reloadDetail();
+  }
+});
+
+document.addEventListener('submit', (e) => {
+  e.preventDefault();
+  if ('answer' in e.target.dataset) sendAnswer(e.target);
+});
+
+document.addEventListener('dblclick', (e) => {
+  if (e.target.id === 'chatTitle') renameChat();
+});
+
+document.addEventListener('change', (e) => {
+  const el = e.target;
+  const d = el.dataset;
+  const field = d.modelFor ? 'model' : d.effortFor ? 'effort' : '';
+  if (el.id === 'agentFilter') {
+    S.agentFilter = el.value;
+    renderSidebar();
+  } else if (el.id === 'autoRun') {
+    S.autoRun = el.checked;
+  } else if (el.id === 'folderInput') {
+    S.workspace = el.value.trim() || S.homePath;
+    renderHome();
+  } else if (el.id === 'chatAgent') {
+    const now = S.detail;
+    const same = el.value === now.agent;
+    S.sel = { agent: el.value, model: same ? now.model || '' : '', effort: same ? now.effort || '' : '', touched: !same };
+    renderTools();
+    renderStatus();
+  } else if (field) {
+    const owner = d[field + 'For'];
+    const sel = owner === 'home' ? S.picked.find((p) => p.agent === d.agentId) : owner === 'chat' ? S.sel : S.popover && S.popover.draft;
+    if (!sel) return;
+    sel[field] = el.value;
+    if (field === 'model') sel.effort = '';
+    if (owner === 'chat') sel.touched = true;
+    if (owner === 'home') renderHome();
+    else if (owner === 'chat') renderTools();
+    else renderPopover();
+  } else if (el.closest('#popover')) {
+    panelChange(el);
+  }
+});
+
+document.addEventListener('input', (e) => {
+  if (e.target.id === 'searchInput') {
+    S.query = e.target.value;
+    renderSidebar();
+  } else if (e.target.dataset.draftText) {
+    S.popover.draft[e.target.dataset.draftText] = e.target.value;
+  }
+});
+
+document.addEventListener('keydown', (e) => {
+  const mod = e.ctrlKey || e.metaKey;
+  if (e.key === 'Escape') {
+    if (S.popover) closePopover();
+    else if (S.hex.state === 'recording') cancelMic();
+  } else if (e.key === 'Enter' && e.target.id === 'folderInput') {
+    e.target.blur();
+    closePopover();
+  } else if (mod && e.code === 'KeyN') {
+    e.preventDefault();
+    showHome(true);
+  } else if (mod && e.code === 'KeyK') {
+    e.preventDefault();
+    $('#searchInput').focus();
+  }
+});
+
+window.addEventListener('resize', closePopover);
+window.addEventListener('focus', () => {
+  // OpenCode's list can change in its own window
+  S.modelsAt.opencode = S.modelsAt.opencode2 = 0;
+  refreshSessions(false);
+  if (S.mode === 'chat') refreshDetail();
+});
+
+/* ---------- News from the backend ---------- */
+function listen() {
+  const on = (name, run) => window.__TAURI__.event.listen(name, (e) => run(e.payload || {}));
+  on('hex-level', ({ rmsDb }) => {
+    const btn = $('.mic.on');
+    const level = Math.max(0, Math.min(1, (Number(rmsDb) + 55) / 45)) || 0;
+    if (btn) btn.style.setProperty('--ring', `${(2 + level * 5).toFixed(1)}px`);
+  });
+  on('hex-lost', () => {
+    if (S.hex.state !== 'recording') return;
+    setMic('idle');
+    toast(t('errHexLost'), true);
+  });
+  on('auto-continue-updated', () => {
+    refreshState(false);
+    refreshDetail();
+  });
+  on('room-updated', ({ roomId }) => {
+    refreshSessions(false);
+    if (!roomId || roomId === S.currentId) refreshDetail();
+  });
+  on('agents-updated', ({ agents }) => {
+    // An agent was updated and its path fixed: read its models again
+    (agents || Object.keys(S.models)).forEach((id) => (S.modelsAt[id] = 0));
+    refreshState(true);
+    if (agents && agents.length) toast(t('agentsUpdated', joinNames(agents.map(agentName))));
+  });
+}
+
+async function poll() {
+  for (let tick = 1; ; tick++) {
+    await sleep(1200);
+    if (document.hidden) continue;
+    if (S.mode === 'chat' && !(S.detail && !S.detail.live) && (isWorking() || S.detailMisses || tick % 4 === 0)) refreshDetail();
+    if (tick % 5 === 0) refreshSessions(false);
+    if (tick % 10 === 0) refreshState(false);
+  }
+}
+
+setInterval(() => {
+  for (const el of $$('[data-since]')) el.textContent = fmtElapsed(Date.now() - Number(el.dataset.since));
+}, 1000);
+
+async function boot() {
+  listen();
+  S.theme = Memo.get('theme', 'dark');
+  S.lang = Memo.get('lang', 'ar');
+  renderShell();
+  S.homePath = await invoke('get_home_path').catch(() => '');
+  showHome(true);
+  const sessions = refreshSessions(false);
+  await refreshState(false);
+  Memo.set('theme', S.theme);
+  Memo.set('lang', S.lang);
+  showHome(true);
+  poll();
+  // Pick up a conversation that is still going on or needs an answer
+  await sessions;
+  const last = (S.sessions || []).find((x) => S.prefs && x.id === S.prefs.lastSessionId);
+  if (last && ['working', 'waiting', 'waiting_reset'].includes(last.state) && S.mode === 'new' && !S.drafts.new) openChat(last.id);
+}
+
+boot();

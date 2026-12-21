@@ -3,9 +3,12 @@ use crate::paths;
 use crate::sqlite_win::{SqlParam, SqliteConn};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
+use tauri::{AppHandle, Emitter};
 
 const DETACHED_PROCESS: u32 = 0x0000_0008;
 const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
@@ -94,6 +97,20 @@ pub fn load_status() -> Value {
                 "error": Value::Null,
             })
         }
+        // The CLI can time out on a busy machine; a live connection proves Orca is up
+        Err(_) if proc_count > 0 && orca_rpc::runtime_rpc("agent.list", json!({}), 4_000).is_ok() => json!({
+            "running": true,
+            "reachable": true,
+            "mode": if proc_mode == "stopped" { "headless".to_string() } else { proc_mode },
+            "ramMb": ram_mb,
+            "processCount": proc_count,
+            "state": "ready",
+            "version": Value::Null,
+            "pid": Value::Null,
+            "runtimeId": Value::Null,
+            "installed": true,
+            "error": Value::Null,
+        }),
         Err(err) => json!({
             "running": false,
             "reachable": false,
@@ -168,6 +185,14 @@ pub fn get_installed_agents(force: bool) -> Value {
     )
 }
 
+fn forget_cached_state() {
+    cache_invalidate("orca:status");
+    cache_invalidate("orca:proc_mem");
+    cache_invalidate("orca:accounts");
+    cache_invalidate("orca:installed");
+    orca_rpc::cache_invalidate_prefix("models:");
+}
+
 pub fn stop_orca() -> Result<Value, String> {
     let _ = Command::new("powershell.exe")
         .args([
@@ -182,11 +207,7 @@ pub fn stop_orca() -> Result<Value, String> {
         .creation_flags(CREATE_NO_WINDOW)
         .status();
     std::thread::sleep(Duration::from_millis(900));
-    cache_invalidate("orca:status");
-    cache_invalidate("orca:proc_mem");
-    cache_invalidate("orca:accounts");
-    cache_invalidate("orca:installed");
-    orca_rpc::cache_invalidate_prefix("models:");
+    forget_cached_state();
     Ok(json!({ "ok": true, "stopped": true }))
 }
 
@@ -210,6 +231,8 @@ pub fn start_orca(mode: &str) -> Result<Value, String> {
     if running && cur_mode != target_mode {
         let _ = stop_orca();
     }
+    // Agents updated while Orca was closed are pointed at their new location first
+    let _ = heal_agent_paths_offline();
 
     if target_mode == "headless" {
         let cli = paths::orca_cli();
@@ -241,11 +264,7 @@ pub fn start_orca(mode: &str) -> Result<Value, String> {
             .map_err(|e| format!("Failed to start Orca Desktop: {e}"))?;
     }
 
-    cache_invalidate("orca:status");
-    cache_invalidate("orca:proc_mem");
-    cache_invalidate("orca:accounts");
-    cache_invalidate("orca:installed");
-    orca_rpc::cache_invalidate_prefix("models:");
+    forget_cached_state();
     Ok(json!({ "ok": true, "started": true, "mode": target_mode }))
 }
 
@@ -271,6 +290,115 @@ pub fn read_orca_settings() -> Result<Map<String, Value>, String> {
         .ok_or_else(|| "Invalid Orca settings JSON".to_string())
 }
 
+/// Agents whose executable can move when their own app updates.
+fn detected_clis() -> [(&'static str, Option<PathBuf>); 3] {
+    [
+        ("opencode2", paths::detect_opencode_cli()),
+        ("claude", paths::detect_claude_cli()),
+        ("antigravity", paths::detect_antigravity_cli()),
+    ]
+}
+
+/// Whether Orca should be pointed at `detected`. A path the user picked elsewhere is left alone as
+/// long as it exists; a deleted one, or an older version in Claude's own folder, is replaced.
+fn needs_new_path(configured: &str, detected: &Path, configured_exists: bool, on_path: bool) -> bool {
+    if configured.is_empty() {
+        return !on_path;
+    }
+    if !configured_exists {
+        return true;
+    }
+    match (paths::claude_code_version(Path::new(configured)), paths::claude_code_version(detected)) {
+        (Some(old), Some(new)) => new > old,
+        _ => false,
+    }
+}
+
+fn stale_paths(overrides: &Map<String, Value>) -> Vec<(&'static str, String)> {
+    detected_clis()
+        .into_iter()
+        .filter_map(|(agent, detected)| {
+            let detected = detected?;
+            let configured = overrides.get(agent).and_then(|v| v.as_str()).unwrap_or("");
+            let on_path = match agent {
+                "opencode2" => paths::find_on_path("opencode.exe"),
+                "claude" => paths::find_on_path("claude.exe"),
+                _ => paths::find_on_path("agy.exe"),
+            }
+            .is_some();
+            needs_new_path(configured, &detected, Path::new(configured).is_file(), on_path)
+                .then(|| (agent, detected.to_string_lossy().to_string()))
+        })
+        .collect()
+}
+
+/// Repoints Orca at agents that moved, while it keeps running. Returns the agents that changed.
+pub fn heal_agent_paths_live() -> Result<Vec<String>, String> {
+    let res = orca_rpc::runtime_rpc("settings.getAgentLaunch", Value::Null, 5_000)?;
+    let overrides = res
+        .pointer("/settings/agentCmdOverrides")
+        .and_then(|v| v.as_object())
+        .cloned()
+        .unwrap_or_default();
+    let mut fixed = Vec::new();
+    for (agent, path) in stale_paths(&overrides) {
+        orca_rpc::set_agent_command(agent, &path)?;
+        orca_rpc::cache_invalidate_prefix(&format!("models:{agent}"));
+        fixed.push(agent.to_string());
+    }
+    if !fixed.is_empty() {
+        cache_invalidate("orca:installed");
+        cache_invalidate("orca:accounts");
+    }
+    Ok(fixed)
+}
+
+/// Same repair straight in Orca's saved settings. Only safe while Orca is closed.
+fn heal_agent_paths_offline() -> Result<Vec<String>, String> {
+    let overrides = read_orca_settings()?
+        .get("agentCmdOverrides")
+        .and_then(|v| v.as_object())
+        .cloned()
+        .unwrap_or_default();
+    if stale_paths(&overrides).is_empty() {
+        return Ok(Vec::new());
+    }
+    write_orca_settings(true, false)
+}
+
+/// Size and time of the agents' executables. When one changes, its model list is read again.
+fn cli_fingerprint(path: &Path) -> Option<(u64, SystemTime)> {
+    let meta = path.metadata().ok()?;
+    Some((meta.len(), meta.modified().ok()?))
+}
+
+/// Keeps agents working across their own updates, for as long as the app is open.
+pub fn spawn_agent_update_watcher(app: AppHandle) {
+    std::thread::spawn(move || {
+        let mut known: HashMap<&'static str, (PathBuf, Option<(u64, SystemTime)>)> = HashMap::new();
+        loop {
+            let mut updated: Vec<String> = Vec::new();
+            for (agent, detected) in detected_clis() {
+                let Some(path) = detected else { continue };
+                let now = (path.clone(), cli_fingerprint(&path));
+                if known.insert(agent, now.clone()).map_or(false, |before| before != now) {
+                    orca_rpc::cache_invalidate_prefix(&format!("models:{agent}"));
+                    updated.push(agent.to_string());
+                }
+            }
+            if paths::orca_runtime_json().is_file() {
+                updated.extend(heal_agent_paths_live().unwrap_or_default());
+            }
+            if !updated.is_empty() {
+                updated.sort();
+                updated.dedup();
+                let _ = app.emit("agents-updated", json!({ "agents": updated }));
+            }
+            std::thread::sleep(Duration::from_secs(45));
+        }
+    });
+}
+
 pub fn check_agent_paths() -> Value {
     let settings = match read_orca_settings() {
         Ok(s) => s,
@@ -281,150 +409,122 @@ pub fn check_agent_paths() -> Value {
         .and_then(|v| v.as_object())
         .cloned()
         .unwrap_or_default();
-
-    let probes: [(&str, Option<std::path::PathBuf>); 3] = [
-        ("opencode2", paths::detect_opencode_cli()),
-        ("claude", paths::detect_claude_cli()),
-        ("antigravity", paths::detect_antigravity_cli()),
-    ];
-
-    let mut items = Vec::new();
-    let mut stale_count = 0usize;
-    for (agent_id, detected) in probes {
-        let configured = overrides
-            .get(agent_id)
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
-        let configured_exists = !configured.is_empty() && std::path::Path::new(&configured).is_file();
-        let detected_str = detected
-            .as_ref()
-            .map(|p| p.to_string_lossy().to_string())
-            .unwrap_or_default();
-        let needs_fix = if !configured.is_empty() && !configured_exists && !detected_str.is_empty() {
-            true
-        } else if configured.is_empty() && !detected_str.is_empty() && agent_id != "codex" {
-            // If binary isn't on PATH, registering it ensures Orca discovers it reliably
-            let on_path = match agent_id {
-                "opencode2" => paths::find_on_path("opencode.exe").is_some(),
-                "claude" => paths::find_on_path("claude.exe").is_some(),
-                "antigravity" => paths::find_on_path("agy.exe").is_some(),
-                _ => true,
-            };
-            !on_path
-        } else {
-            false
-        };
-        if needs_fix {
-            stale_count += 1;
-        }
-        items.push(json!({
-            "agent": agent_id,
-            "configured": configured,
-            "configuredOk": configured_exists,
-            "detected": detected_str,
-            "needsFix": needs_fix,
-        }));
-    }
-
-    let low_ram_applied = settings
-        .get("pluginSystemEnabled")
-        .and_then(|v| v.as_bool())
-        == Some(false)
-        && settings
-            .get("agentBrowserUseEnabled")
-            .and_then(|v| v.as_bool())
-            == Some(false)
-        && settings
-            .get("experimentalAgentHibernation")
-            .and_then(|v| v.as_bool())
-            == Some(true);
-
+    let stale = stale_paths(&overrides);
+    let items: Vec<Value> = detected_clis()
+        .into_iter()
+        .map(|(agent, detected)| {
+            let configured = overrides.get(agent).and_then(|v| v.as_str()).unwrap_or("");
+            json!({
+                "agent": agent,
+                "configured": configured,
+                "configuredOk": Path::new(configured).is_file(),
+                "detected": detected.map(|p| p.to_string_lossy().to_string()).unwrap_or_default(),
+                "needsFix": stale.iter().any(|(a, _)| *a == agent),
+            })
+        })
+        .collect();
+    let flag = |key: &str| settings.get(key).and_then(|v| v.as_bool());
     json!({
         "ok": true,
-        "staleCount": stale_count,
+        "staleCount": stale.len(),
         "items": items,
-        "lowRamApplied": low_ram_applied,
+        "lowRamApplied": flag("pluginSystemEnabled") == Some(false)
+            && flag("agentBrowserUseEnabled") == Some(false)
+            && flag("experimentalAgentHibernation") == Some(true),
         "permissionDefault": settings.get("agentPermissionDefault").and_then(|v| v.as_str()).unwrap_or("default"),
-        "autoContinue": settings.get("nativeChatAutoContinueAfterUsageLimit").and_then(|v| v.as_bool()).unwrap_or(false),
-        "keepAwake": settings.get("keepComputerAwakeWhileAgentsRun").and_then(|v| v.as_bool()).unwrap_or(false),
+        "autoContinue": flag("nativeChatAutoContinueAfterUsageLimit").unwrap_or(false),
+        "keepAwake": flag("keepComputerAwakeWhileAgentsRun").unwrap_or(false),
     })
 }
 
-/// Safely patches Orca's `profile-state.db` settings row (with backup + exact SHA-256 `content_hash`).
-/// Briefly restarts Orca in its previous mode so changes apply cleanly.
+/// Repairs agent paths and/or applies the low-memory profile. Paths alone never interrupt running
+/// agents; the memory profile needs Orca closed for a moment, and it is always started again.
 pub fn patch_orca_settings(repair_paths: bool, apply_low_ram: bool) -> Result<Value, String> {
-    let status_before = get_status(true);
-    let was_running = status_before
-        .get("running")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-    let prev_mode = status_before
-        .get("mode")
-        .and_then(|v| v.as_str())
-        .unwrap_or("headless")
-        .to_string();
+    let status = get_status(true);
+    let was_running = status.get("running").and_then(|v| v.as_bool()).unwrap_or(false);
 
-    if was_running {
-        let _ = stop_orca();
+    let (fixed, restarted) = if was_running && !apply_low_ram {
+        (heal_agent_paths_live()?, false)
+    } else {
+        if was_running {
+            let _ = stop_orca();
+        }
+        let written = write_orca_settings(repair_paths, apply_low_ram);
+        if was_running {
+            let mode = status.get("mode").and_then(|v| v.as_str()).unwrap_or("headless");
+            start_orca(mode)?;
+        }
+        (written?, was_running)
+    };
+    forget_cached_state();
+    Ok(json!({
+        "ok": true,
+        "fixedAgents": fixed,
+        "lowRamApplied": apply_low_ram,
+        "restarted": restarted,
+    }))
+}
+
+const KEEP_BACKUPS: usize = 10;
+
+fn backup_orca_db(db_path: &Path) -> Result<(), String> {
+    let dir = paths::app_data_dir().join("backups");
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
+    std::fs::copy(db_path, dir.join(format!("profile-state-{stamp}.db"))).map_err(|e| e.to_string())?;
+    let mut old: Vec<PathBuf> = std::fs::read_dir(&dir)
+        .map_err(|e| e.to_string())?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            name.starts_with("profile-state-") && name.ends_with(".db")
+        })
+        .collect();
+    old.sort();
+    let extra = old.len().saturating_sub(KEEP_BACKUPS);
+    for p in old.into_iter().take(extra) {
+        let _ = std::fs::remove_file(p);
     }
+    Ok(())
+}
 
+/// Edits Orca's settings row in `profile-state.db`, after a backup and with the matching SHA-256
+/// `content_hash`. Orca must be closed.
+fn write_orca_settings(repair_paths: bool, apply_low_ram: bool) -> Result<Vec<String>, String> {
     let db_path = paths::orca_profile_db();
     if !db_path.is_file() {
         return Err("Orca profile database not found".to_string());
     }
-
-    // Create timestamped safety backup
-    let backup_dir = paths::app_data_dir().join("backups");
-    let _ = std::fs::create_dir_all(&backup_dir);
-    let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S").to_string();
-    let _ = std::fs::copy(&db_path, backup_dir.join(format!("profile-state-{stamp}.db")));
+    backup_orca_db(&db_path)?;
 
     let con = SqliteConn::open_readwrite(&db_path)?;
     let rows = con.query(
         "select payload, revision from profile_state_documents where domain = 'settings'",
         &[],
     )?;
-    let row = rows
-        .first()
-        .ok_or_else(|| "Orca settings row missing".to_string())?;
-    let payload_str = row.first().and_then(|v| v.as_str()).unwrap_or("{}");
+    let row = rows.first().ok_or_else(|| "Orca settings row missing".to_string())?;
     let revision = row.get(1).and_then(|v| v.as_i64()).unwrap_or(1);
+    let mut settings: Map<String, Value> = row
+        .first()
+        .and_then(|v| v.as_str())
+        .and_then(|s| serde_json::from_str::<Value>(s).ok())
+        .and_then(|v| v.as_object().cloned())
+        .ok_or_else(|| "Invalid Orca settings JSON".to_string())?;
 
-    let mut settings: Map<String, Value> =
-        serde_json::from_str::<Value>(payload_str)
-            .ok()
-            .and_then(|v| v.as_object().cloned())
-            .ok_or_else(|| "Invalid Orca settings JSON".to_string())?;
-
-    let mut fixed_agents = Vec::new();
+    let mut fixed = Vec::new();
     if repair_paths {
         let mut overrides = settings
             .get("agentCmdOverrides")
             .and_then(|v| v.as_object())
             .cloned()
             .unwrap_or_default();
-
-        for (agent_id, detected) in [
-            ("opencode2", paths::detect_opencode_cli()),
-            ("claude", paths::detect_claude_cli()),
-            ("antigravity", paths::detect_antigravity_cli()),
-        ] {
-            if let Some(p) = detected {
-                let p_str = p.to_string_lossy().to_string();
-                let current = overrides
-                    .get(agent_id)
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("");
-                if current != p_str {
-                    overrides.insert(agent_id.to_string(), json!(p_str));
-                    fixed_agents.push(agent_id.to_string());
-                }
-            }
+        for (agent, path) in stale_paths(&overrides) {
+            overrides.insert(agent.to_string(), json!(path));
+            fixed.push(agent.to_string());
         }
         settings.insert("agentCmdOverrides".to_string(), Value::Object(overrides));
     }
-
     if apply_low_ram {
         let trim_pairs: [(&str, Value); 14] = [
             ("pluginSystemEnabled", json!(false)),
@@ -447,43 +547,36 @@ pub fn patch_orca_settings(repair_paths: bool, apply_low_ram: bool) -> Result<Va
         }
     }
 
-    let next_payload =
-        serde_json::to_string(&Value::Object(settings)).map_err(|e| e.to_string())?;
-    let mut hasher = Sha256::new();
-    hasher.update(next_payload.as_bytes());
-    let next_hash = hex::encode(hasher.finalize());
-    let now = orca_rpc::now_ms();
-
+    let payload = serde_json::to_string(&Value::Object(settings)).map_err(|e| e.to_string())?;
+    let hash = hex::encode(Sha256::digest(payload.as_bytes()));
     con.execute(
         "update profile_state_documents set payload = ?, content_hash = ?, revision = ?, updated_at = ? where domain = 'settings'",
         &[
-            SqlParam::Text(&next_payload),
-            SqlParam::Text(&next_hash),
+            SqlParam::Text(&payload),
+            SqlParam::Text(&hash),
             SqlParam::Int(revision + 1),
-            SqlParam::Int(now),
+            SqlParam::Int(orca_rpc::now_ms()),
         ],
     )?;
-    drop(con);
+    Ok(fixed)
+}
 
-    if was_running {
-        let mode_to_start = if prev_mode == "desktop" {
-            "desktop"
-        } else {
-            "headless"
-        };
-        let _ = start_orca(mode_to_start);
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn agent_paths_follow_updates_but_respect_a_custom_choice() {
+        let base = r"C:\U\AppData\Local\Claude-Data\claude_x\claude-code";
+        let old = format!(r"{base}\2.1.99\claude.exe");
+        let new = PathBuf::from(format!(r"{base}\2.1.354\3c0bcad9fa80\claude.exe"));
+        assert!(needs_new_path(&old, &new, false, true), "the old version was deleted");
+        assert!(needs_new_path(&old, &new, true, true), "the old version is still there");
+        assert!(!needs_new_path(&new.to_string_lossy(), &new, true, true));
+        assert!(!needs_new_path(&new.to_string_lossy(), Path::new(&old), true, true), "never go back");
+        assert!(!needs_new_path(r"D:\tools\claude.exe", &new, true, true));
+        assert!(needs_new_path(r"D:\tools\claude.exe", &new, false, true));
+        assert!(!needs_new_path("", &new, false, true));
+        assert!(needs_new_path("", &new, false, false));
     }
-
-    cache_invalidate("orca:status");
-    cache_invalidate("orca:proc_mem");
-    cache_invalidate("orca:accounts");
-    cache_invalidate("orca:installed");
-    orca_rpc::cache_invalidate_prefix("models:");
-
-    Ok(json!({
-        "ok": true,
-        "fixedAgents": fixed_agents,
-        "lowRamApplied": apply_low_ram,
-        "restarted": was_running,
-    }))
 }

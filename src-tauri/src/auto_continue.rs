@@ -4,6 +4,7 @@ use crate::orca_rpc::{self, now_ms};
 use crate::paths;
 use crate::prefs;
 use crate::sessions;
+use crate::turns::{self, TurnPhase};
 use parking_lot::RwLock;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -98,10 +99,8 @@ fn rules_file() -> PathBuf {
 
 fn store() -> &'static RwLock<HashMap<String, AutoContinueRule>> {
     RULES_STORE.get_or_init(|| {
-        let mut map = std::fs::read_to_string(rules_file())
-            .ok()
-            .and_then(|s| serde_json::from_str::<HashMap<String, AutoContinueRule>>(&s).ok())
-            .unwrap_or_default();
+        let mut map: HashMap<String, AutoContinueRule> =
+            crate::storage::load_json(&rules_file()).unwrap_or_default();
         // Prune inactive rules older than 14 days
         let cutoff = now_ms() - 14 * 86_400_000;
         map.retain(|_, r| r.enabled || r.updated_at >= cutoff);
@@ -111,7 +110,7 @@ fn store() -> &'static RwLock<HashMap<String, AutoContinueRule>> {
 
 fn persist_map(map: &HashMap<String, AutoContinueRule>) {
     if let Ok(body) = serde_json::to_string_pretty(map) {
-        let _ = std::fs::write(rules_file(), body);
+        let _ = crate::storage::atomic_write(&rules_file(), &body);
     }
 }
 
@@ -227,9 +226,9 @@ pub fn clear_rule(raw_id: &str) -> Result<Value, String> {
     Ok(json!({ "ok": true }))
 }
 
-/// Called when the user manually sends a message in a chat so any stale `waiting_reset`
-/// timer returns cleanly to `armed` without interrupting the user's new turn.
-pub fn notify_manual_message(session_id: &str) {
+/// Called when the user sends a message or presses Stop, so a running `waiting_reset` timer never
+/// acts behind their back. The handled stop stays remembered and is not picked up again.
+pub fn notify_user_took_over(session_id: &str) {
     let mut guard = store().write();
     if let Some(rule) = guard.get_mut(session_id) {
         if rule.enabled && rule.status == "waiting_reset" {
@@ -445,120 +444,32 @@ pub fn parse_retry_delay_ms(text: &str) -> Option<i64> {
     None
 }
 
-fn tail_after_last_user(items: &[Value]) -> &[Value] {
-    let last_user_idx = items.iter().rposition(|it| {
-        it.get("type").and_then(|v| v.as_str()) == Some("message")
-            && it.get("role").and_then(|v| v.as_str()) == Some("user")
-    });
-    match last_user_idx {
-        Some(idx) => &items[idx + 1..],
-        None => items,
-    }
-}
-
-fn turn_signature(page: &Value, items: &[Value]) -> String {
-    let latest = page.get("latestTurn").unwrap_or(&Value::Null);
-    let turn_id = latest
-        .get("turnId")
-        .or_else(|| latest.get("id"))
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
-    let turn_state = latest.get("state").and_then(|v| v.as_str()).unwrap_or("");
-    let last_at = items
-        .last()
-        .and_then(|it| it.get("at").and_then(|v| v.as_i64()))
-        .unwrap_or(0);
-    let last_len = items
-        .last()
-        .and_then(|it| it.get("text").and_then(|v| v.as_str()))
-        .map(|s| s.len())
-        .unwrap_or(0);
-    format!("{turn_id}|{turn_state}|{}|{last_at}|{last_len}", items.len())
-}
-
 struct LimitStopSignal {
+    /// Identifies the turn that stopped, so one stop is acted on once
     sig: String,
-    parsed_delay_ms: Option<i64>,
+    resets_at: Option<i64>,
 }
 
-fn detect_limit_stop(
-    page: &Value,
-    items: &[Value],
-    pending_prompts: &[Value],
-    current_agent: &str,
-    current_model: Option<&str>,
-    limits: &Value,
-) -> Option<LimitStopSignal> {
-    if page.get("working").and_then(|v| v.as_bool()).unwrap_or(false) {
+fn turn_signature(page: &Value) -> String {
+    let report = turns::latest_report(page);
+    report.turn_item_id.unwrap_or_else(|| {
+        page.pointer("/liveCursor/sequence").map(|v| v.to_string()).unwrap_or_default()
+    })
+}
+
+/// A turn that really ended on a usage limit. A turn the user stopped is never one, and neither is
+/// a finished reply that merely talks about limits.
+fn detect_limit_stop(page: &Value, has_prompts: bool, telemetry: &ProviderTelemetry) -> Option<LimitStopSignal> {
+    let report = turns::latest_report(page);
+    if has_prompts || report.phase != TurnPhase::Failed {
         return None;
     }
-    if !pending_prompts.is_empty() {
+    if report.limit.is_none() && !(telemetry.available && telemetry.exhausted) {
         return None;
     }
-
-    let latest = page.get("latestTurn").unwrap_or(&Value::Null);
-    let turn_state = latest.get("state").and_then(|v| v.as_str()).unwrap_or("");
-    let turn_failed = turn_state == "failed" || turn_state == "error";
-
-    // Gather error/status text from latestTurn + tail items strictly after the last user message
-    let mut candidate_texts: Vec<String> = Vec::new();
-    for key in ["error", "errorMessage", "message", "reason", "stopReason"] {
-        if let Some(s) = latest.get(key).and_then(|v| v.as_str()) {
-            if !s.trim().is_empty() {
-                candidate_texts.push(s.to_string());
-            }
-        }
-    }
-    if let Some(err_obj) = latest.get("error").and_then(|v| v.as_object()) {
-        for key in ["message", "text", "code", "reason"] {
-            if let Some(s) = err_obj.get(key).and_then(|v| v.as_str()) {
-                if !s.trim().is_empty() {
-                    candidate_texts.push(s.to_string());
-                }
-            }
-        }
-    }
-
-    let tail = tail_after_last_user(items);
-    let mut tail_has_error_note = false;
-    for it in tail {
-        let ty = it.get("type").and_then(|v| v.as_str()).unwrap_or("");
-        let tone = it.get("tone").and_then(|v| v.as_str()).unwrap_or("");
-        let txt = it.get("text").and_then(|v| v.as_str()).unwrap_or("");
-        if ty == "note" {
-            if tone == "error" {
-                tail_has_error_note = true;
-            }
-            if !txt.trim().is_empty() {
-                candidate_texts.push(txt.to_string());
-            }
-        } else if ty == "message"
-            && it.get("role").and_then(|v| v.as_str()) == Some("assistant")
-            && (turn_failed || txt.len() < 360)
-            && !txt.trim().is_empty()
-        {
-            candidate_texts.push(txt.to_string());
-        }
-    }
-
-    let joined = candidate_texts.join("\n");
-    let explicit_limit_text = !joined.is_empty() && text_indicates_rate_limit(&joined);
-
-    let telemetry = inspect_provider_telemetry(current_agent, current_model, limits);
-    let telemetry_confirms_failed_turn =
-        telemetry.exhausted && (turn_failed || tail_has_error_note || tail.is_empty());
-
-    if !explicit_limit_text && !telemetry_confirms_failed_turn {
-        return None;
-    }
-
     Some(LimitStopSignal {
-        sig: turn_signature(page, items),
-        parsed_delay_ms: if explicit_limit_text {
-            parse_retry_delay_ms(&joined)
-        } else {
-            None
-        },
+        sig: turn_signature(page),
+        resets_at: report.limit.and_then(|l| l.resets_at),
     })
 }
 
@@ -672,12 +583,13 @@ pub fn spawn_watcher(app: AppHandle) {
 
             for mut rule in active_rules {
                 let sid = rule.session_id.clone();
+                let seen = rule.updated_at;
 
                 // --- Phase 1: Waiting for a scheduled limit reset ---
                 if rule.status == "waiting_reset" {
                     let Some(target_at) = rule.resume_at else {
                         rule.status = "armed".to_string();
-                        save_internal(&rule);
+                        save_if_current(&rule, seen);
                         continue;
                     };
                     if now_ms() < target_at {
@@ -705,21 +617,16 @@ pub fn spawn_watcher(app: AppHandle) {
                             .unwrap_or_else(|| now_ms() + STILL_EXHAUSTED_RETRY_MS);
                         rule.resume_at = Some(next_at);
                         rule.updated_at = now_ms();
-                        save_internal(&rule);
+                        save_if_current(&rule, seen);
                         let _ = app.emit("auto-continue-updated", &rule);
                         continue;
                     }
 
                     // Ensure session is still idle and has no pending approvals before sending
-                    let Ok(hist) = orca_rpc::runtime_rpc(
-                        "agentSession.history",
-                        json!({ "sessionId": sid, "direction": "tail", "limit": 24 }),
-                        6000,
-                    ) else {
+                    let Ok(page) = orca_rpc::history_page(&sid, 60, 6_000) else {
                         continue;
                     };
-                    let page = hist.get("page").unwrap_or(&Value::Null);
-                    let (items, pending) = sessions::parse_orca_history(page);
+                    let (_, pending) = sessions::parse_orca_history(&page);
                     if page.get("working").and_then(|v| v.as_bool()).unwrap_or(false)
                         || !pending.is_empty()
                     {
@@ -728,7 +635,7 @@ pub fn spawn_watcher(app: AppHandle) {
 
                     // If Orca's own native auto-continue or the user already resumed this chat while waiting,
                     // avoid sending a duplicate continuation message!
-                    let current_sig = turn_signature(page, &items);
+                    let current_sig = turn_signature(&page);
                     if let Some(ref prev_sig) = rule.last_handled_sig {
                         if prev_sig != &current_sig {
                             rule.status = "armed".to_string();
@@ -736,9 +643,9 @@ pub fn spawn_watcher(app: AppHandle) {
                             rule.resume_agent = None;
                             rule.resume_model = None;
                             rule.resume_effort = None;
-                            rule.last_handled_sig = Some(current_sig);
+                            rule.last_handled_sig = Some(current_sig.clone());
                             rule.updated_at = now_ms();
-                            save_internal(&rule);
+                            save_if_current(&rule, seen);
                             let _ = app.emit("auto-continue-updated", &rule);
                             continue;
                         }
@@ -747,6 +654,9 @@ pub fn spawn_watcher(app: AppHandle) {
                     let current_agent = current_session_agent(&sid, &live_rows, &records, &rule);
                     let switching = target_agent != current_agent;
                     let msg = continuation_text(&rule, switching);
+                    if !is_current(&rule, seen) {
+                        continue;
+                    }
 
                     match sessions::send_orca_message(
                         &format!("orca:{sid}"),
@@ -754,6 +664,7 @@ pub fn spawn_watcher(app: AppHandle) {
                         Some(&target_agent),
                         target_model,
                         target_effort,
+                        &orca_rpc::new_operation_id(),
                     ) {
                         Ok(_) => {
                             rule.rounds_used += 1;
@@ -761,7 +672,7 @@ pub fn spawn_watcher(app: AppHandle) {
                             rule.resume_agent = None;
                             rule.resume_model = None;
                             rule.resume_effort = None;
-                            rule.last_handled_sig = Some(turn_signature(page, &items));
+                            rule.last_handled_sig = Some(current_sig);
                             rule.last_event = Some(format!("resumed:{target_agent}"));
                             rule.updated_at = now_ms();
                             if rule.rounds_used >= rule.max_rounds {
@@ -770,7 +681,7 @@ pub fn spawn_watcher(app: AppHandle) {
                             } else {
                                 rule.status = "armed".to_string();
                             }
-                            save_internal(&rule);
+                            save_if_current(&rule, seen);
                             let aname = agent_display_name(&target_agent);
                             emit_and_notify(
                                 &app,
@@ -785,33 +696,25 @@ pub fn spawn_watcher(app: AppHandle) {
                             // Transient send failure — retry in 3 minutes
                             rule.resume_at = Some(now_ms() + STILL_EXHAUSTED_RETRY_MS);
                             rule.updated_at = now_ms();
-                            save_internal(&rule);
+                            save_if_current(&rule, seen);
                         }
                     }
                     continue;
                 }
 
                 // --- Phase 2: Armed — watch for a limit-exhaustion stop ---
-                let Ok(hist) = orca_rpc::runtime_rpc(
-                    "agentSession.history",
-                    json!({ "sessionId": sid, "direction": "tail", "limit": 24 }),
-                    6000,
-                ) else {
+                let Ok(page) = orca_rpc::history_page(&sid, 60, 6_000) else {
                     continue;
                 };
-                let page = hist.get("page").unwrap_or(&Value::Null);
-                let (items, pending) = sessions::parse_orca_history(page);
+                if turns::latest_report(&page).phase != TurnPhase::Failed {
+                    continue;
+                }
+                let (_, pending) = sessions::parse_orca_history(&page);
                 let current_agent = current_session_agent(&sid, &live_rows, &records, &rule);
                 let current_model = current_session_model(&sid);
-
-                let Some(signal) = detect_limit_stop(
-                    page,
-                    &items,
-                    &pending,
-                    &current_agent,
-                    current_model.as_deref(),
-                    &limits,
-                ) else {
+                let telemetry =
+                    inspect_provider_telemetry(&current_agent, current_model.as_deref(), &limits);
+                let Some(signal) = detect_limit_stop(&page, !pending.is_empty(), &telemetry) else {
                     continue;
                 };
 
@@ -825,7 +728,7 @@ pub fn spawn_watcher(app: AppHandle) {
                     rule.last_handled_sig = Some(signal.sig);
                     rule.last_event = Some("max_rounds".to_string());
                     rule.updated_at = now_ms();
-                    save_internal(&rule);
+                    save_if_current(&rule, seen);
                     emit_and_notify(
                         &app,
                         &rule,
@@ -836,6 +739,9 @@ pub fn spawn_watcher(app: AppHandle) {
                     );
                     continue;
                 }
+
+                // This rule takes over from Orca's own "continue after reset", or both would send
+                orca_rpc::cancel_limit_continue(&sid, &page);
 
                 // Force-refresh limits once right when a limit stop is detected so we get the exact fresh reset time
                 let fresh_accounts = get_accounts(true);
@@ -878,12 +784,16 @@ pub fn spawn_watcher(app: AppHandle) {
                         &fresh_limits,
                     ) {
                         let msg = continuation_text(&rule, true);
+                        if !is_current(&rule, seen) {
+                            continue;
+                        }
                         if sessions::send_orca_message(
                             &format!("orca:{sid}"),
                             &msg,
                             Some(alt_agent),
                             alt_model.as_deref(),
                             alt_effort.as_deref(),
+                            &orca_rpc::new_operation_id(),
                         )
                         .is_ok()
                         {
@@ -897,7 +807,7 @@ pub fn spawn_watcher(app: AppHandle) {
                             } else {
                                 rule.status = "armed".to_string();
                             }
-                            save_internal(&rule);
+                            save_if_current(&rule, seen);
                             let from_name = agent_display_name(&current_agent);
                             let to_name = agent_display_name(alt_agent);
                             emit_and_notify(
@@ -920,7 +830,7 @@ pub fn spawn_watcher(app: AppHandle) {
                     rule.last_handled_sig = Some(signal.sig);
                     rule.last_event = Some("backup_unavailable".to_string());
                     rule.updated_at = now_ms();
-                    save_internal(&rule);
+                    save_if_current(&rule, seen);
                     emit_and_notify(
                         &app,
                         &rule,
@@ -940,9 +850,7 @@ pub fn spawn_watcher(app: AppHandle) {
                     current_model.as_deref(),
                     &fresh_limits,
                 );
-                let cur_reset = cur_tel
-                    .resets_at
-                    .or_else(|| signal.parsed_delay_ms.map(|d| now_ms() + d));
+                let cur_reset = signal.resets_at.or(cur_tel.resets_at);
                 candidates.push((
                     current_agent.clone(),
                     current_model.clone(),
@@ -990,7 +898,7 @@ pub fn spawn_watcher(app: AppHandle) {
                 rule.last_handled_sig = Some(signal.sig);
                 rule.last_event = Some(format!("waiting_reset:{pick_agent}"));
                 rule.updated_at = now_ms();
-                save_internal(&rule);
+                save_if_current(&rule, seen);
 
                 let aname = agent_display_name(&pick_agent);
                 emit_and_notify(
@@ -1006,10 +914,17 @@ pub fn spawn_watcher(app: AppHandle) {
     });
 }
 
-fn save_internal(rule: &AutoContinueRule) {
+/// Saves what the watcher decided, unless the user changed or removed the rule in the meantime.
+fn save_if_current(rule: &AutoContinueRule, seen: i64) {
     let mut guard = store().write();
-    guard.insert(rule.session_id.clone(), rule.clone());
-    persist_map(&guard);
+    if guard.get(&rule.session_id).map(|r| r.updated_at) == Some(seen) {
+        guard.insert(rule.session_id.clone(), rule.clone());
+        persist_map(&guard);
+    }
+}
+
+fn is_current(rule: &AutoContinueRule, seen: i64) -> bool {
+    get_rule(&rule.session_id).map_or(false, |r| r.enabled && r.updated_at == seen)
 }
 
 fn current_session_agent(
@@ -1058,6 +973,30 @@ mod tests {
         assert!(!text_indicates_rate_limit("Task completed successfully. All unit tests passed."));
         assert!(!text_indicates_rate_limit("Error: file not found in workspace"));
         assert!(!text_indicates_rate_limit("Compilation failed due to syntax error"));
+    }
+
+    #[test]
+    fn only_a_turn_that_failed_on_a_limit_triggers_auto_continue() {
+        let calm = ProviderTelemetry { available: true, exhausted: false, resets_at: None };
+        let out = ProviderTelemetry { available: true, exhausted: true, resets_at: None };
+        let page = turns::tests::page;
+        let failure = json!({
+            "itemId": "f1",
+            "body": {
+                "kind": "status", "tone": "warning", "text": "Usage limit reached",
+                "failure": { "kind": "usageLimitReached", "usageLimit": { "resetsAt": 99 } }
+            }
+        });
+        let hit = detect_limit_stop(&page("completed", Some("failure"), vec![failure.clone()]), false, &calm);
+        assert_eq!(hit.unwrap().resets_at, Some(99));
+        // Stopped by the user while the quota happens to be empty
+        assert!(detect_limit_stop(&page("interrupted", Some("cancellation"), vec![]), false, &out).is_none());
+        // A normal answer about rate limits
+        let talk = turns::tests::assistant("a1", "The rate limit is 100 requests, resets in 1 hour");
+        assert!(detect_limit_stop(&page("completed", Some("success"), vec![talk]), false, &out).is_none());
+        // Failed for another reason
+        assert!(detect_limit_stop(&page("completed", Some("failure"), vec![]), false, &calm).is_none());
+        assert!(detect_limit_stop(&page("completed", Some("failure"), vec![failure]), true, &calm).is_none());
     }
 
     #[test]

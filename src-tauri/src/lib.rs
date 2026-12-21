@@ -1,6 +1,8 @@
 mod auto_continue;
 mod hex_dictation;
 mod limits;
+#[cfg(test)]
+mod live_tests;
 mod orca_control;
 mod orca_rpc;
 mod paths;
@@ -8,6 +10,8 @@ mod prefs;
 mod rooms;
 mod sessions;
 mod sqlite_win;
+mod storage;
+mod turns;
 
 use crate::auto_continue::AutoContinueInput;
 use crate::orca_rpc::CREATE_NO_WINDOW;
@@ -82,6 +86,7 @@ async fn launch_session(
             &prompt,
             model.as_deref(),
             effort.as_deref(),
+            &orca_rpc::new_operation_id(),
         )
     })
     .await
@@ -98,7 +103,7 @@ async fn send_message(
 ) -> Result<Value, String> {
     tokio::task::spawn_blocking(move || {
         if let Ok(sid) = sessions::parse_orca_session_id(&id) {
-            auto_continue::notify_manual_message(&sid);
+            auto_continue::notify_user_took_over(&sid);
         }
         sessions::send_orca_message(
             &id,
@@ -106,6 +111,7 @@ async fn send_message(
             agent.as_deref(),
             model.as_deref(),
             effort.as_deref(),
+            &orca_rpc::new_operation_id(),
         )
     })
     .await
@@ -192,6 +198,25 @@ async fn room_execute_lead(room_id: String) -> Result<Value, String> {
 }
 
 #[tauri::command]
+async fn room_review(room_id: String) -> Result<Value, String> {
+    tokio::task::spawn_blocking(move || rooms::trigger_review(&room_id))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+/// Removes one message still waiting behind a single chat's running turn.
+#[tauri::command]
+async fn cancel_queued_message(id: String, msg_id: String) -> Result<Value, String> {
+    tokio::task::spawn_blocking(move || {
+        let sid = sessions::parse_orca_session_id(&id)?;
+        orca_rpc::delete_queued_message(&sid, &msg_id)?;
+        Ok(json!({ "ok": true }))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
 async fn cancel_queued_room_message(room_id: String, msg_id: String) -> Result<Value, String> {
     tokio::task::spawn_blocking(move || rooms::cancel_queued_message(&room_id, &msg_id))
         .await
@@ -227,8 +252,9 @@ async fn cancel_chat(id: String) -> Result<Value, String> {
             rooms::cancel_room(&id)
         } else {
             let sid = sessions::parse_orca_session_id(&id)?;
-            orca_rpc::cancel_session(&sid)?;
-            Ok(json!({ "ok": true }))
+            auto_continue::notify_user_took_over(&sid);
+            let result = orca_rpc::stop_session(&sid)?;
+            Ok(json!({ "ok": result.stopped, "dropped": result.dropped }))
         }
     })
     .await
@@ -294,7 +320,6 @@ async fn respond_question(
     revision: i64,
     option_id: Option<String>,
     answers: Option<Value>,
-    feedback: Option<String>,
 ) -> Result<Value, String> {
     tokio::task::spawn_blocking(move || {
         orca_rpc::respond_to_question(
@@ -303,7 +328,6 @@ async fn respond_question(
             revision,
             option_id.as_deref(),
             answers,
-            feedback.as_deref(),
         )?;
         Ok(json!({ "ok": true }))
     })
@@ -397,6 +421,20 @@ async fn hex_cancel() -> Result<Value, String> {
     tokio::task::spawn_blocking(hex_dictation::cancel_dictation)
         .await
         .map_err(|e| e.to_string())?
+}
+
+/// Opens a web link from a reply in the default browser.
+#[tauri::command]
+async fn open_link(url: String) -> Result<(), String> {
+    if !(url.starts_with("https://") || url.starts_with("http://")) || url.chars().any(char::is_whitespace) {
+        return Err("Not a web link".to_string());
+    }
+    Command::new("rundll32.exe")
+        .args(["url.dll,FileProtocolHandler", &url])
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -600,6 +638,7 @@ pub fn run() {
             }
             spawn_approval_watcher(app.handle().clone());
             auto_continue::spawn_watcher(app.handle().clone());
+            orca_control::spawn_agent_update_watcher(app.handle().clone());
             rooms::spawn_team_watcher(app.handle().clone());
             Ok(())
         })
@@ -625,6 +664,8 @@ pub fn run() {
             set_room_chain,
             room_discuss_round,
             room_execute_lead,
+            room_review,
+            cancel_queued_message,
             cancel_queued_room_message,
             promote_to_room,
             cancel_chat,
@@ -644,6 +685,7 @@ pub fn run() {
             hex_stop,
             hex_cancel,
             get_home_path,
+            open_link,
             pick_folder,
         ])
         .run(tauri::generate_context!())

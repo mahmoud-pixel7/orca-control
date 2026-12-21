@@ -1,144 +1,139 @@
 'use strict';
 
+/* Turns an agent's Markdown into safe HTML. Everything is escaped first; only our own tags get in. */
 window.MD = (function () {
-  function esc(s) {
-    return String(s == null ? '' : s)
+  const esc = (s) =>
+    String(s == null ? '' : s)
       .replace(/&/g, '&amp;')
       .replace(/</g, '&lt;')
       .replace(/>/g, '&gt;')
       .replace(/"/g, '&quot;');
-  }
 
   function inline(raw) {
-    let s = esc(raw);
-    const codes = [];
-    s = s.replace(/`([^`\n]+)`/g, (_, c) => {
-      codes.push(c);
-      return `\u0000C${codes.length - 1}\u0000`;
-    });
-    s = s.replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>');
-    s = s.replace(/(^|[\s(])\*([^*\n]+)\*(?=[\s).,!?:;،؛]|$)/g, '$1<em>$2</em>');
-    s = s.replace(
-      /\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g,
-      '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>'
+    const kept = [];
+    const keep = (html) => `\u0000${kept.push(html) - 1}\u0000`;
+    let s = String(raw).replace(/\u0000/g, '');
+    s = s.replace(/(`+)(.+?)\1(?!`)/g, (_, _t, c) => keep(`<code>${esc(c.trim() || c)}</code>`));
+    s = s.replace(/!?\[([^\]\n]+)\]\((https?:\/\/[^\s)]+(?:\([^\s)]*\)[^\s)]*)*)(?:\s+"[^"]*")?\)/g, (_, label, url) =>
+      keep(`<a href="${esc(url)}" title="${esc(url)}">${esc(label)}</a>`)
     );
-    s = s.replace(/\u0000C(\d+)\u0000/g, (_, i) => `<code>${codes[Number(i)]}</code>`);
+    // A link to a file on disk: show its name, the path stays in the tooltip
+    s = s.replace(/\[([^\]\n]+)\]\(([^)\n]+)\)/g, (_, label, path) => keep(`<code title="${esc(path)}">${esc(label)}</code>`));
+    s = s.replace(/https?:\/\/[^\s<>"'`\u0000]+[^\s<>"'`\u0000.,;:!?)\]،؛؟]/g, (url) => keep(`<a href="${esc(url)}">${esc(url)}</a>`));
+    s = esc(s)
+      .replace(/\*\*(?=\S)(.+?)(?<=\S)\*\*/g, '<strong>$1</strong>')
+      .replace(/(^|[^\w*])\*(?=[^\s*])([^*\n]+?)(?<=\S)\*(?!\w)/g, '$1<em>$2</em>')
+      .replace(/~~(?=\S)(.+?)~~/g, '<del>$1</del>');
+    // Kept pieces can sit inside each other (code in a link label)
+    for (let i = 0; i < 3 && s.includes('\u0000'); i++) s = s.replace(/\u0000(\d+)\u0000/g, (_, n) => kept[Number(n)]);
     return s;
   }
 
-  function codeBlock(lang, code, copyLabel) {
-    const l = esc((lang || '').split(/\s+/)[0] || 'text');
-    return (
-      '<div class="code-block"><div class="code-top"><span>' +
-      l +
-      '</span><button class="copy-btn" data-copy type="button">' +
-      esc(copyLabel || 'Copy') +
-      '</button></div><pre><code>' +
-      esc(code) +
-      '</code></pre></div>'
-    );
+  const code = (lang, text, copy) =>
+    `<div class="code"><header><span>${esc(lang.split(/\s+/)[0])}</span>` +
+    `<button class="btn sm quiet" data-copy type="button">${esc(copy)}</button></header><pre><code>${esc(text)}</code></pre></div>`;
+
+  const cells = (line) =>
+    line
+      .trim()
+      .replace(/^\||\|$/g, '')
+      .split(/(?<!\\)\|/)
+      .map((c) => c.trim().replace(/\\\|/g, '|'));
+  const ITEM = /^(\s*)([-*•+]|\d+[.)])\s+(.*)$/;
+  const FENCE = /^(\s*)(`{3,}|~{3,})(.*)$/;
+
+  function list(lines) {
+    const base = lines[0].match(ITEM)[1].length;
+    const ordered = /\d/.test(lines[0].match(ITEM)[2]);
+    const items = [];
+    for (const line of lines) {
+      const m = line.match(ITEM);
+      if (m && m[1].length <= base + 1) items.push({ text: m[3], sub: [] });
+      else items[items.length - 1].sub.push(line);
+    }
+    const start = ordered ? parseInt(lines[0].trim(), 10) : 1;
+    const tag = ordered ? 'ol' : 'ul';
+    const body = items
+      .map(({ text, sub }) => {
+        const task = text.match(/^\[([ xX])\]\s+(.*)$/);
+        const head = task
+          ? `<input type="checkbox" disabled${task[1] === ' ' ? '' : ' checked'}>${inline(task[2])}`
+          : inline(text);
+        const at = sub.findIndex((l) => ITEM.test(l));
+        const more = (at < 0 ? sub : sub.slice(0, at)).map((l) => `<br>${inline(l.trim())}`).join('');
+        return `<li${task ? ' class="task"' : ''}>${head}${more}${at < 0 ? '' : list(sub.slice(at))}</li>`;
+      })
+      .join('');
+    return `<${tag}${start > 1 ? ` start="${start}"` : ''}>${body}</${tag}>`;
   }
 
-  function render(text, copyLabel) {
+  function render(text, copy) {
     const lines = String(text == null ? '' : text).replace(/\r\n?/g, '\n').split('\n');
     const out = [];
-    let buf = [];
-    let inCode = false;
-    let codeLang = '';
-    let codeBuf = [];
+    let i = 0;
+    const special = (l, next) =>
+      !l.trim() || FENCE.test(l) || /^\s*#{1,6}\s+\S/.test(l) || /^\s*>/.test(l) || ITEM.test(l) ||
+      /^\s*([-*_])(\s*\1){2,}\s*$/.test(l) || (l.includes('|') && isRule(next));
+    const isRule = (l) => !!l && l.includes('-') && l.includes('|') && /^[\s|:-]+$/.test(l);
 
-    function flush() {
-      if (!buf.length) return;
-      let html = '';
-      let para = [];
-      let listTag = null;
-      let listItems = [];
-      let quote = [];
-
-      const flushPara = () => {
-        if (!para.length) return;
-        html += '<p>' + para.map(inline).join('<br>') + '</p>';
-        para = [];
-      };
-      const flushList = () => {
-        if (!listTag) return;
-        html += `<${listTag}>` + listItems.map((li) => `<li>${inline(li)}</li>`).join('') + `</${listTag}>`;
-        listTag = null;
-        listItems = [];
-      };
-      const flushQuote = () => {
-        if (!quote.length) return;
-        html += '<blockquote>' + quote.map(inline).join('<br>') + '</blockquote>';
-        quote = [];
-      };
-
-      for (const rawLine of buf) {
-        const line = rawLine.replace(/\s+$/, '');
-        const trimmed = line.trim();
-        if (!trimmed) {
-          flushPara();
-          flushList();
-          flushQuote();
-          continue;
+    while (i < lines.length) {
+      const line = lines[i];
+      const fence = line.match(FENCE);
+      if (!line.trim()) {
+        i++;
+      } else if (fence) {
+        const body = [];
+        const pad = fence[1].length;
+        for (i++; i < lines.length; i++) {
+          const end = lines[i].trim();
+          if (end.startsWith(fence[2]) && !end.replace(new RegExp(`^\\${fence[2][0]}+`), '')) break;
+          body.push(lines[i].slice(0, pad).trim() ? lines[i] : lines[i].slice(pad));
         }
-        const h = trimmed.match(/^(#{1,6})\s+(.*)$/);
-        const ul = line.match(/^\s*[-*•]\s+(.*)$/);
-        const ol = line.match(/^\s*\d+[.)]\s+(.*)$/);
-        const q = line.match(/^\s*>\s?(.*)$/);
-        if (h) {
-          flushPara();
-          flushList();
-          flushQuote();
-          const lvl = Math.min(4, h[1].length + 1);
-          html += `<h${lvl}>${inline(h[2])}</h${lvl}>`;
-        } else if (ul) {
-          flushPara();
-          flushQuote();
-          if (listTag && listTag !== 'ul') flushList();
-          listTag = 'ul';
-          listItems.push(ul[1]);
-        } else if (ol) {
-          flushPara();
-          flushQuote();
-          if (listTag && listTag !== 'ol') flushList();
-          listTag = 'ol';
-          listItems.push(ol[1]);
-        } else if (q) {
-          flushPara();
-          flushList();
-          quote.push(q[1]);
-        } else {
-          flushList();
-          flushQuote();
-          para.push(trimmed);
+        i++;
+        out.push(code(fence[3].trim(), body.join('\n'), copy || 'Copy'));
+      } else if (/^\s*#{1,6}\s+\S/.test(line)) {
+        const [, marks, title] = line.trim().match(/^(#{1,6})\s+(.*?)\s*#*$/);
+        const level = Math.min(5, marks.length + 1);
+        out.push(`<h${level}>${inline(title)}</h${level}>`);
+        i++;
+      } else if (/^\s*([-*_])(\s*\1){2,}\s*$/.test(line)) {
+        out.push('<hr>');
+        i++;
+      } else if (line.includes('|') && isRule(lines[i + 1])) {
+        const head = cells(line);
+        const rows = [];
+        for (i += 2; i < lines.length && lines[i].includes('|') && lines[i].trim(); i++) rows.push(cells(lines[i]));
+        out.push(
+          `<div class="table"><table><thead><tr>${head.map((c) => `<th>${inline(c)}</th>`).join('')}</tr></thead><tbody>` +
+            rows.map((r) => `<tr>${head.map((_, k) => `<td>${inline(r[k] || '')}</td>`).join('')}</tr>`).join('') +
+            '</tbody></table></div>'
+        );
+      } else if (/^\s*>/.test(line)) {
+        const body = [];
+        for (; i < lines.length && /^\s*>/.test(lines[i]); i++) body.push(lines[i].replace(/^\s*>\s?/, ''));
+        out.push(`<blockquote>${render(body.join('\n'), copy)}</blockquote>`);
+      } else if (ITEM.test(line)) {
+        const body = [];
+        const ordered = /\d/.test(line.match(ITEM)[2]);
+        const base = line.match(ITEM)[1].length;
+        for (; i < lines.length; i++) {
+          const m = lines[i].match(ITEM);
+          if (!lines[i].trim()) {
+            // A blank line stays inside the list only when the list goes on after it
+            const next = lines[i + 1] || '';
+            if (ITEM.test(next) && /\d/.test(next.match(ITEM)[2]) === ordered) continue;
+            break;
+          }
+          if (m ? m[1].length <= base + 1 && /\d/.test(m[2]) !== ordered : FENCE.test(lines[i]) || !/^\s/.test(lines[i])) break;
+          body.push(lines[i]);
         }
+        out.push(list(body));
+      } else {
+        const body = [line.trim()];
+        for (i++; i < lines.length && !special(lines[i], lines[i + 1]); i++) body.push(lines[i].trim());
+        out.push(`<p>${body.map(inline).join('<br>')}</p>`);
       }
-      flushPara();
-      flushList();
-      flushQuote();
-      out.push(html);
-      buf = [];
     }
-
-    for (const line of lines) {
-      if (/^\s*```/.test(line)) {
-        if (!inCode) {
-          flush();
-          inCode = true;
-          codeLang = line.trim().slice(3).trim();
-          codeBuf = [];
-        } else {
-          out.push(codeBlock(codeLang, codeBuf.join('\n'), copyLabel));
-          inCode = false;
-          codeBuf = [];
-        }
-        continue;
-      }
-      if (inCode) codeBuf.push(line);
-      else buf.push(line);
-    }
-    if (inCode) out.push(codeBlock(codeLang, codeBuf.join('\n'), copyLabel));
-    flush();
     return out.join('');
   }
 

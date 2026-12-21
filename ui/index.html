@@ -8,71 +8,45 @@
 </head>
 <body>
 <div id="shell">
-  <!-- Single Compact Top Bar: Brand + Dynamic Limit Radar + Engine / Theme / Lang / Settings -->
-  <header class="topbar">
-    <div class="brand">
+  <aside class="side" id="side">
+    <div class="side-head">
       <img src="icons/orca-mark.png" alt="" draggable="false">
-      <span class="brand-name" id="brandName">أوركا</span>
-    </div>
-
-    <div class="radar" id="limitRadar" role="region" aria-label="Limits"></div>
-    <button class="icon-btn radar-refresh" id="refreshLimitsBtn" data-act="refresh-limits" type="button">
-      <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round"><path d="M20 11a8 8 0 0 0-14.5-4M4 4v4h4"/><path d="M4 13a8 8 0 0 0 14.5 4M20 20v-4h-4"/></svg>
-    </button>
-
-    <div class="top-controls">
-      <button class="engine-pill" id="engineBtn" data-pop="engine" type="button">
-        <span class="sdot" id="engineDot"></span>
-        <span id="engineLabel">—</span>
-      </button>
+      <strong id="brandName"></strong>
       <button class="icon-btn" id="themeBtn" data-act="toggle-theme" type="button"></button>
-      <button class="icon-btn lang-btn" id="langBtn" data-act="toggle-lang" type="button">EN</button>
-      <button class="icon-btn" id="settingsBtn" data-pop="settings" type="button">
-        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 0 1 0 4h-.09c-.66 0-1.25.4-1.51 1z"/></svg>
-      </button>
+      <button class="icon-btn" id="langBtn" data-act="toggle-lang" type="button"></button>
     </div>
-  </header>
+    <button class="btn new-chat" id="newChatBtn" data-act="new-chat" type="button"></button>
+    <div class="search">
+      <span id="searchIcon"></span>
+      <input id="searchInput" type="search" autocomplete="off" spellcheck="false">
+    </div>
+    <div class="side-filters">
+      <div class="tabs" id="scopeFilters" role="group"></div>
+      <select class="sel plain" id="agentFilter"></select>
+    </div>
+    <nav class="side-list" id="sideList"></nav>
+    <section class="limits" id="limits"></section>
+    <div class="side-foot" id="sideFoot"></div>
+  </aside>
 
-  <!-- Pending Approvals Bar (auto-hidden when empty) -->
-  <div id="approvalBar" class="approval-bar hidden"></div>
-
-  <!-- Main Unified Workspace -->
-  <div class="workspace">
-    <aside class="sidebar">
-      <div class="side-top">
-        <div class="search-wrap">
-          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>
-          <input id="searchInput" type="search" autocomplete="off" spellcheck="false">
-        </div>
-        <button class="btn primary icon-sq" id="newChatBtn" data-act="new-chat" type="button">
-          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
-        </button>
-      </div>
-
-      <div class="side-filters">
-        <div class="seg" id="scopeFilters">
-          <button class="seg-btn active" data-scope="all" type="button"></button>
-          <button class="seg-btn" data-scope="live" type="button"></button>
-          <button class="seg-btn" data-scope="rooms" type="button"></button>
-          <button class="seg-btn" data-scope="archive" type="button"></button>
-        </div>
-        <select class="agent-filter" id="agentFilter"></select>
-      </div>
-
-      <div class="side-list" id="sideList"></div>
-    </aside>
-
-    <main class="canvas" id="chatCanvas"></main>
+  <div class="main">
+    <div id="approvalBar" class="approval-bar"></div>
+    <main class="canvas" id="canvas"></main>
   </div>
 </div>
 
-<!-- Floating Minimal Popover & Modal Container -->
-<div id="popoverBackdrop" class="popover-backdrop hidden"></div>
-<div id="popover" class="popover hidden"></div>
+<div id="popBack" class="pop-back" hidden></div>
+<div id="popover" class="popover" role="dialog" hidden></div>
 <div id="toasts" aria-live="polite"></div>
 
 <script src="i18n.js"></script>
 <script src="markdown.js"></script>
-<script src="app.js"></script>
+<script src="js/core.js"></script>
+<script src="js/side.js"></script>
+<script src="js/home.js"></script>
+<script src="js/chat.js"></script>
+<script src="js/popovers.js"></script>
+<script src="js/voice.js"></script>
+<script src="js/main.js"></script>
 </body>
 </html>

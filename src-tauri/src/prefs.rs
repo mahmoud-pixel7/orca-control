@@ -66,37 +66,36 @@ fn prefs_file() -> PathBuf {
 }
 
 fn store() -> &'static RwLock<UserPrefs> {
-    PREFS_STATE.get_or_init(|| {
-        let loaded = std::fs::read_to_string(prefs_file())
-            .ok()
-            .and_then(|s| serde_json::from_str::<UserPrefs>(&s).ok())
-            .unwrap_or_default();
-        RwLock::new(loaded)
-    })
+    PREFS_STATE.get_or_init(|| RwLock::new(crate::storage::load_json(&prefs_file()).unwrap_or_default()))
 }
 
 pub fn get_prefs() -> UserPrefs {
     store().read().clone()
 }
 
+fn save_locked(prefs: &UserPrefs) -> Result<(), String> {
+    let body = serde_json::to_string_pretty(prefs).map_err(|e| e.to_string())?;
+    crate::storage::atomic_write(&prefs_file(), &body)
+}
+
+/// Saves what the settings screen owns. The workspace history is kept by the backend, so an older
+/// copy held by the page never overwrites it.
 pub fn save_prefs(next: UserPrefs) -> Result<UserPrefs, String> {
     let mut cleaned = next;
     if cleaned.theme != "light" && cleaned.theme != "dark" {
-        cleaned.theme = "dark".to_string();
+        cleaned.theme = default_theme();
     }
     if cleaned.lang != "ar" && cleaned.lang != "en" {
-        cleaned.lang = "ar".to_string();
+        cleaned.lang = default_lang();
     }
     if cleaned.orca_preferred_mode != "headless" && cleaned.orca_preferred_mode != "desktop" {
-        cleaned.orca_preferred_mode = "headless".to_string();
+        cleaned.orca_preferred_mode = default_orca_mode();
     }
-    cleaned.recent_workspaces.truncate(8);
-    {
-        let mut guard = store().write();
-        *guard = cleaned.clone();
-    }
-    let body = serde_json::to_string_pretty(&cleaned).map_err(|e| e.to_string())?;
-    std::fs::write(prefs_file(), body).map_err(|e| e.to_string())?;
+    let mut guard = store().write();
+    cleaned.recent_workspaces = guard.recent_workspaces.clone();
+    cleaned.last_workspace = guard.last_workspace.clone();
+    *guard = cleaned.clone();
+    save_locked(&cleaned)?;
     Ok(cleaned)
 }
 
@@ -105,12 +104,10 @@ pub fn remember_workspace(workspace: &str) {
     if trimmed.is_empty() {
         return;
     }
-    let mut prefs = get_prefs();
-    prefs.last_workspace = Some(trimmed.to_string());
-    prefs
-        .recent_workspaces
-        .retain(|w| !w.eq_ignore_ascii_case(trimmed));
-    prefs.recent_workspaces.insert(0, trimmed.to_string());
-    prefs.recent_workspaces.truncate(8);
-    let _ = save_prefs(prefs);
+    let mut guard = store().write();
+    guard.last_workspace = Some(trimmed.to_string());
+    guard.recent_workspaces.retain(|w| !w.eq_ignore_ascii_case(trimmed));
+    guard.recent_workspaces.insert(0, trimmed.to_string());
+    guard.recent_workspaces.truncate(8);
+    let _ = save_locked(&guard);
 }

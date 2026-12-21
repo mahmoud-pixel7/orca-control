@@ -18,27 +18,36 @@
 use crate::auto_continue;
 use crate::limits::{agent_display_name, agent_monogram, build_dynamic_limits};
 use crate::orca_control::{get_accounts, get_installed_agents};
-use crate::orca_rpc::{self, now_ms, truncate_clean};
+use crate::orca_rpc::{self, clip_middle, now_ms, truncate_clean};
 use crate::paths;
 use crate::prefs;
 use crate::sessions;
+use crate::storage;
+use crate::turns::{self, TurnPhase, TurnReport};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use tauri::{AppHandle, Emitter};
 use tauri_plugin_notification::NotificationExt;
 use uuid::Uuid;
 
 const DEFAULT_MAX_FIX_ROUNDS: u32 = 2;
-const MAX_LIMIT_RECOVERIES: u32 = 4;
+const MAX_LIMIT_RECOVERIES: u32 = 12;
 const SAFETY_BUFFER_MS: i64 = 120_000;
 const FALLBACK_RETRY_MS: i64 = 15 * 60 * 1000;
 const STILL_EXHAUSTED_RETRY_MS: i64 = 3 * 60 * 1000;
-const IDLE_NO_REPLY_TIMEOUT_MS: i64 = 65_000;
+/// A message Orca accepted but shows no trace of after this long is reported as lost
+const LOST_MESSAGE_MS: i64 = 45_000;
+/// Idle members are re-read this often, to pick up replies typed inside Orca itself
+const IDLE_SYNC_MS: i64 = 6_000;
+const PEER_REPLY_CHARS: usize = 8_000;
+const TASK_CHARS: usize = 12_000;
+const PEER_CONTEXT_CHARS: usize = 60_000;
+pub const RATE_LIMIT: &str = "RATE_LIMIT";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -60,9 +69,65 @@ pub struct RoomParticipant {
     #[serde(default)]
     pub last_error: Option<String>,
     #[serde(default)]
-    pub synced_assistant_count: usize,
-    #[serde(default)]
     pub last_seen_room_msg_idx: usize,
+    /// Where it stood before the current turn, restored when that turn never took place
+    #[serde(default)]
+    pub seen_before_turn: usize,
+    /// ID of the message this member is answering; its turn in Orca is followed by this ID
+    #[serde(default)]
+    pub pending_message_id: Option<String>,
+    #[serde(default)]
+    pub turn_state: TurnState,
+    #[serde(default)]
+    pub turn_started_at: i64,
+    #[serde(default)]
+    pub limit_resets_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum TurnState {
+    #[default]
+    Idle,
+    /// Our own thread is still handing the message to Orca
+    Sending,
+    Running,
+    Done,
+    Failed,
+    /// Stopped from Orca, or cut off when Orca closed
+    Interrupted,
+    Limit,
+}
+
+impl RoomParticipant {
+    fn new(agent: String, model: Option<String>, effort: Option<String>, role: &str) -> Self {
+        Self {
+            agent,
+            model: model.filter(|s| !s.trim().is_empty()),
+            effort: effort.filter(|s| !s.trim().is_empty()),
+            role: role.to_string(),
+            orca_session_id: None,
+            active: true,
+            working: false,
+            last_error: None,
+            last_seen_room_msg_idx: 0,
+            seen_before_turn: 0,
+            pending_message_id: None,
+            turn_state: TurnState::Idle,
+            turn_started_at: 0,
+            limit_resets_at: None,
+        }
+    }
+
+    fn settle(&mut self, state: TurnState, error: Option<String>) {
+        self.turn_state = state;
+        self.working = false;
+        self.pending_message_id = None;
+        self.last_error = error;
+        if matches!(state, TurnState::Failed | TurnState::Limit) {
+            self.last_seen_room_msg_idx = self.seen_before_turn;
+        }
+    }
 }
 
 fn default_true() -> bool {
@@ -89,12 +154,32 @@ pub struct RoomMessage {
     pub effort: Option<String>,
     #[serde(default)]
     pub stage: Option<String>,
-    /// Index of this assistant message inside the participant's Orca history, used to stream
-    /// updates in place so partially-streamed replies are NEVER frozen mid-sentence.
+    /// Orca's own ID for this reply. Streaming updates find their message by it, so a reply is never
+    /// repeated or overwritten however long the chat grows.
     #[serde(default)]
-    pub source_idx: Option<usize>,
+    pub source_item: Option<String>,
     pub text: String,
     pub at: i64,
+}
+
+impl RoomMessage {
+    fn plain(role: &str, text: &str) -> Self {
+        Self {
+            id: Uuid::new_v4().to_string(),
+            role: role.to_string(),
+            agent: None,
+            model: None,
+            effort: None,
+            stage: None,
+            source_item: None,
+            text: text.to_string(),
+            at: now_ms(),
+        }
+    }
+
+    fn user(text: &str) -> Self {
+        Self::plain("user", text)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -102,6 +187,9 @@ pub struct RoomMessage {
 pub struct QueuedRoomMessage {
     pub id: String,
     pub text: String,
+    /// Members the message was addressed to (`@name`); everyone when empty
+    #[serde(default)]
+    pub targets: Vec<String>,
     pub at: i64,
 }
 
@@ -110,7 +198,8 @@ pub struct QueuedRoomMessage {
 pub struct TeamWorkflow {
     pub run_id: String,
     pub user_task: String,
-    /// "discussing" | "awaiting_user" | "executing" | "reviewing" | "fixing" | "waiting_reset" | "done" | "cancelled"
+    /// "discussing" | "awaiting_user" | "executing" | "reviewing" | "fixing" | "waiting_reset"
+    /// | "done" | "cancelled" | "failed" | "interrupted" | "unreviewed" | "unresolved"
     pub stage: String,
     #[serde(default)]
     pub round_num: u32,
@@ -129,9 +218,9 @@ pub struct TeamWorkflow {
     /// All agents currently expected to complete in THIS synchronized round (parallel!)
     #[serde(default)]
     pub waiting_agents: Vec<String>,
-    /// Per-agent `synced_assistant_count` snapshot taken immediately before this round started
+    /// Reviewers that never delivered a clear verdict in the current review cycle
     #[serde(default)]
-    pub baselines: HashMap<String, usize>,
+    pub missing_reviews: Vec<String>,
     /// Message index in `room.messages` where the current round started
     #[serde(default)]
     pub round_start_msg_idx: usize,
@@ -172,6 +261,25 @@ impl TeamWorkflow {
     pub fn is_waiting_reset(&self) -> bool {
         self.stage == "waiting_reset"
     }
+
+    pub fn is_busy(&self) -> bool {
+        self.is_running() || self.is_waiting_reset()
+    }
+
+    /// Stopped before the work was finished and approved
+    pub fn needs_attention(&self) -> bool {
+        matches!(self.stage.as_str(), "failed" | "interrupted" | "unreviewed" | "unresolved")
+    }
+
+    fn halt(&mut self, stage: &str) {
+        if matches!(self.stage.as_str(), "executing" | "fixing" | "reviewing") {
+            self.resume_stage = Some(self.stage.clone());
+        }
+        self.stage = stage.to_string();
+        self.waiting_agents.clear();
+        self.resume_at = None;
+        self.resume_agent = None;
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -193,6 +301,9 @@ pub struct Room {
     /// Ordered list of deputy agent IDs after Lead #1.
     #[serde(default)]
     pub leader_chain: Vec<String>,
+    /// The single chat this room grew out of, if any. It belongs to the user, not to the room.
+    #[serde(default)]
+    pub promoted_session: Option<String>,
     pub created_at: i64,
     pub updated_at: i64,
     pub participants: Vec<RoomParticipant>,
@@ -216,14 +327,20 @@ pub struct ParticipantSpec {
 }
 
 static ROOMS_LOCK: OnceLock<Mutex<Vec<Room>>> = OnceLock::new();
-static SYNC_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
 fn rooms_file() -> PathBuf {
     paths::app_data_dir().join("rooms.json")
 }
 
-fn sync_guard() -> &'static Mutex<()> {
-    SYNC_LOCK.get_or_init(|| Mutex::new(()))
+/// One sync at a time per room; rooms never wait for each other.
+fn sync_lock(room_id: &str) -> Arc<Mutex<()>> {
+    static LOCKS: OnceLock<Mutex<HashMap<String, Arc<Mutex<()>>>>> = OnceLock::new();
+    LOCKS
+        .get_or_init(Default::default)
+        .lock()
+        .entry(room_id.to_string())
+        .or_default()
+        .clone()
 }
 
 fn ensure_single_lead(participants: &mut [RoomParticipant]) {
@@ -245,41 +362,68 @@ fn ensure_single_lead(participants: &mut [RoomParticipant]) {
 
 fn store() -> &'static Mutex<Vec<Room>> {
     ROOMS_LOCK.get_or_init(|| {
-        let mut loaded = std::fs::read_to_string(rooms_file())
-            .ok()
-            .and_then(|s| serde_json::from_str::<Vec<Room>>(&s).ok())
-            .unwrap_or_default();
-        for r in &mut loaded {
-            ensure_single_lead(&mut r.participants);
-            // Backfill source_idx for legacy persisted messages so streaming updates match cleanly
-            let mut per_agent_cnt: HashMap<String, usize> = HashMap::new();
-            for m in &mut r.messages {
-                if m.role == "assistant" {
-                    if let Some(ref ag) = m.agent {
-                        let c = per_agent_cnt.entry(ag.clone()).or_insert(0);
-                        if m.source_idx.is_none() {
-                            m.source_idx = Some(*c);
-                        }
-                        *c += 1;
-                    }
-                }
-            }
-        }
+        let mut loaded: Vec<Room> = storage::load_json(&rooms_file()).unwrap_or_default();
+        recover_after_restart(&mut loaded);
         Mutex::new(loaded)
     })
 }
 
+/// The app may have closed mid-turn. Turns Orca already accepted are followed again; a hand-over that
+/// never finished is reported instead of leaving the room busy forever.
+fn recover_after_restart(rooms: &mut [Room]) {
+    let now = now_ms();
+    for r in rooms {
+        ensure_single_lead(&mut r.participants);
+        for p in &mut r.participants {
+            let was_working = p.working || matches!(p.turn_state, TurnState::Sending | TurnState::Running);
+            if !was_working {
+                continue;
+            }
+            if p.orca_session_id.is_some() && p.pending_message_id.is_some() {
+                p.turn_state = TurnState::Running;
+                p.working = true;
+                p.turn_started_at = now;
+            } else {
+                p.settle(TurnState::Interrupted, None);
+            }
+        }
+    }
+}
+
 fn persist(rooms: &[Room]) {
-    if let Ok(body) = serde_json::to_string_pretty(rooms) {
-        let _ = std::fs::write(rooms_file(), body);
+    if let Ok(body) = serde_json::to_string(rooms) {
+        if let Err(e) = storage::atomic_write(&rooms_file(), &body) {
+            eprintln!("rooms.json could not be saved: {e}");
+        }
+    }
+}
+
+fn hidden_sessions() -> &'static Mutex<HashSet<String>> {
+    static HIDDEN: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    HIDDEN.get_or_init(|| Mutex::new(storage::load_json(&hidden_file()).unwrap_or_default()))
+}
+
+fn hidden_file() -> PathBuf {
+    paths::app_data_dir().join("hidden_sessions.json")
+}
+
+/// Chats left behind by a deleted room or a removed member must not surface in the sidebar.
+fn hide_sessions(ids: &[String]) {
+    if ids.is_empty() {
+        return;
+    }
+    let mut guard = hidden_sessions().lock();
+    guard.extend(ids.iter().cloned());
+    if let Ok(body) = serde_json::to_string(&*guard) {
+        let _ = storage::atomic_write(&hidden_file(), &body);
     }
 }
 
 /// Returns all underlying Orca session IDs currently owned by any Room so `sessions.rs` can hide
 /// them from the top-level sidebar (preventing 4-agent rooms from showing up 5 times!).
 pub fn all_room_orca_session_ids() -> HashSet<String> {
+    let mut ids = hidden_sessions().lock().clone();
     let guard = store().lock();
-    let mut ids = HashSet::new();
     for r in guard.iter() {
         for p in &r.participants {
             if let Some(ref sid) = p.orca_session_id {
@@ -288,6 +432,14 @@ pub fn all_room_orca_session_ids() -> HashSet<String> {
         }
     }
     ids
+}
+
+pub fn room_of_session(session_id: &str) -> Option<String> {
+    store()
+        .lock()
+        .iter()
+        .find(|r| r.participants.iter().any(|p| p.orca_session_id.as_deref() == Some(session_id)))
+        .map(|r| r.id.clone())
 }
 
 /// Returns lowercased room titles + timestamps so archive deduplication can also filter out
@@ -320,6 +472,7 @@ pub fn list_rooms_summary() -> Vec<Value> {
             let wf_running = r.workflow.as_ref().map(|w| w.is_running()).unwrap_or(false);
             let wf_waiting = r.workflow.as_ref().map(|w| w.is_waiting_reset()).unwrap_or(false);
             let working = wf_running || r.participants.iter().any(|p| p.working);
+            let needs_you = r.workflow.as_ref().map(|w| w.needs_attention()).unwrap_or(false);
             let primary_agent = r
                 .participants
                 .iter()
@@ -347,7 +500,7 @@ pub fn list_rooms_summary() -> Vec<Value> {
                 "updatedAt": r.updated_at,
                 "workspace": r.workspace,
                 "workspacePath": r.workspace_path,
-                "state": if working { "working" } else if wf_waiting { "waiting_reset" } else { "done" },
+                "state": if working { "working" } else if wf_waiting { "waiting_reset" } else if needs_you { "error" } else { "done" },
             })
         })
         .collect();
@@ -406,65 +559,119 @@ pub fn create_room(
         {
             continue;
         }
-        let role = match spec.role.as_deref() {
-            Some("lead") => "lead".to_string(),
-            _ => "advisor".to_string(),
-        };
-        room_parts.push(RoomParticipant {
-            agent: spec.agent,
-            model: spec.model.filter(|s| !s.trim().is_empty()),
-            effort: spec.effort.filter(|s| !s.trim().is_empty()),
-            role,
-            orca_session_id: None,
-            active: true,
-            working: false,
-            last_error: None,
-            synced_assistant_count: 0,
-            last_seen_room_msg_idx: 0,
-        });
+        let role = if spec.role.as_deref() == Some("lead") { "lead" } else { "advisor" };
+        room_parts.push(RoomParticipant::new(spec.agent, spec.model, spec.effort, role));
     }
     ensure_single_lead(&mut room_parts);
 
-    let room = Room {
+    let mut room = Room {
         id: room_id.clone(),
         title: truncate_clean(&prompt_clean, 90),
         workspace: ws_label,
         workspace_path: ws_full,
-        mode: room_mode.clone(),
+        mode: room_mode,
         auto_execute: auto_execute.unwrap_or(false),
         chain_enabled: false,
         leader_chain: Vec::new(),
+        promoted_session: None,
         created_at: now,
         updated_at: now,
         participants: room_parts,
-        messages: vec![RoomMessage {
-            id: Uuid::new_v4().to_string(),
-            role: "user".into(),
-            agent: None,
-            model: None,
-            effort: None,
-            stage: None,
-            source_idx: None,
-            text: prompt_clean.clone(),
-            at: now,
-        }],
+        messages: Vec::new(),
         queued_messages: Vec::new(),
         workflow: None,
     };
 
+    let targets = mentioned_agents(&prompt_clean, &room.participants);
+    let sends = open_user_turn(&mut room, &prompt_clean, &targets);
     {
         let mut guard = store().lock();
         guard.insert(0, room);
         persist(&guard);
     }
+    send_all(&room_id, sends);
 
-    if room_mode == "team" {
-        start_discussion_round(&room_id, &prompt_clean, false);
-    } else {
-        dispatch_direct_turn(&room_id, &prompt_clean, None);
-    }
 
     Ok(json!({ "ok": true, "id": room_id }))
+}
+
+/// Where notifications and live refreshes go. The app in production, a recorder in tests.
+pub trait Host {
+    fn room_changed(&self, room_id: &str);
+    fn notify(&self, ar_title: &str, en_title: &str, ar_body: &str, en_body: &str);
+}
+
+impl Host for AppHandle {
+    fn room_changed(&self, room_id: &str) {
+        let _ = self.emit("room-updated", json!({ "roomId": room_id }));
+    }
+
+    fn notify(&self, ar_title: &str, en_title: &str, ar_body: &str, en_body: &str) {
+        let p = prefs::get_prefs();
+        if !p.notifications {
+            return;
+        }
+        let (title, body) = if p.lang == "ar" { (ar_title, ar_body) } else { (en_title, en_body) };
+        let _ = self.notification().builder().title(title).body(body).show();
+    }
+}
+
+fn find_room<'a>(rooms: &'a mut [Room], room_id: &str) -> Result<&'a mut Room, String> {
+    rooms
+        .iter_mut()
+        .find(|r| r.id == room_id)
+        .ok_or_else(|| "Room not found".to_string())
+}
+
+fn room_is_busy(room: &Room) -> bool {
+    room.workflow.as_ref().map_or(false, |w| w.is_busy()) || room.participants.iter().any(|p| p.working)
+}
+
+/// Members named with `@` in the text. The longest name wins, so `@opencode2` is never read as
+/// `@opencode`, and a name must end where the word ends.
+fn mentioned_agents(text: &str, participants: &[RoomParticipant]) -> Vec<String> {
+    let low = text.to_lowercase();
+    let mut tags: Vec<(String, &str)> = participants
+        .iter()
+        .flat_map(|p| {
+            [p.agent.to_lowercase(), agent_display_name(&p.agent).to_lowercase()]
+                .map(|name| (format!("@{name}"), p.agent.as_str()))
+        })
+        .collect();
+    tags.sort_by_key(|(tag, _)| std::cmp::Reverse(tag.len()));
+
+    let mut found: Vec<(usize, &str)> = Vec::new();
+    let mut from = 0;
+    while let Some(offset) = low[from..].find('@') {
+        let at = from + offset;
+        let rest = &low[at..];
+        let hit = tags.iter().find(|(tag, _)| {
+            rest.strip_prefix(tag.as_str())
+                .map_or(false, |after| !after.starts_with(|c: char| c.is_alphanumeric() || c == '_'))
+        });
+        if let Some((_, agent)) = hit {
+            if !found.iter().any(|(_, a)| a == agent) {
+                found.push((at, agent));
+            }
+        }
+        from = at + 1;
+    }
+    found.into_iter().map(|(_, a)| a.to_string()).collect()
+}
+
+/// Changes a room under its lock, saves it, then sends whatever the change opened.
+fn act<F>(room_id: &str, change: F) -> Result<(), String>
+where
+    F: FnOnce(&mut Room) -> Result<Vec<Outgoing>, String>,
+{
+    let sends = {
+        let mut guard = store().lock();
+        let sends = change(find_room(&mut guard, room_id)?)?;
+        persist(&guard);
+        sends
+    };
+    send_all(room_id, sends);
+    Ok(())
 }
 
 pub fn send_room_message(
@@ -476,158 +683,106 @@ pub fn send_room_message(
     if text_clean.is_empty() {
         return Err("EMPTY_PROMPT".to_string());
     }
-    let now = now_ms();
+    let mut queued = false;
+    act(room_id, |room| {
+        let mut targets = target_agents
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| mentioned_agents(&text_clean, &room.participants));
+        targets.retain(|a| room.participants.iter().any(|p| &p.agent == a));
 
-    enum DispatchAction {
-        Queued,
-        TeamDiscuss,
-        Direct(Option<Vec<String>>),
-    }
-
-    let action = {
-        let mut guard = store().lock();
-        let room = guard
-            .iter_mut()
-            .find(|r| r.id == room_id)
-            .ok_or_else(|| "Room not found".to_string())?;
-
-        let busy = room
-            .workflow
-            .as_ref()
-            .map(|w| w.is_running() || w.is_waiting_reset())
-            .unwrap_or(false)
-            || room.participants.iter().any(|p| p.working);
-
-        if busy && target_agents.is_none() {
+        // A running team round is never broken into; the message waits its turn
+        if room_is_busy(room) {
+            queued = true;
             room.queued_messages.push(QueuedRoomMessage {
                 id: Uuid::new_v4().to_string(),
-                text: text_clean.clone(),
-                at: now,
+                text: text_clean,
+                targets,
+                at: now_ms(),
             });
-            persist(&guard);
-            DispatchAction::Queued
-        } else {
-            let explicit = target_agents.filter(|v| !v.is_empty()).or_else(|| {
-                let low = text_clean.to_ascii_lowercase();
-                let mut mentioned = Vec::new();
-                for p in &room.participants {
-                    let tag1 = format!("@{}", p.agent.to_ascii_lowercase());
-                    let tag2 = format!("@{}", agent_display_name(&p.agent).to_ascii_lowercase());
-                    if low.contains(&tag1) || low.contains(&tag2) {
-                        mentioned.push(p.agent.clone());
-                    }
-                }
-                if mentioned.is_empty() {
-                    None
-                } else {
-                    Some(mentioned)
-                }
-            });
-
-            room.messages.push(RoomMessage {
-                id: Uuid::new_v4().to_string(),
-                role: "user".into(),
-                agent: None,
-                model: None,
-                effort: None,
-                stage: None,
-                source_idx: None,
-                text: text_clean.clone(),
-                at: now,
-            });
-            room.updated_at = now;
-
-            if room.mode == "team" && explicit.is_none() {
-                persist(&guard);
-                DispatchAction::TeamDiscuss
-            } else {
-                if let Some(ref mut wf) = room.workflow {
-                    if wf.is_running() || wf.is_waiting_reset() {
-                        wf.stage = "cancelled".to_string();
-                        wf.waiting_agents.clear();
-                        wf.resume_at = None;
-                        wf.resume_agent = None;
-                        wf.resume_stage = None;
-                    }
-                }
-                persist(&guard);
-                DispatchAction::Direct(explicit)
-            }
+            return Ok(Vec::new());
         }
-    };
+        Ok(open_user_turn(room, &text_clean, &targets))
+    })?;
+    Ok(json!({ "ok": true, "id": room_id, "queued": queued }))
+}
 
-    match action {
-        DispatchAction::Queued => Ok(json!({ "ok": true, "id": room_id, "queued": true })),
-        DispatchAction::TeamDiscuss => {
-            start_discussion_round(room_id, &text_clean, false);
-            Ok(json!({ "ok": true, "id": room_id, "queued": false }))
-        }
-        DispatchAction::Direct(explicit) => {
-            dispatch_direct_turn(room_id, &text_clean, explicit);
-            Ok(json!({ "ok": true, "id": room_id, "queued": false }))
-        }
+/// Adds a user message to the transcript and opens the turn(s) that answer it.
+fn open_user_turn(room: &mut Room, text: &str, targets: &[String]) -> Vec<Outgoing> {
+    room.messages.push(RoomMessage::user(text));
+    room.updated_at = now_ms();
+    if room.mode == "team" && targets.is_empty() {
+        open_discussion(room, text, false)
+    } else {
+        open_direct_turn(room, text, targets)
     }
 }
 
 pub fn cancel_queued_message(room_id: &str, msg_id: &str) -> Result<Value, String> {
     let mut guard = store().lock();
-    let room = guard
-        .iter_mut()
-        .find(|r| r.id == room_id)
-        .ok_or_else(|| "Room not found".to_string())?;
+    let room = find_room(&mut guard, room_id)?;
     room.queued_messages.retain(|q| q.id != msg_id);
     persist(&guard);
+    Ok(json!({ "ok": true }))
+}
+
+/// What the user asked for since the last finished piece of work. The latest message alone is often
+/// just "go ahead", which would tell a reviewer nothing.
+fn current_task(room: &Room) -> String {
+    let start = room
+        .messages
+        .iter()
+        .rposition(|m| matches!(m.stage.as_deref(), Some("approved" | "approved_partial" | "completed")))
+        .map_or(0, |i| i + 1);
+    let asked: Vec<&str> = room.messages[start..]
+        .iter()
+        .filter(|m| m.role == "user")
+        .map(|m| m.text.trim())
+        .collect();
+    if asked.is_empty() {
+        return room.workflow.as_ref().map_or_else(|| room.title.clone(), |w| w.user_task.clone());
+    }
+    clip_middle(&asked.join("\n\n"), TASK_CHARS)
+}
+
+fn act_when_idle<F>(room_id: &str, change: F) -> Result<Value, String>
+where
+    F: FnOnce(&mut Room) -> Result<Vec<Outgoing>, String>,
+{
+    act(room_id, |room| {
+        if room_is_busy(room) {
+            return Err("ROOM_BUSY".to_string());
+        }
+        change(room)
+    })?;
     Ok(json!({ "ok": true }))
 }
 
 /// Triggers another synchronized roundtable discussion round where ALL active agents see EVERY
 /// other agent's complete reply from the round that just finished and respond in parallel.
 pub fn trigger_discuss_round(room_id: &str) -> Result<Value, String> {
-    let task = {
-        let guard = store().lock();
-        let room = guard
-            .iter()
-            .find(|r| r.id == room_id)
-            .ok_or_else(|| "Room not found".to_string())?;
-        if room.workflow.as_ref().map(|w| w.is_running()).unwrap_or(false)
-            || room.participants.iter().any(|p| p.working)
-        {
-            return Err("Room is currently busy".to_string());
-        }
-        room.workflow
-            .as_ref()
-            .map(|w| w.user_task.clone())
-            .filter(|s| !s.is_empty())
-            .or_else(|| {
-                room.messages
-                    .iter()
-                    .rev()
-                    .find(|m| m.role == "user")
-                    .map(|m| m.text.clone())
-            })
-            .unwrap_or_else(|| room.title.clone())
-    };
-    start_discussion_round(room_id, &task, true);
-    Ok(json!({ "ok": true }))
+    act_when_idle(room_id, |room| Ok(open_discussion(room, "", true)))
 }
 
-/// Starts Execution on the Lead ONLY (after discussion), followed automatically by Parallel Review
-/// across all active advisors!
+/// Starts (or picks up again) execution by the Lead alone, followed by the reviews.
 pub fn trigger_execute_lead(room_id: &str) -> Result<Value, String> {
-    {
-        let guard = store().lock();
-        let room = guard
-            .iter()
-            .find(|r| r.id == room_id)
-            .ok_or_else(|| "Room not found".to_string())?;
-        if room.workflow.as_ref().map(|w| w.is_running()).unwrap_or(false)
-            || room.participants.iter().any(|p| p.working)
-        {
-            return Err("Room is currently busy".to_string());
+    act_when_idle(room_id, |room| Ok(open_execution(room)))
+}
+
+/// Runs the review cycle again on the Lead's latest work.
+pub fn trigger_review(room_id: &str) -> Result<Value, String> {
+    act_when_idle(room_id, |room| {
+        unmute_recovered(room);
+        let mut w = room.workflow.clone().ok_or("NOTHING_TO_REVIEW")?;
+        w.run_id = Uuid::new_v4().to_string();
+        w.resume_stage = None;
+        w.fix_round = 0;
+        let sends = begin_review(room, &mut w);
+        if sends.is_empty() {
+            return Err("NO_REVIEWERS".to_string());
         }
-    }
-    start_lead_execution(room_id);
-    Ok(json!({ "ok": true }))
+        room.workflow = Some(w);
+        Ok(sends)
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -646,30 +801,34 @@ fn roster_summary(participants: &[RoomParticipant]) -> String {
         .join(", ")
 }
 
-fn unseen_peer_replies(room: &Room, agent_id: &str, since_idx: usize) -> String {
+/// Everything said in the room since this member last heard from it: the user's messages and the
+/// other members' replies. `current` is the message being delivered now, which is not repeated.
+fn unseen_context(room: &Room, p: &RoomParticipant, current: &str) -> String {
     let mut blocks = Vec::new();
-    for m in room.messages.iter().skip(since_idx) {
-        if m.role == "assistant" {
-            if let Some(ref a) = m.agent {
-                if a != agent_id && !m.text.trim().is_empty() {
-                    blocks.push(format!(
-                        "[{}]:\n{}",
-                        agent_display_name(a),
-                        truncate_clean(&m.text, 2200)
-                    ));
-                }
-            }
+    let mut used = 0;
+    let last_user = room.messages.iter().rposition(|m| m.role == "user");
+    for (idx, m) in room.messages.iter().enumerate().skip(p.last_seen_room_msg_idx).rev() {
+        let speaker = match (m.role.as_str(), m.agent.as_deref()) {
+            ("assistant", Some(a)) if a != p.agent => agent_display_name(a),
+            ("user", _) if !(Some(idx) == last_user && m.text == current) => "User".to_string(),
+            _ => continue,
+        };
+        if m.text.trim().is_empty() {
+            continue;
         }
+        let block = format!("[{speaker}]:\n{}", clip_middle(&m.text, PEER_REPLY_CHARS));
+        used += block.chars().count();
+        if used > PEER_CONTEXT_CHARS && !blocks.is_empty() {
+            blocks.push("[… earlier messages omitted …]".to_string());
+            break;
+        }
+        blocks.push(block);
     }
+    blocks.reverse();
     blocks.join("\n\n")
 }
 
-fn build_roundtable_prompt(
-    room: &Room,
-    p: &RoomParticipant,
-    user_text: &str,
-    peer_reply_round: bool,
-) -> String {
+fn build_roundtable_prompt(room: &Room, p: &RoomParticipant, user_text: &str, peer_reply_round: bool) -> String {
     let roster = roster_summary(&room.participants);
     let my_name = agent_display_name(&p.agent);
     let my_role = if p.role == "lead" {
@@ -677,7 +836,7 @@ fn build_roundtable_prompt(
     } else {
         "Advisor & Reviewer (strictly read-only)"
     };
-    let peer_ctx = unseen_peer_replies(room, &p.agent, p.last_seen_room_msg_idx);
+    let context = unseen_context(room, p, user_text);
 
     let mut out = format!(
         "[Team Room — Synchronized Discussion (READ-ONLY — DO NOT EDIT ANY FILES)]\n\
@@ -686,13 +845,11 @@ Your identity: {my_name} — {my_role}\n\
 All members are replying to this round in parallel, and nobody starts the next round until everyone finishes.\n\
 Do NOT modify, create, or delete any project files during discussion rounds.\n"
     );
-    if !peer_ctx.is_empty() {
-        out.push_str(&format!(
-            "\n[Other members' replies from the previous round]\n{peer_ctx}\n"
-        ));
+    if !context.is_empty() {
+        out.push_str(&format!("\n[Earlier in this room]\n{context}\n"));
     }
     if peer_reply_round {
-        out.push_str("\n[Instruction]\nRespond directly to your teammates' points above, resolve disagreements or refine the plan, and keep your reply concise and concrete.");
+        out.push_str("\n[Instruction]\nRespond directly to your teammates' points above, answer any user message above you have not answered yet, resolve disagreements or refine the plan, and keep your reply concise and concrete.");
     } else {
         out.push_str(&format!("\n[User message]\n{user_text}"));
     }
@@ -700,14 +857,14 @@ Do NOT modify, create, or delete any project files during discussion rounds.\n"
 }
 
 fn build_execute_prompt(room: &Room, lead: &RoomParticipant, task: &str) -> String {
-    let peer_ctx = unseen_peer_replies(room, &lead.agent, lead.last_seen_room_msg_idx);
+    let context = unseen_context(room, lead, task);
     let mut out = String::from(
         "[Team Room — Execution Stage (Lead Only)]\n\
 You are the Lead Engineer and the ONLY member editing files in this workspace.\n\
 Review the team discussion below, make the final decision, implement the complete solution cleanly, verify your work, and summarize clearly what you changed and verified.\n",
     );
-    if !peer_ctx.is_empty() {
-        out.push_str(&format!("\n[Team Discussion & Feedback]\n{peer_ctx}\n"));
+    if !context.is_empty() {
+        out.push_str(&format!("\n[Team Discussion & Feedback]\n{context}\n"));
     }
     out.push_str(&format!("\n[Task]\n{task}"));
     out
@@ -719,208 +876,355 @@ fn build_review_prompt(task: &str, lead_name: &str, summary: &str, round: u32) -
     } else {
         format!("Independent Re-review after Fixes (Round {round})")
     };
+    let summary = if summary.trim().is_empty() {
+        "(The Lead left no summary. Judge the workspace itself.)".to_string()
+    } else {
+        clip_middle(summary, PEER_REPLY_CHARS)
+    };
     format!(
         "[Team Room — {round_tag} (STRICTLY READ-ONLY — DO NOT EDIT ANY FILES)]\n\
 You are performing a completely independent, blind review of {lead_name}'s work. You have not seen any other reviewer's findings, and they will not see yours.\n\
 1. Inspect the actual workspace changes and run your own targeted verification (build, tests, browser or emulator check as appropriate) without modifying any project files.\n\
 2. Check for real bugs, regressions, edge cases, or missed requirements.\n\
-3. End your reply on its own final line with EXACTLY one verdict:\n\
+3. End your reply on its own final line with EXACTLY one verdict, in English:\n\
 VERDICT: APPROVED\n\
 or\n\
 VERDICT: CHANGES_NEEDED\n\n\
 [Task]\n{task}\n\n\
-[Lead's Summary ({lead_name})]\n{}",
-        truncate_clean(summary, 3200)
+[Lead's Summary ({lead_name})]\n{summary}"
     )
+}
+
+fn feedback_block(review_notes: &[(String, String)]) -> String {
+    review_notes
+        .iter()
+        .map(|(a, txt)| format!("[{}]:\n{}", agent_display_name(a), clip_middle(txt, PEER_REPLY_CHARS)))
+        .collect::<Vec<_>>()
+        .join("\n\n")
 }
 
 fn build_fix_prompt(review_notes: &[(String, String)], round: u32, max_rounds: u32) -> String {
-    let notes_block = review_notes
-        .iter()
-        .map(|(a, txt)| format!("[{}]:\n{}", agent_display_name(a), truncate_clean(txt, 2400)))
-        .collect::<Vec<_>>()
-        .join("\n\n");
     format!(
         "[Team Room — Fix Review Feedback ({round}/{max_rounds})]\n\
 Fix the concrete issues raised by the reviewers below, verify your changes, and summarize what you fixed.\n\n\
-[Reviewers' Feedback]\n{notes_block}"
+[Reviewers' Feedback]\n{}",
+        feedback_block(review_notes)
     )
 }
 
-fn build_handoff_execute_prompt(
-    room: &Room,
-    new_lead: &RoomParticipant,
-    prev_lead_name: &str,
-    task: &str,
-    review_notes: &[(String, String)],
-    is_fixing: bool,
-) -> String {
-    let peer_ctx = unseen_peer_replies(room, &new_lead.agent, new_lead.last_seen_room_msg_idx);
-    let mut out = format!(
+fn build_handoff_prompt(room: &Room, new_lead: &RoomParticipant, w: &TeamWorkflow) -> String {
+    let previous = agent_display_name(&w.lead_agent);
+    format!(
         "[Team Room — Leadership Handoff (You are now the Lead)]\n\
-The previous Lead ({prev_lead_name}) reached its usage limit mid-task. Per the team's Chain of Command, leadership has transferred to you and you are now the ONLY member editing files.\n\
-1. Inspect the current workspace files and git status/diff to see exactly what {prev_lead_name} already completed.\n\
-2. Seamlessly continue from where {prev_lead_name} stopped without redoing finished work.\n\
-3. Verify your changes and summarize clearly what was completed and verified.\n"
-    );
-    if is_fixing && !review_notes.is_empty() {
-        let rev = review_notes
-            .iter()
-            .map(|(a, txt)| format!("[{}]:\n{}", agent_display_name(a), truncate_clean(txt, 1800)))
-            .collect::<Vec<_>>()
-            .join("\n\n");
-        out.push_str(&format!("\n[Pending Reviewer Feedback to Address]\n{rev}\n"));
-    }
-    if !peer_ctx.is_empty() {
-        out.push_str(&format!("\n[Recent Team Messages]\n{peer_ctx}\n"));
-    }
-    out.push_str(&format!("\n[Original Task]\n{task}"));
+The previous Lead ({previous}) reached its usage limit mid-task. Per the team's Chain of Command, leadership has transferred to you and you are now the ONLY member editing files.\n\
+1. Inspect the current workspace files and git status/diff to see exactly what {previous} already completed.\n\
+2. Seamlessly continue from where {previous} stopped without redoing finished work.\n\
+3. Verify your changes and summarize clearly what was completed and verified.\n{}",
+        work_so_far(room, new_lead, w)
+    )
+}
+
+fn build_resume_after_reset_prompt(room: &Room, lead: &RoomParticipant, w: &TeamWorkflow) -> String {
+    let mut out = if lead.agent == w.lead_agent {
+        "[Team Room — Resumed After Usage Limit Reset]\n\
+Your usage limit has reset. Inspect the current workspace state and seamlessly continue from where you stopped to finish the remaining implementation and verification.\n"
+            .to_string()
+    } else {
+        format!(
+            "[Team Room — Leadership Returned to You After Limit Reset]\n\
+Your usage limit has reset and leadership has returned to you after {} also hit its limit.\n\
+Inspect the current workspace state (files and changes already made) and seamlessly continue from the latest point to finish the remaining work and verify everything.\n",
+            agent_display_name(&w.lead_agent)
+        )
+    };
+    out.push_str(&work_so_far(room, lead, w));
     out
 }
 
-fn build_resume_after_reset_prompt(same_lead: bool, prev_lead_name: &str, task: &str) -> String {
-    if same_lead {
-        format!(
-            "[Team Room — Resumed After Usage Limit Reset]\n\
-Your usage limit has reset. Inspect the current workspace state and seamlessly continue from where you stopped to finish the remaining implementation and verification.\n\n\
-[Task]\n{task}"
-        )
-    } else {
-        format!(
-            "[Team Room — Leadership Returned to Lead #1 After Limit Reset]\n\
-Your usage limit has reset and leadership has returned to you after {prev_lead_name} also hit its limit.\n\
-Inspect the current workspace state (files and changes already made) and seamlessly continue from the latest point to finish the remaining work and verify everything.\n\n\
-[Task]\n{task}"
-        )
+/// Open review feedback, room messages the lead has not seen, and the task itself.
+fn work_so_far(room: &Room, lead: &RoomParticipant, w: &TeamWorkflow) -> String {
+    let mut out = String::new();
+    if !w.review_notes.is_empty() {
+        out.push_str(&format!("\n[Reviewer Feedback to Address]\n{}\n", feedback_block(&w.review_notes)));
     }
+    let context = unseen_context(room, lead, &w.user_task);
+    if !context.is_empty() {
+        out.push_str(&format!("\n[Recent Team Messages]\n{context}\n"));
+    }
+    out.push_str(&format!("\n[Task]\n{}", w.user_task));
+    out
 }
 
-pub fn review_needs_changes(text: &str) -> bool {
+fn build_continue_prompt(room: &Room, lead: &RoomParticipant, w: &TeamWorkflow) -> String {
+    format!(
+        "[Team Room — Continue Execution (Lead Only)]\n\
+Your previous turn on this task stopped before it finished. You are still the ONLY member editing files.\n\
+Inspect the current workspace state, keep what is already done, finish the remaining work, verify it, and summarize clearly what you changed and verified.\n{}",
+        work_so_far(room, lead, w)
+    )
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Verdict {
+    Approved,
+    ChangesNeeded,
+    /// No verdict was given. Never counted as an approval.
+    Unclear,
+}
+
+pub fn parse_verdict(text: &str) -> Verdict {
     for line in text.lines().rev() {
-        let up = line.trim().to_ascii_uppercase();
-        if up.contains("VERDICT:") || up.starts_with("VERDICT ") {
-            if up.contains("CHANGES_NEEDED") || up.contains("CHANGES NEEDED") || up.contains("REJECT")
-            {
-                return true;
-            }
-            if up.contains("APPROVED") || up.contains("PASS") || up.contains("LGTM") {
-                return false;
-            }
+        let up: String = line
+            .to_uppercase()
+            .chars()
+            .map(|c| if c.is_alphanumeric() { c } else { ' ' })
+            .collect();
+        let words: Vec<&str> = up.split_whitespace().collect();
+        let Some(at) = words.iter().position(|w| *w == "VERDICT") else {
+            continue;
+        };
+        let said = words[at + 1..].join(" ");
+        let changes = ["CHANGES NEEDED", "CHANGE NEEDED", "CHANGES REQUIRED", "REJECT", "NOT APPROVED", "FAIL"]
+            .iter()
+            .any(|p| said.contains(p));
+        let approved = ["APPROVED", "PASS", "LGTM"].iter().any(|p| said.contains(p));
+        match (changes, approved && !said.contains("NOT APPROVED")) {
+            (true, false) => return Verdict::ChangesNeeded,
+            (false, true) => return Verdict::Approved,
+            _ => continue,
         }
     }
-    let low = text.to_ascii_lowercase();
-    if low.contains("verdict: approved")
-        || low.contains("looks good to me")
-        || low.contains("no issues found")
-    {
-        return false;
+    let low = text.to_lowercase();
+    if low.contains("changes_needed") || low.contains("must be fixed") || low.contains("critical bug") {
+        return Verdict::ChangesNeeded;
     }
-    low.contains("changes_needed") || low.contains("must be fixed") || low.contains("critical bug")
+    if low.contains("looks good to me") || low.contains("no issues found") {
+        return Verdict::Approved;
+    }
+    Verdict::Unclear
 }
 
 fn push_stage_message(room: &mut Room, stage: &str, agent: Option<&str>, text: String) {
-    let now = now_ms();
-    room.messages.push(RoomMessage {
-        id: Uuid::new_v4().to_string(),
-        role: "stage".into(),
-        agent: agent.map(|s| s.to_string()),
-        model: None,
-        effort: None,
-        stage: Some(stage.to_string()),
-        source_idx: None,
-        text,
-        at: now,
-    });
-    room.updated_at = now;
+    let mut msg = RoomMessage::plain("stage", &text);
+    msg.stage = Some(stage.to_string());
+    msg.agent = agent.map(|s| s.to_string());
+    room.updated_at = msg.at;
+    room.messages.push(msg);
 }
 
 // ---------------------------------------------------------------------------
-// Synchronized Round Starters
+// Handing Messages to Agents
 // ---------------------------------------------------------------------------
 
-/// Starts a synchronized parallel roundtable across ALL active participants!
-fn start_discussion_round(room_id: &str, user_text: &str, peer_reply_round: bool) {
-    let dispatches: Vec<(String, String, String)> = {
+/// One message on its way to one member. `message_id` ties the member's turn in Orca to this round.
+#[derive(Debug, Clone)]
+struct Outgoing {
+    agent: String,
+    prompt: String,
+    message_id: String,
+}
+
+/// Marks a member as answering `prompt`. Done under the room lock, before anything is sent.
+fn arm(room: &mut Room, agent: &str, prompt: String) -> Option<Outgoing> {
+    let seen = room.messages.len();
+    let p = room.participants.iter_mut().find(|p| p.agent == agent)?;
+    let message_id = orca_rpc::new_operation_id();
+    p.pending_message_id = Some(message_id.clone());
+    p.turn_state = TurnState::Sending;
+    p.turn_started_at = now_ms();
+    p.working = true;
+    p.last_error = None;
+    p.limit_resets_at = None;
+    p.seen_before_turn = p.last_seen_room_msg_idx;
+    p.last_seen_room_msg_idx = seen;
+    Some(Outgoing { agent: agent.to_string(), prompt, message_id })
+}
+
+fn send_all(room_id: &str, sends: Vec<Outgoing>) {
+    for out in sends {
+        let rid = room_id.to_string();
+        std::thread::spawn(move || deliver(&rid, out));
+    }
+}
+
+/// Leaves one visible line in the transcript saying why a member stopped.
+fn note_failure(room: &mut Room, agent: &str, error: &str) {
+    let Some(p) = room.participants.iter().find(|p| p.agent == agent) else {
+        return;
+    };
+    if p.turn_state == TurnState::Limit {
+        let resets = p.limit_resets_at.map(|t| t.to_string()).unwrap_or_default();
+        push_stage_message(room, "limit_hit", Some(agent), resets);
+    } else {
+        push_stage_message(room, "agent_failed", Some(agent), error.to_string());
+    }
+}
+
+/// Hands one message to Orca. If the user pressed Stop (or removed the member) while the hand-over
+/// was under way, whatever it started is stopped again.
+fn deliver(room_id: &str, out: Outgoing) {
+    let still_wanted = |room: &Room| {
+        room.participants
+            .iter()
+            .any(|p| p.agent == out.agent && p.pending_message_id.as_deref() == Some(&out.message_id))
+    };
+    let Some((ws, p)) = store()
+        .lock()
+        .iter()
+        .find(|r| r.id == room_id && still_wanted(r))
+        .and_then(|r| {
+            let p = r.participants.iter().find(|p| p.agent == out.agent)?;
+            Some((r.workspace_path.clone(), p.clone()))
+        })
+    else {
+        return;
+    };
+
+    let result = match &p.orca_session_id {
+        None => sessions::launch_orca_session(
+            &out.agent,
+            Some(&ws),
+            &out.prompt,
+            p.model.as_deref(),
+            p.effort.as_deref(),
+            &out.message_id,
+        ),
+        Some(sid) => sessions::send_orca_message(
+            &format!("orca:{sid}"),
+            &out.prompt,
+            Some(&out.agent),
+            p.model.as_deref(),
+            p.effort.as_deref(),
+            &out.message_id,
+        ),
+    };
+    let sid = result
+        .as_ref()
+        .ok()
+        .and_then(|v| v.get("sessionId").and_then(|s| s.as_str()))
+        .map(|s| s.to_string());
+
+    let wanted = {
         let mut guard = store().lock();
-        let Some(room) = guard.iter_mut().find(|r| r.id == room_id) else {
-            return;
-        };
+        let room = guard.iter_mut().find(|r| r.id == room_id);
+        let wanted = room.as_ref().map_or(false, |r| still_wanted(r));
+        if let Some(room) = room {
+            let has_member = room.participants.iter().any(|x| x.agent == out.agent);
+            if let Some(part) = room.participants.iter_mut().find(|x| x.agent == out.agent) {
+                if part.orca_session_id.is_none() {
+                    part.orca_session_id = sid.clone();
+                }
+                if wanted {
+                    part.turn_started_at = now_ms();
+                    match &result {
+                        Ok(_) => part.turn_state = TurnState::Running,
+                        Err(e) if auto_continue::text_indicates_rate_limit(e) => {
+                            part.limit_resets_at = auto_continue::parse_retry_delay_ms(e).map(|d| now_ms() + d);
+                            part.settle(TurnState::Limit, Some(RATE_LIMIT.to_string()));
+                        }
+                        Err(e) => part.settle(TurnState::Failed, Some(e.clone())),
+                    }
+                }
+            }
+            if wanted {
+                match &result {
+                    Ok(v) => {
+                        let ignored = v.get("warnings").and_then(|w| w.as_array()).map_or(false, |w| !w.is_empty());
+                        if ignored {
+                            push_stage_message(room, "option_ignored", Some(&out.agent), String::new());
+                        }
+                    }
+                    Err(e) => note_failure(room, &out.agent, e),
+                }
+            }
+            if !has_member {
+                hide_sessions(&sid.iter().cloned().collect::<Vec<_>>());
+            }
+            persist(&guard);
+        } else {
+            hide_sessions(&sid.iter().cloned().collect::<Vec<_>>());
+        }
+        wanted
+    };
+    if !wanted {
+        if let Some(sid) = sid {
+            let _ = orca_rpc::stop_session(&sid);
+        }
+    }
+}
+
+/// Members set aside for a usage limit rejoin once their limit has reset.
+fn unmute_recovered(room: &mut Room) {
+    let now = now_ms();
+    for p in &mut room.participants {
+        let limited = !p.active && p.last_error.as_deref() == Some(RATE_LIMIT);
+        if limited && p.limit_resets_at.map_or(false, |t| now >= t) {
+            p.active = true;
+            p.last_error = None;
+            p.limit_resets_at = None;
+        }
+    }
+}
+
+/// Points the workflow at one member and opens the stage in the transcript.
+fn enter_stage(room: &mut Room, w: &mut TeamWorkflow, stage: &str, agent: &str, label: String, prompt: String) -> Option<Outgoing> {
+    let out = arm(room, agent, prompt)?;
+    push_stage_message(room, stage, Some(agent), label);
+    w.stage = stage.to_string();
+    w.waiting_agents = vec![agent.to_string()];
+    w.round_start_msg_idx = room.messages.len();
+    w.step_started_at = now_ms();
+    Some(out)
+}
+
+/// Opens a synchronized round: every active member answers in parallel.
+fn open_discussion(room: &mut Room, user_text: &str, peer_reply_round: bool) -> Vec<Outgoing> {
         ensure_single_lead(&mut room.participants);
+        unmute_recovered(room);
         let lead_agent = room
             .participants
             .iter()
             .find(|p| p.role == "lead")
             .map(|p| p.agent.clone())
-            .unwrap_or_else(|| "codex".into());
-        let active_agents: Vec<String> = room
-            .participants
-            .iter()
-            .filter(|p| p.active)
-            .map(|p| p.agent.clone())
-            .collect();
+            .unwrap_or_default();
+        let active_agents: Vec<String> =
+            room.participants.iter().filter(|p| p.active).map(|p| p.agent.clone()).collect();
         if active_agents.is_empty() {
-            return;
+            push_stage_message(room, "nobody_active", None, String::new());
+            return Vec::new();
         }
-        let advisor_agents: Vec<String> = active_agents
-            .iter()
-            .filter(|a| *a != &lead_agent)
-            .cloned()
-            .collect();
 
         let prev_round = room.workflow.as_ref().map(|w| w.round_num).unwrap_or(0);
         let round_num = if peer_reply_round { prev_round + 1 } else { 1 };
-        let run_id = Uuid::new_v4().to_string();
         let now = now_ms();
+        // Prompts are built from one snapshot so everyone sees the same previous round
+        let snapshot = room.clone();
+        let sends: Vec<Outgoing> = snapshot
+            .participants
+            .iter()
+            .filter(|p| p.active)
+            .filter_map(|p| {
+                let prompt = build_roundtable_prompt(&snapshot, p, user_text, peer_reply_round);
+                arm(room, &p.agent, prompt)
+            })
+            .collect();
+        let label = if round_num > 1 { format!("#{round_num}") } else { String::new() };
+        push_stage_message(room, "discussing", None, label);
 
-        // Build prompts BEFORE mutating last_seen_room_msg_idx so everyone sees previous round's replies!
-        let snapshot_room = room.clone();
-        let mut baselines = HashMap::new();
-        let mut out = Vec::new();
-        for p in &snapshot_room.participants {
-            if !p.active {
-                continue;
-            }
-            baselines.insert(p.agent.clone(), p.synced_assistant_count);
-            let prompt = build_roundtable_prompt(&snapshot_room, p, user_text, peer_reply_round);
-            out.push((p.agent.clone(), prompt, run_id.clone()));
-        }
-
-        let msg_count_now = room.messages.len();
-        push_stage_message(
-            room,
-            "discussing",
-            None,
-            if round_num > 1 {
-                format!("#{round_num}")
-            } else {
-                String::new()
-            },
-        );
-        let round_start_idx = room.messages.len();
-
-        for p in &mut room.participants {
-            if p.active {
-                p.working = true;
-                p.last_error = None;
-                p.last_seen_room_msg_idx = msg_count_now;
-            } else {
-                p.working = false;
-            }
-        }
-
+        let user_task = current_task(room);
         room.workflow = Some(TeamWorkflow {
-            run_id,
-            user_task: user_text.to_string(),
+            run_id: Uuid::new_v4().to_string(),
+            user_task,
             stage: "discussing".to_string(),
             round_num,
             lead_agent: lead_agent.clone(),
-            original_lead: lead_agent,
-            advisor_agents,
+            original_lead: lead_agent.clone(),
+            advisor_agents: active_agents.iter().filter(|a| **a != lead_agent).cloned().collect(),
             review_idx: 0,
             review_notes: Vec::new(),
+            missing_reviews: Vec::new(),
             waiting_agents: active_agents,
-            baselines,
-            round_start_msg_idx: round_start_idx,
+            round_start_msg_idx: room.messages.len(),
             fix_round: 0,
             max_fix_rounds: DEFAULT_MAX_FIX_ROUNDS,
             auto_execute: room.auto_execute,
@@ -932,87 +1236,41 @@ fn start_discussion_round(room_id: &str, user_text: &str, peer_reply_round: bool
             started_at: now,
             step_started_at: now,
         });
-        persist(&guard);
-        out
-    };
-
-    for (agent, prompt, run_id) in dispatches {
-        dispatch_single_participant(room_id, &agent, &prompt, Some(run_id));
-    }
+        sends
 }
 
-/// Starts Execution on the Lead ONLY (sole file writer), then advances automatically to Parallel Review.
-fn start_lead_execution(room_id: &str) {
-    let dispatch = {
-        let mut guard = store().lock();
-        let Some(room) = guard.iter_mut().find(|r| r.id == room_id) else {
-            return;
-        };
+/// Starts execution by the Lead alone. Work that stopped half-way is continued, not started over.
+fn open_execution(room: &mut Room) -> Vec<Outgoing> {
         ensure_single_lead(&mut room.participants);
+        unmute_recovered(room);
         let Some(lead) = room.participants.iter().find(|p| p.role == "lead").cloned() else {
-            return;
+            return Vec::new();
         };
-        let advisors: Vec<String> = room
-            .participants
-            .iter()
-            .filter(|p| p.agent != lead.agent && p.active)
-            .map(|p| p.agent.clone())
-            .collect();
-        let task = room
-            .workflow
-            .as_ref()
-            .map(|w| w.user_task.clone())
-            .filter(|s| !s.is_empty())
-            .or_else(|| {
-                room.messages
-                    .iter()
-                    .rev()
-                    .find(|m| m.role == "user")
-                    .map(|m| m.text.clone())
-            })
-            .unwrap_or_else(|| room.title.clone());
-
-        let snapshot = room.clone();
-        let prompt = build_execute_prompt(&snapshot, &lead, &task);
-        let msg_count_now = room.messages.len();
-        let run_id = Uuid::new_v4().to_string();
+        let task = current_task(room);
         let now = now_ms();
-
-        let mut baselines = HashMap::new();
-        baselines.insert(lead.agent.clone(), lead.synced_assistant_count);
-
-        push_stage_message(
-            room,
-            "executing",
-            Some(&lead.agent),
-            agent_display_name(&lead.agent),
-        );
-        let round_start_idx = room.messages.len();
-
-        for p in &mut room.participants {
-            if p.agent == lead.agent {
-                p.working = true;
-                p.last_error = None;
-                p.last_seen_room_msg_idx = msg_count_now;
-            } else {
-                p.working = false;
-            }
-        }
-
-        room.workflow = Some(TeamWorkflow {
-            run_id: run_id.clone(),
+        let previous = room.workflow.take();
+        let unfinished = previous.as_ref().filter(|w| {
+            matches!(w.stage.as_str(), "failed" | "interrupted" | "cancelled")
+                && matches!(w.resume_stage.as_deref(), Some("executing" | "fixing"))
+        });
+        let prompt = match unfinished {
+            Some(w) => build_continue_prompt(room, &lead, w),
+            None => build_execute_prompt(room, &lead, &task),
+        };
+        let mut w = TeamWorkflow {
+            run_id: Uuid::new_v4().to_string(),
             user_task: task,
             stage: "executing".to_string(),
-            round_num: room.workflow.as_ref().map(|w| w.round_num).unwrap_or(1),
+            round_num: previous.as_ref().map(|w| w.round_num).unwrap_or(1),
             lead_agent: lead.agent.clone(),
             original_lead: lead.agent.clone(),
-            advisor_agents: advisors,
+            advisor_agents: Vec::new(),
             review_idx: 0,
-            review_notes: Vec::new(),
-            waiting_agents: vec![lead.agent.clone()],
-            baselines,
-            round_start_msg_idx: round_start_idx,
-            fix_round: 0,
+            review_notes: unfinished.map(|w| w.review_notes.clone()).unwrap_or_default(),
+            missing_reviews: Vec::new(),
+            waiting_agents: Vec::new(),
+            round_start_msg_idx: 0,
+            fix_round: unfinished.map(|w| w.fix_round).unwrap_or(0),
             max_fix_rounds: DEFAULT_MAX_FIX_ROUNDS,
             auto_execute: room.auto_execute,
             execution_summary: String::new(),
@@ -1022,275 +1280,303 @@ fn start_lead_execution(room_id: &str) {
             resume_stage: None,
             started_at: now,
             step_started_at: now,
-        });
-        persist(&guard);
-        Some((lead.agent, prompt, run_id))
-    };
-
-    if let Some((lead_agent, prompt, run_id)) = dispatch {
-        dispatch_single_participant(room_id, &lead_agent, &prompt, Some(run_id));
-    }
+        };
+        let send = enter_stage(room, &mut w, "executing", &lead.agent, agent_display_name(&lead.agent), prompt);
+        room.workflow = Some(w);
+        send.into_iter().collect()
 }
 
-fn dispatch_direct_turn(room_id: &str, user_text: &str, target_agents: Option<Vec<String>>) {
-    let dispatches: Vec<(String, String)> = {
-        let mut guard = store().lock();
-        let Some(room) = guard.iter_mut().find(|r| r.id == room_id) else {
-            return;
-        };
+/// Opens the review cycle with the first available reviewer. Empty when nobody can review.
+fn begin_review(room: &mut Room, w: &mut TeamWorkflow) -> Vec<Outgoing> {
+    w.advisor_agents = room
+        .participants
+        .iter()
+        .filter(|p| p.agent != w.lead_agent && p.active)
+        .map(|p| p.agent.clone())
+        .collect();
+    w.review_idx = 0;
+    w.review_notes.clear();
+    w.missing_reviews.clear();
+    next_reviewer(room, w).into_iter().collect()
+}
+
+fn next_reviewer(room: &mut Room, w: &mut TeamWorkflow) -> Option<Outgoing> {
+    while let Some(agent) = w.advisor_agents.get(w.review_idx).cloned() {
+        if room.participants.iter().any(|p| p.agent == agent && p.active) {
+            let prompt = build_review_prompt(
+                &w.user_task,
+                &agent_display_name(&w.lead_agent),
+                &w.execution_summary,
+                w.fix_round,
+            );
+            return enter_stage(room, w, "reviewing", &agent, agent_display_name(&agent), prompt);
+        }
+        w.review_idx += 1;
+    }
+    None
+}
+
+fn open_direct_turn(room: &mut Room, user_text: &str, targets: &[String]) -> Vec<Outgoing> {
+        unmute_recovered(room);
         let snapshot = room.clone();
-        let msg_count_now = room.messages.len();
-        let mut out = Vec::new();
-        for p in &mut room.participants {
-            let targeted = match &target_agents {
-                Some(list) => list.iter().any(|a| a == &p.agent),
-                None => p.active,
-            };
-            if !targeted {
-                continue;
-            }
-            let peer_ctx = unseen_peer_replies(&snapshot, &p.agent, p.last_seen_room_msg_idx);
-            let full_prompt = if peer_ctx.is_empty() {
-                user_text.to_string()
-            } else {
-                format!(
-                    "[Shared room context from other agents]\n{peer_ctx}\n\n[User message]\n{user_text}"
-                )
-            };
-            p.working = true;
-            p.last_error = None;
-            p.last_seen_room_msg_idx = msg_count_now;
-            out.push((p.agent.clone(), full_prompt));
+        let sends: Vec<Outgoing> = snapshot
+            .participants
+            .iter()
+            .filter(|p| if targets.is_empty() { p.active } else { targets.contains(&p.agent) })
+            .filter_map(|p| {
+                let context = unseen_context(&snapshot, p, user_text);
+                let prompt = if context.is_empty() {
+                    user_text.to_string()
+                } else {
+                    format!("[Shared room context from other agents]\n{context}\n\n[User message]\n{user_text}")
+                };
+                arm(room, &p.agent, prompt)
+            })
+            .collect();
+        if sends.is_empty() {
+            push_stage_message(room, "nobody_active", None, String::new());
         }
-        persist(&guard);
-        out
-    };
-
-    for (agent, prompt) in dispatches {
-        dispatch_single_participant(room_id, &agent, &prompt, None);
-    }
-}
-
-fn dispatch_single_participant(
-    room_id: &str,
-    agent_id: &str,
-    prompt_text: &str,
-    expected_run_id: Option<String>,
-) {
-    let info = {
-        let guard = store().lock();
-        let Some(room) = guard.iter().find(|r| r.id == room_id) else {
-            return;
-        };
-        let Some(p) = room.participants.iter().find(|x| x.agent == agent_id) else {
-            return;
-        };
-        (
-            room.workspace_path.clone(),
-            p.model.clone(),
-            p.effort.clone(),
-            p.orca_session_id.clone(),
-        )
-    };
-
-    let (ws, model, effort, existing_sid) = info;
-    let rid = room_id.to_string();
-    let agent = agent_id.to_string();
-    let prompt = prompt_text.to_string();
-
-    std::thread::spawn(move || {
-        let outcome = match existing_sid {
-            None => sessions::launch_orca_session(
-                &agent,
-                Some(&ws),
-                &prompt,
-                model.as_deref(),
-                effort.as_deref(),
-            )
-            .map(|v| {
-                v.get("sessionId")
-                    .and_then(|s| s.as_str())
-                    .map(|s| s.to_string())
-            }),
-            Some(sid) => sessions::send_orca_message(
-                &format!("orca:{sid}"),
-                &prompt,
-                Some(&agent),
-                model.as_deref(),
-                effort.as_deref(),
-            )
-            .map(|_| Some(sid)),
-        };
-
-        let mut guard = store().lock();
-        if let Some(r) = guard.iter_mut().find(|r| r.id == rid) {
-            if let Some(part) = r.participants.iter_mut().find(|x| x.agent == agent) {
-                match outcome {
-                    Ok(Some(sid)) => {
-                        part.orca_session_id = Some(sid);
-                        part.last_error = None;
-                    }
-                    Ok(None) => {
-                        part.working = false;
-                        part.last_error = Some("No session ID returned".into());
-                    }
-                    Err(e) => {
-                        part.working = false;
-                        part.last_error = Some(e.clone());
-                        r.messages.push(RoomMessage {
-                            id: Uuid::new_v4().to_string(),
-                            role: "note".into(),
-                            agent: Some(agent.clone()),
-                            model: part.model.clone(),
-                            effort: part.effort.clone(),
-                            stage: None,
-                            source_idx: None,
-                            text: format!("{}: {e}", agent_display_name(&agent)),
-                            at: now_ms(),
-                        });
-                    }
-                }
-            }
-            let _ = expected_run_id;
-            persist(&guard);
-        }
-    });
+        sends
 }
 
 // ---------------------------------------------------------------------------
-// Live In-Place Streaming Sync (ZERO Cut-Off Replies!)
+// Live Sync with Orca
 // ---------------------------------------------------------------------------
 
-/// Merges live assistant messages for `agent` into `room.messages` IN PLACE by `source_idx`,
-/// updating any streaming reply live as it grows until Orca finishes the turn!
-fn apply_live_assistant_messages(
-    room: &mut Room,
-    agent: &str,
-    assistant_msgs: &[(String, i64)],
-    working: bool,
-) -> bool {
-    let mut changed = false;
-    let Some(part_idx) = room.participants.iter().position(|x| x.agent == agent) else {
+#[derive(Debug, Clone)]
+struct AssistantItem {
+    id: String,
+    text: String,
+    at: i64,
+}
+
+/// Merges replies into the transcript by Orca's item ID: a growing reply is updated in place, a new
+/// one is appended once, and nothing is ever matched by position.
+fn apply_replies(room: &mut Room, agent: &str, replies: &[AssistantItem]) -> bool {
+    let Some(p) = room.participants.iter().find(|x| x.agent == agent) else {
         return false;
     };
-    let model = room.participants[part_idx].model.clone();
-    let effort = room.participants[part_idx].effort.clone();
-    let prev_synced = room.participants[part_idx].synced_assistant_count;
-
-    // 1. Update any existing messages in place AND append any newly arrived messages
-    for (idx, (txt, at)) in assistant_msgs.iter().enumerate() {
-        if let Some(existing) = room.messages.iter_mut().find(|m| {
-            m.role == "assistant"
-                && m.agent.as_deref() == Some(agent)
-                && m.source_idx == Some(idx)
-        }) {
-            if !txt.is_empty() && existing.text != *txt {
-                existing.text = txt.clone();
-                existing.at = existing.at.max(*at);
-                room.updated_at = room.updated_at.max(*at);
+    let (model, effort) = (p.model.clone(), p.effort.clone());
+    // Replies older than the room, or than transcripts saved before IDs were kept, are already shown
+    let floor = room
+        .messages
+        .iter()
+        .filter(|m| m.role == "assistant" && m.agent.as_deref() == Some(agent) && m.source_item.is_none())
+        .map(|m| m.at)
+        .max()
+        .unwrap_or(0)
+        .max(room.created_at);
+    let mut changed = false;
+    for reply in replies {
+        let own = |m: &RoomMessage| m.role == "assistant" && m.agent.as_deref() == Some(agent);
+        if let Some(m) = room
+            .messages
+            .iter_mut()
+            .rev()
+            .find(|m| own(m) && m.source_item.as_deref() == Some(&reply.id))
+        {
+            if m.text != reply.text {
+                m.text = reply.text.clone();
+                room.updated_at = room.updated_at.max(now_ms());
                 changed = true;
             }
-        } else if idx >= prev_synced {
-            room.messages.push(RoomMessage {
-                id: Uuid::new_v4().to_string(),
-                role: "assistant".into(),
-                agent: Some(agent.to_string()),
-                model: model.clone(),
-                effort: effort.clone(),
-                stage: None,
-                source_idx: Some(idx),
-                text: txt.clone(),
-                at: *at,
-            });
-            room.updated_at = room.updated_at.max(*at);
-            changed = true;
+            continue;
         }
-    }
-
-    let part = &mut room.participants[part_idx];
-    if assistant_msgs.len() > part.synced_assistant_count {
-        part.synced_assistant_count = assistant_msgs.len();
+        if let Some(m) = room
+            .messages
+            .iter_mut()
+            .find(|m| own(m) && m.source_item.is_none() && m.text == reply.text)
+        {
+            m.source_item = Some(reply.id.clone());
+            changed = true;
+            continue;
+        }
+        if reply.at <= floor {
+            continue;
+        }
+        let mut msg = RoomMessage::plain("assistant", &reply.text);
+        msg.agent = Some(agent.to_string());
+        msg.model = model.clone();
+        msg.effort = effort.clone();
+        msg.source_item = Some(reply.id.clone());
+        msg.at = reply.at;
+        room.updated_at = room.updated_at.max(reply.at);
+        room.messages.push(msg);
         changed = true;
-    }
-    if part.working != working {
-        // Keep `working = true` briefly right after dispatch until Orca acknowledges or reply arrives
-        if working || assistant_msgs.len() > prev_synced || (now_ms() - room.updated_at > 12_000) {
-            part.working = working;
-            changed = true;
-        }
     }
     changed
 }
 
-#[derive(Debug, Clone, Default)]
-struct ParticipantSyncMeta {
-    turn_failed: bool,
-    has_error_note: bool,
-    limit_text_hit: bool,
-    parsed_delay_ms: Option<i64>,
+/// Moves a member's turn forward from what Orca reports. Returns whether it just settled.
+fn apply_turn(room: &mut Room, agent: &str, message_id: &str, report: &TurnReport, chat_busy: bool) -> bool {
+    let now = now_ms();
+    let Some(p) = room.participants.iter_mut().find(|x| x.agent == agent) else {
+        return false;
+    };
+    // Stopped, re-sent or still being handed over: this report is about something else
+    if p.pending_message_id.as_deref() != Some(message_id) || p.turn_state == TurnState::Sending {
+        return false;
+    }
+    let mut failure = None;
+    match report.phase {
+        TurnPhase::Pending | TurnPhase::Queued | TurnPhase::Running => return false,
+        TurnPhase::Unknown => {
+            if chat_busy || now - p.turn_started_at < LOST_MESSAGE_MS {
+                return false;
+            }
+            p.settle(TurnState::Failed, Some("MESSAGE_LOST".to_string()));
+            failure = Some("MESSAGE_LOST".to_string());
+        }
+        TurnPhase::Done => p.settle(TurnState::Done, None),
+        TurnPhase::Cancelled => p.settle(TurnState::Interrupted, None),
+        TurnPhase::Failed => match &report.limit {
+            Some(limit) => {
+                p.limit_resets_at = limit.resets_at;
+                p.settle(TurnState::Limit, Some(RATE_LIMIT.to_string()));
+                failure = Some(RATE_LIMIT.to_string());
+            }
+            None => {
+                let why = report.error.clone().unwrap_or_else(|| "TURN_FAILED".to_string());
+                p.settle(TurnState::Failed, Some(why.clone()));
+                failure = Some(why);
+            }
+        },
+    }
+    if let Some(why) = failure {
+        note_failure(room, agent, &why);
+    }
+    true
 }
 
-fn inspect_page_for_limit(page: &Value, items: &[Value]) -> ParticipantSyncMeta {
-    let mut meta = ParticipantSyncMeta::default();
-    if page.get("working").and_then(|v| v.as_bool()).unwrap_or(false) {
-        return meta;
-    }
-    let latest = page.get("latestTurn").unwrap_or(&Value::Null);
-    let turn_state = latest.get("state").and_then(|v| v.as_str()).unwrap_or("");
-    meta.turn_failed = turn_state == "failed" || turn_state == "error";
+fn last_idle_sync() -> &'static Mutex<HashMap<String, i64>> {
+    static AT: OnceLock<Mutex<HashMap<String, i64>>> = OnceLock::new();
+    AT.get_or_init(Default::default)
+}
 
-    let mut texts: Vec<String> = Vec::new();
-    for key in ["error", "errorMessage", "message", "reason", "stopReason"] {
-        if let Some(s) = latest.get(key).and_then(|v| v.as_str()) {
-            if !s.trim().is_empty() {
-                texts.push(s.to_string());
+struct RoomSync {
+    room: Room,
+    prompts: Vec<Value>,
+    activity: HashMap<String, Value>,
+    offline: bool,
+}
+
+fn sync_room_sessions(room_id: &str) -> Result<RoomSync, String> {
+    let lock = sync_lock(room_id);
+    let _sync = lock.lock();
+    let snapshot = find_room(&mut store().lock(), room_id)?.clone();
+
+    let now = now_ms();
+    let mut reads = Vec::new();
+    for p in &snapshot.participants {
+        let Some(sid) = p.orca_session_id.clone() else { continue };
+        if !p.working {
+            let mut seen = last_idle_sync().lock();
+            if seen.get(&sid).map_or(false, |at| now - at < IDLE_SYNC_MS) {
+                continue;
             }
+            seen.insert(sid.clone(), now);
         }
+        let agent = p.agent.clone();
+        let pending = p.pending_message_id.clone();
+        reads.push(std::thread::spawn(move || {
+            let start = pending.as_ref().map(|id| format!("orca:{id}"));
+            let page = orca_rpc::history_back_to(&sid, if start.is_some() { 10 } else { 1 }, 5_000, |items| {
+                start.as_deref().map_or(true, |id| {
+                    items.iter().any(|it| it.get("itemId").and_then(|v| v.as_str()) == Some(id))
+                })
+            });
+            (agent, sid, pending, page)
+        }));
     }
-    if let Some(err_obj) = latest.get("error").and_then(|v| v.as_object()) {
-        for key in ["message", "text", "code", "reason"] {
-            if let Some(s) = err_obj.get(key).and_then(|v| v.as_str()) {
-                if !s.trim().is_empty() {
-                    texts.push(s.to_string());
+    let reads: Vec<_> = reads.into_iter().filter_map(|h| h.join().ok()).collect();
+
+    let mut prompts = Vec::new();
+    let mut activity = HashMap::new();
+    let mut offline = false;
+    let mut limited: Vec<(String, Value)> = Vec::new();
+    let room = {
+        let mut guard = store().lock();
+        let room = find_room(&mut guard, room_id)?;
+        let mut changed = false;
+        for (agent, sid, pending, page) in reads {
+            let page = match page {
+                Ok(page) => page,
+                Err(e) if e.contains("identity_required") || e.contains("recordMissing") => {
+                    // The chat no longer exists in Orca: start a fresh one next time, with full context
+                    if let Some(p) = room.participants.iter_mut().find(|x| x.agent == agent) {
+                        let was_working = p.working;
+                        p.orca_session_id = None;
+                        if was_working {
+                            p.settle(TurnState::Failed, Some("SESSION_LOST".to_string()));
+                            push_stage_message(room, "agent_failed", Some(&agent), "SESSION_LOST".into());
+                        }
+                        if let Some(p) = room.participants.iter_mut().find(|x| x.agent == agent) {
+                            p.last_seen_room_msg_idx = 0;
+                        }
+                        changed = true;
+                    }
+                    continue;
+                }
+                Err(_) => {
+                    offline = true;
+                    continue;
+                }
+            };
+            let (items, agent_prompts) = sessions::parse_orca_history(&page);
+            for mut pr in agent_prompts {
+                if let Some(obj) = pr.as_object_mut() {
+                    obj.insert("sessionId".into(), json!(sid));
+                    obj.insert("agent".into(), json!(agent));
+                    obj.insert("agentName".into(), json!(agent_display_name(&agent)));
+                }
+                prompts.push(pr);
+            }
+            activity.insert(agent.clone(), sessions::current_activity(&page));
+
+            let replies: Vec<AssistantItem> = items
+                .iter()
+                .filter(|it| it.get("role").and_then(|v| v.as_str()) == Some("assistant"))
+                .map(|it| AssistantItem {
+                    id: it.get("itemId").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                    text: it.get("text").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                    at: it.get("at").and_then(|v| v.as_i64()).unwrap_or(now),
+                })
+                .collect();
+            changed |= apply_replies(room, &agent, &replies);
+
+            if let Some(id) = pending {
+                let report = turns::report_for_message(&page, &id);
+                let chat_busy = page.get("working").and_then(|v| v.as_bool()).unwrap_or(false);
+                if apply_turn(room, &agent, &id, &report, chat_busy) {
+                    changed = true;
+                    if report.limit.is_some() {
+                        limited.push((sid, page));
+                    }
                 }
             }
         }
-    }
-
-    let last_user_idx = items.iter().rposition(|it| {
-        it.get("type").and_then(|v| v.as_str()) == Some("message")
-            && it.get("role").and_then(|v| v.as_str()) == Some("user")
-    });
-    let tail = match last_user_idx {
-        Some(idx) => &items[idx + 1..],
-        None => items,
-    };
-    for it in tail {
-        let ty = it.get("type").and_then(|v| v.as_str()).unwrap_or("");
-        let tone = it.get("tone").and_then(|v| v.as_str()).unwrap_or("");
-        let txt = it.get("text").and_then(|v| v.as_str()).unwrap_or("");
-        if ty == "note" {
-            if tone == "error" {
-                meta.has_error_note = true;
-            }
-            if !txt.trim().is_empty() {
-                texts.push(txt.to_string());
-            }
-        } else if ty == "message"
-            && it.get("role").and_then(|v| v.as_str()) == Some("assistant")
-            && (meta.turn_failed || txt.len() < 360)
-            && !txt.trim().is_empty()
-        {
-            texts.push(txt.to_string());
+        let result = room.clone();
+        if changed {
+            persist(&guard);
         }
+        result
+    };
+    // The room decides when a limited member resumes; Orca must not restart it on its own
+    for (sid, page) in limited {
+        std::thread::spawn(move || orca_rpc::cancel_limit_continue(&sid, &page));
     }
+    Ok(RoomSync { room, prompts, activity, offline })
+}
 
-    let joined = texts.join("\n");
-    if !joined.is_empty() && auto_continue::text_indicates_rate_limit(&joined) {
-        meta.limit_text_hit = true;
-        meta.parsed_delay_ms = auto_continue::parse_retry_delay_ms(&joined);
-    }
-    meta
+fn agent_round_reply(room: &Room, agent_id: &str, since_idx: usize) -> String {
+    room.messages
+        .iter()
+        .skip(since_idx)
+        .filter(|m| m.role == "assistant" && m.agent.as_deref() == Some(agent_id))
+        .map(|m| m.text.trim())
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n\n")
 }
 
 /// Pure helper selecting the next deputy from `leader_chain` after `current_lead` when
@@ -1333,974 +1619,538 @@ where
     None
 }
 
-fn sync_room_sessions(
-    room_id: &str,
-) -> Result<(Room, Vec<Value>, HashMap<String, ParticipantSyncMeta>), String> {
-    let _sync = sync_guard().lock();
+// ---------------------------------------------------------------------------
+// Orchestrator
+// ---------------------------------------------------------------------------
 
-    let snapshot = {
-        let guard = store().lock();
-        guard
-            .iter()
-            .find(|r| r.id == room_id)
+/// What the room needs to know about usage limits. Live numbers in production, fixed ones in tests.
+trait Usage {
+    /// Installed, signed in, and not known to be out of quota
+    fn ready(&self, agent: &str, model: Option<&str>) -> bool;
+    fn exhausted(&self, agent: &str, model: Option<&str>) -> bool;
+    fn resets_at(&self, agent: &str, model: Option<&str>) -> Option<i64>;
+}
+
+struct LiveUsage {
+    accounts: Value,
+    installed: Vec<Value>,
+    limits: Value,
+}
+
+impl LiveUsage {
+    fn load(force: bool) -> Self {
+        let accounts = get_accounts(force);
+        let installed = get_installed_agents(false)
+            .get("agents")
+            .and_then(|v| v.as_array())
             .cloned()
-            .ok_or_else(|| "Room not found".to_string())?
-    };
-
-    let mut handles = Vec::new();
-    for p in &snapshot.participants {
-        if let Some(sid) = &p.orca_session_id {
-            let sid_c = sid.clone();
-            let agent_c = p.agent.clone();
-            handles.push(std::thread::spawn(move || {
-                let hist = orca_rpc::runtime_rpc(
-                    "agentSession.history",
-                    json!({ "sessionId": sid_c, "direction": "tail", "limit": 80 }),
-                    5000,
-                );
-                (agent_c, sid_c, hist)
-            }));
-        }
+            .unwrap_or_default();
+        let limits = build_dynamic_limits(&accounts, &installed, true, &prefs::get_prefs());
+        Self { accounts, installed, limits }
     }
-
-    let mut pending_prompts = Vec::new();
-    let mut sync_meta: HashMap<String, ParticipantSyncMeta> = HashMap::new();
-    let mut results = Vec::new();
-    for h in handles {
-        if let Ok(item) = h.join() {
-            results.push(item);
-        }
-    }
-
-    let updated_room = {
-        let mut guard = store().lock();
-        let room = guard
-            .iter_mut()
-            .find(|r| r.id == room_id)
-            .ok_or_else(|| "Room not found".to_string())?;
-        let mut changed = false;
-
-        for (agent, sid, hist_res) in results {
-            let Ok(hist) = hist_res else {
-                continue;
-            };
-            let page = hist.get("page").unwrap_or(&Value::Null);
-            let working = page
-                .get("working")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
-            let (items, prompts) = sessions::parse_orca_history(page);
-            sync_meta.insert(agent.clone(), inspect_page_for_limit(page, &items));
-            for mut pr in prompts {
-                if let Some(obj) = pr.as_object_mut() {
-                    obj.insert("sessionId".into(), json!(sid));
-                    obj.insert("agent".into(), json!(agent));
-                    obj.insert("agentName".into(), json!(agent_display_name(&agent)));
-                }
-                pending_prompts.push(pr);
-            }
-
-            let assistant_msgs: Vec<(String, i64)> = items
-                .iter()
-                .filter(|it| {
-                    it.get("type").and_then(|v| v.as_str()) == Some("message")
-                        && it.get("role").and_then(|v| v.as_str()) == Some("assistant")
-                })
-                .map(|m| {
-                    let txt = m
-                        .get("text")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .to_string();
-                    let at = m.get("at").and_then(|v| v.as_i64()).unwrap_or_else(now_ms);
-                    (txt, at)
-                })
-                .collect();
-
-            if apply_live_assistant_messages(room, &agent, &assistant_msgs, working) {
-                changed = true;
-            }
-        }
-
-        let result_room = room.clone();
-        if changed {
-            persist(&guard);
-        }
-        result_room
-    };
-
-    Ok((updated_room, pending_prompts, sync_meta))
 }
 
-fn agent_round_reply(room: &Room, agent_id: &str, since_idx: usize) -> String {
-    let parts: Vec<&str> = room
-        .messages
-        .iter()
-        .skip(since_idx)
-        .filter(|m| m.role == "assistant" && m.agent.as_deref() == Some(agent_id))
-        .map(|m| m.text.trim())
-        .filter(|s| !s.is_empty())
-        .collect();
-    parts.join("\n\n")
+impl Usage for LiveUsage {
+    fn ready(&self, agent: &str, model: Option<&str>) -> bool {
+        auto_continue::is_agent_ready_for_handoff(agent, model, &self.accounts, &self.installed, &self.limits)
+    }
+
+    fn exhausted(&self, agent: &str, model: Option<&str>) -> bool {
+        let tel = auto_continue::inspect_provider_telemetry(agent, model, &self.limits);
+        tel.available && tel.exhausted
+    }
+
+    fn resets_at(&self, agent: &str, model: Option<&str>) -> Option<i64> {
+        auto_continue::inspect_provider_telemetry(agent, model, &self.limits).resets_at
+    }
 }
 
-fn participant_hit_limit(
-    agent: &str,
-    model: Option<&str>,
-    baseline: usize,
-    synced_count: usize,
-    working: bool,
-    last_error: Option<&str>,
-    meta: Option<&ParticipantSyncMeta>,
-    limits: &Value,
-) -> (bool, Option<i64>) {
-    if working {
-        return (false, None);
-    }
-    if let Some(err_txt) = last_error {
-        if err_txt != "RATE_LIMIT" && auto_continue::text_indicates_rate_limit(err_txt) {
-            return (true, auto_continue::parse_retry_delay_ms(err_txt));
-        }
-    }
-    if let Some(m) = meta {
-        if m.limit_text_hit {
-            return (true, m.parsed_delay_ms);
-        }
-        if m.turn_failed || m.has_error_note || synced_count <= baseline {
-            let tel = auto_continue::inspect_provider_telemetry(agent, model, limits);
-            if tel.available && tel.exhausted {
-                return (true, None);
-            }
-        }
-    } else if last_error.is_some() {
-        let tel = auto_continue::inspect_provider_telemetry(agent, model, limits);
-        if tel.available && tel.exhausted {
-            return (true, None);
-        }
-    }
-    (false, None)
+struct Notice {
+    ar_title: String,
+    en_title: String,
+    ar_body: String,
+    en_body: String,
 }
 
-fn send_room_notification(app: &AppHandle, ar_title: &str, en_title: &str, ar_body: &str, en_body: &str) {
-    let p = prefs::get_prefs();
-    if !p.notifications {
-        return;
-    }
-    let (title, body) = if p.lang == "ar" {
-        (ar_title, ar_body)
-    } else {
-        (en_title, en_body)
-    };
-    let _ = app.notification().builder().title(title).body(body).show();
-}
-
-/// Handles a Room paused in `waiting_reset` once its scheduled reset timestamp arrives.
-fn handle_room_waiting_reset(room_id: &str, wf: &TeamWorkflow, app: &AppHandle) {
-    let Some(target_at) = wf.resume_at else {
-        return;
-    };
-    if now_ms() < target_at {
-        return;
-    }
-
-    let fresh_accounts = get_accounts(true);
-    let installed = get_installed_agents(false);
-    let installed_rows = installed
-        .get("agents")
-        .and_then(|v| v.as_array())
-        .cloned()
-        .unwrap_or_default();
-    let user_prefs = prefs::get_prefs();
-    let fresh_limits = build_dynamic_limits(&fresh_accounts, &installed_rows, true, &user_prefs);
-
-    let target_agent = wf
-        .resume_agent
-        .clone()
-        .or_else(|| {
-            if !wf.original_lead.is_empty() {
-                Some(wf.original_lead.clone())
-            } else {
-                None
-            }
+impl Notice {
+    fn new(ar_title: &str, en_title: &str, ar_body: &str, en_body: &str) -> Option<Self> {
+        Some(Self {
+            ar_title: ar_title.into(),
+            en_title: en_title.into(),
+            ar_body: ar_body.into(),
+            en_body: en_body.into(),
         })
-        .unwrap_or_else(|| wf.lead_agent.clone());
-
-    let (target_model, prev_lead) = {
-        let guard = store().lock();
-        let Some(r) = guard.iter().find(|r| r.id == room_id) else {
-            return;
-        };
-        let m = r
-            .participants
-            .iter()
-            .find(|p| p.agent == target_agent)
-            .and_then(|p| p.model.clone());
-        (m, wf.lead_agent.clone())
-    };
-
-    let tel = auto_continue::inspect_provider_telemetry(
-        &target_agent,
-        target_model.as_deref(),
-        &fresh_limits,
-    );
-    if tel.available && tel.exhausted {
-        let next_at = tel
-            .resets_at
-            .map(|t| t + SAFETY_BUFFER_MS)
-            .unwrap_or_else(|| now_ms() + STILL_EXHAUSTED_RETRY_MS);
-        let mut guard = store().lock();
-        if let Some(r) = guard.iter_mut().find(|r| r.id == room_id) {
-            if let Some(ref mut w) = r.workflow {
-                if w.run_id == wf.run_id && w.is_waiting_reset() {
-                    w.resume_at = Some(next_at);
-                    r.updated_at = now_ms();
-                    persist(&guard);
-                }
-            }
-        }
-        let _ = app.emit("room-updated", json!({ "roomId": room_id }));
-        return;
-    }
-
-    // Limit cleared! Restore target_agent as Lead (and re-enable any limit-muted members whose limits cleared!)
-    let dispatch = {
-        let mut guard = store().lock();
-        let Some(room) = guard.iter_mut().find(|r| r.id == room_id) else {
-            return;
-        };
-        let Some(mut w) = room.workflow.take() else {
-            return;
-        };
-        if w.run_id != wf.run_id || !w.is_waiting_reset() {
-            room.workflow = Some(w);
-            return;
-        }
-
-        let now = now_ms();
-        let resume_stage = w
-            .resume_stage
-            .clone()
-            .unwrap_or_else(|| "executing".to_string());
-        let same_lead = target_agent == prev_lead;
-        let prompt = build_resume_after_reset_prompt(
-            same_lead,
-            &agent_display_name(&prev_lead),
-            &w.user_task,
-        );
-
-        let mut baselines = HashMap::new();
-        let msg_count_now = room.messages.len();
-        for p in &mut room.participants {
-            if p.agent == target_agent {
-                p.role = "lead".to_string();
-                p.active = true;
-                p.working = true;
-                p.last_error = None;
-                p.last_seen_room_msg_idx = msg_count_now;
-                baselines.insert(p.agent.clone(), p.synced_assistant_count);
-            } else {
-                p.role = "advisor".to_string();
-                p.working = false;
-                // Automatically re-enable advisors that were only temporarily muted for a rate limit if their limit cleared
-                if !p.active && p.last_error.as_deref() == Some("RATE_LIMIT") {
-                    let ptel = auto_continue::inspect_provider_telemetry(
-                        &p.agent,
-                        p.model.as_deref(),
-                        &fresh_limits,
-                    );
-                    if !(ptel.available && ptel.exhausted) {
-                        p.active = true;
-                        p.last_error = None;
-                    }
-                }
-            }
-        }
-
-        push_stage_message(
-            room,
-            "resumed",
-            Some(&target_agent),
-            agent_display_name(&target_agent),
-        );
-        let round_start = room.messages.len();
-
-        w.stage = resume_stage;
-        w.lead_agent = target_agent.clone();
-        w.waiting_agents = vec![target_agent.clone()];
-        w.baselines = baselines;
-        w.round_start_msg_idx = round_start;
-        w.limit_recoveries += 1;
-        w.resume_at = None;
-        w.resume_agent = None;
-        w.resume_stage = None;
-        w.step_started_at = now;
-
-        let run_id = w.run_id.clone();
-        room.workflow = Some(w);
-        persist(&guard);
-        Some((target_agent.clone(), prompt, run_id))
-    };
-
-    if let Some((agent, prompt, run_id)) = dispatch {
-        dispatch_single_participant(room_id, &agent, &prompt, Some(run_id));
-        let aname = agent_display_name(&agent);
-        send_room_notification(
-            app,
-            &format!("استؤنف العمل في الغرفة مع {aname}"),
-            &format!("Room resumed with {aname}"),
-            "رجع الحد المتاح والقائد كمّل الشغل تلقائيًا.",
-            "Limit reset confirmed; the Lead resumed execution automatically.",
-        );
-        let _ = app.emit("room-updated", json!({ "roomId": room_id }));
     }
 }
 
-/// Checks if a running synchronized round has finished across ALL `waiting_agents`, detects any
-/// advisor/lead rate-limit exhaustion cleanly, applies Chain of Command or Wait-for-Reset, and
-/// advances to the next stage (or pauses for user / drains queued messages!).
-fn step_room_orchestrator(room_id: &str, app: &AppHandle) {
-    let Ok((synced, pending, sync_meta)) = sync_room_sessions(room_id) else {
-        return;
-    };
-    if !pending.is_empty() {
-        return;
-    }
-
-    // Direct mode queue drain once all participants become idle
-    if synced.mode != "team" {
-        let any_working = synced.participants.iter().any(|p| p.working);
-        if !any_working && !synced.queued_messages.is_empty() {
-            if let Some(next_q) = pop_next_queued(room_id) {
-                dispatch_direct_turn(room_id, &next_q.text, None);
-                let _ = app.emit("room-updated", json!({ "roomId": room_id }));
-            }
-        }
-        return;
-    }
-
-    let Some(wf) = synced.workflow.clone() else {
-        let any_working = synced.participants.iter().any(|p| p.working);
-        if !any_working && !synced.queued_messages.is_empty() {
-            if let Some(next_q) = pop_next_queued(room_id) {
-                start_discussion_round(room_id, &next_q.text, false);
-                let _ = app.emit("room-updated", json!({ "roomId": room_id }));
-            }
-        }
-        return;
-    };
-
-    if wf.is_waiting_reset() {
-        handle_room_waiting_reset(room_id, &wf, app);
-        return;
-    }
-
-    if !wf.is_running() {
-        if !synced.queued_messages.is_empty() && !synced.participants.iter().any(|p| p.working) {
-            if let Some(next_q) = pop_next_queued(room_id) {
-                start_discussion_round(room_id, &next_q.text, false);
-                let _ = app.emit("room-updated", json!({ "roomId": room_id }));
-            }
-        }
-        return;
-    }
-
-    // Load cached limits cheaply to spot any rate-limit stops immediately
-    let accounts = get_accounts(false);
-    let installed = get_installed_agents(false);
-    let installed_rows = installed
-        .get("agents")
-        .and_then(|v| v.as_array())
-        .cloned()
-        .unwrap_or_default();
-    let user_prefs = prefs::get_prefs();
-    let limits = build_dynamic_limits(&accounts, &installed_rows, true, &user_prefs);
-
-    // 1. Check if any NON-LEAD waiting agent hit a rate limit during Discussion or Blind Review ->
-    //    auto-mute immediately & post a calm stage note so the rest of the team never stalls!
-    let mut newly_muted_limits: Vec<String> = Vec::new();
-    let mut lead_limit_hit: Option<Option<i64>> = None;
-
-    for ag in &wf.waiting_agents {
-        let Some(p) = synced.participants.iter().find(|x| &x.agent == ag) else {
-            continue;
-        };
-        if p.working || (p.orca_session_id.is_none() && p.last_error.is_none()) {
-            continue;
-        }
-        let baseline = wf.baselines.get(ag).copied().unwrap_or(0);
-        let (hit, delay) = participant_hit_limit(
-            ag,
-            p.model.as_deref(),
-            baseline,
-            p.synced_assistant_count,
-            p.working,
-            p.last_error.as_deref(),
-            sync_meta.get(ag),
-            &limits,
-        );
-        if hit {
-            if (wf.stage == "executing" || wf.stage == "fixing") && ag == &wf.lead_agent {
-                lead_limit_hit = Some(delay);
-            } else if p.last_error.as_deref() != Some("RATE_LIMIT") {
-                newly_muted_limits.push(ag.clone());
-            }
-        }
-    }
-
-    if !newly_muted_limits.is_empty() {
-        let mut guard = store().lock();
-        if let Some(room) = guard.iter_mut().find(|r| r.id == room_id) {
-            for ag in &newly_muted_limits {
-                if let Some(p) = room.participants.iter_mut().find(|x| &x.agent == ag) {
-                    if !(room.mode == "team" && p.role == "lead") {
-                        p.active = false;
-                    }
-                    p.working = false;
-                    p.last_error = Some("RATE_LIMIT".to_string());
-                }
-                push_stage_message(room, "limit_muted", Some(ag), agent_display_name(ag));
-            }
-            persist(&guard);
-        }
-        let _ = app.emit("room-updated", json!({ "roomId": room_id }));
-        // Continue below: remaining agents or next reviewer proceed immediately!
-    }
-
-    // 2. LEAD HIT ITS USAGE LIMIT DURING EXECUTION OR FIXING!
-    //    NEVER launch reviews on incomplete work — apply Chain of Command (if enabled) OR Wait for Reset!
-    if let Some(parsed_delay) = lead_limit_hit {
-        let fresh_accounts = get_accounts(true);
-        let fresh_limits =
-            build_dynamic_limits(&fresh_accounts, &installed_rows, true, &user_prefs);
-
-        let mut handoff_dispatch: Option<(String, String, String)> = None;
-        let mut notify_info: Option<(String, String, String, String)> = None;
-
-        {
-            let mut guard = store().lock();
-            let Some(room) = guard.iter_mut().find(|r| r.id == room_id) else {
-                return;
-            };
-            let Some(mut w) = room.workflow.take() else {
-                return;
-            };
-            if w.run_id != wf.run_id || !w.is_running() {
-                room.workflow = Some(w);
-                return;
-            }
-
-            let now = now_ms();
-            let cur_lead = w.lead_agent.clone();
-            let cur_lead_name = agent_display_name(&cur_lead);
-            let orig_lead = if w.original_lead.is_empty() {
-                cur_lead.clone()
-            } else {
-                w.original_lead.clone()
-            };
-            w.original_lead = orig_lead.clone();
-
-            if w.limit_recoveries >= MAX_LIMIT_RECOVERIES {
-                w.stage = "cancelled".to_string();
-                w.waiting_agents.clear();
-                for p in &mut room.participants {
-                    p.working = false;
-                }
-                push_stage_message(room, "limit_paused", Some(&cur_lead), cur_lead_name);
-                room.workflow = Some(w);
-                persist(&guard);
-                let _ = app.emit("room-updated", json!({ "roomId": room_id }));
-                return;
-            }
-
-            let participant_ids: Vec<String> =
-                room.participants.iter().map(|p| p.agent.clone()).collect();
-            let successor = pick_next_chain_successor(
-                room.chain_enabled,
-                &orig_lead,
-                &room.leader_chain,
-                &cur_lead,
-                &participant_ids,
-                |cand| {
-                    let c_model = room
-                        .participants
-                        .iter()
-                        .find(|p| p.agent == cand)
-                        .and_then(|p| p.model.as_deref());
-                    auto_continue::is_agent_ready_for_handoff(
-                        cand,
-                        c_model,
-                        &fresh_accounts,
-                        &installed_rows,
-                        &fresh_limits,
-                    )
-                },
-            );
-
-            if let Some(next_lead) = successor {
-                // Transfer leadership per Chain of Command!
-                let is_fixing = w.stage == "fixing";
-                let snapshot_room = room.clone();
-                let next_part = snapshot_room
-                    .participants
-                    .iter()
-                    .find(|p| p.agent == next_lead)
-                    .cloned();
-                if let Some(np) = next_part {
-                    let prompt = build_handoff_execute_prompt(
-                        &snapshot_room,
-                        &np,
-                        &cur_lead_name,
-                        &w.user_task,
-                        &w.review_notes,
-                        is_fixing,
-                    );
-                    let msg_count_now = room.messages.len();
-                    let mut baselines = HashMap::new();
-                    for p in &mut room.participants {
-                        if p.agent == next_lead {
-                            p.role = "lead".to_string();
-                            p.active = true;
-                            p.working = true;
-                            p.last_error = None;
-                            p.last_seen_room_msg_idx = msg_count_now;
-                            baselines.insert(p.agent.clone(), p.synced_assistant_count);
-                        } else if p.agent == cur_lead {
-                            p.role = "advisor".to_string();
-                            p.active = false;
-                            p.working = false;
-                            p.last_error = Some("RATE_LIMIT".to_string());
-                        } else {
-                            p.role = "advisor".to_string();
-                            p.working = false;
-                        }
-                    }
-                    let next_name = agent_display_name(&next_lead);
-                    push_stage_message(
-                        room,
-                        "leader_handoff",
-                        Some(&next_lead),
-                        format!("{cur_lead_name} → {next_name}"),
-                    );
-                    let round_start = room.messages.len();
-
-                    w.lead_agent = next_lead.clone();
-                    w.waiting_agents = vec![next_lead.clone()];
-                    w.baselines = baselines;
-                    w.round_start_msg_idx = round_start;
-                    w.limit_recoveries += 1;
-                    w.step_started_at = now;
-                    let run_id = w.run_id.clone();
-
-                    handoff_dispatch = Some((next_lead, prompt, run_id));
-                    notify_info = Some((
-                        format!("انتقلت القيادة إلى {next_name}"),
-                        format!("Leadership transferred to {next_name}"),
-                        format!("انتهى حد {cur_lead_name} وبدأ {next_name} إكمال التنفيذ تلقائيًا."),
-                        format!("{cur_lead_name} hit its limit; {next_name} took over per Chain of Command."),
-                    ));
-                }
-            } else {
-                // Either Chain of Command is OFF (wait for current Lead), OR every member in the
-                // Chain ran out (wait for Lead #1 to reset and restart from Lead #1!).
-                let wait_target = if room.chain_enabled {
-                    orig_lead.clone()
-                } else {
-                    cur_lead.clone()
-                };
-                let wait_model = room
-                    .participants
-                    .iter()
-                    .find(|p| p.agent == wait_target)
-                    .and_then(|p| p.model.as_deref());
-                let tel = auto_continue::inspect_provider_telemetry(
-                    &wait_target,
-                    wait_model,
-                    &fresh_limits,
-                );
-                let resume_at = if wait_target != cur_lead && tel.available && !tel.exhausted {
-                    // Lead #1 already refreshed while deputies were working -> resume almost immediately
-                    now + 5_000
-                } else {
-                    tel.resets_at
-                        .map(|t| t + SAFETY_BUFFER_MS)
-                        .or_else(|| {
-                            if wait_target == cur_lead {
-                                parsed_delay.map(|d| now + d + SAFETY_BUFFER_MS)
-                            } else {
-                                None
-                            }
-                        })
-                        .unwrap_or_else(|| now + FALLBACK_RETRY_MS)
-                };
-
-                for p in &mut room.participants {
-                    p.working = false;
-                    if p.agent == cur_lead {
-                        p.last_error = Some("RATE_LIMIT".to_string());
-                    }
-                }
-                let wait_name = agent_display_name(&wait_target);
-                push_stage_message(room, "waiting_reset", Some(&wait_target), wait_name.clone());
-
-                w.resume_stage = Some(w.stage.clone());
-                w.stage = "waiting_reset".to_string();
-                w.resume_at = Some(resume_at);
-                w.resume_agent = Some(wait_target);
-                w.waiting_agents.clear();
-                w.step_started_at = now;
-
-                notify_info = Some((
-                    format!("الغرفة في انتظار تجديد حد {wait_name}"),
-                    format!("Room waiting for {wait_name} limit reset"),
-                    "هتستأنف الغرفة التنفيذ تلقائيًا فور تجديد الحد.".to_string(),
-                    "Room will automatically resume execution once the limit resets.".to_string(),
-                ));
-            }
-
-            room.workflow = Some(w);
-            persist(&guard);
-        }
-
-        if let Some((agent, prompt, run_id)) = handoff_dispatch {
-            dispatch_single_participant(room_id, &agent, &prompt, Some(run_id));
-        }
-        if let Some((ar_t, en_t, ar_b, en_b)) = notify_info {
-            send_room_notification(app, &ar_t, &en_t, &ar_b, &en_b);
-        }
-        let _ = app.emit("room-updated", json!({ "roomId": room_id }));
-        return;
-    }
-
-    // Re-read current room state if any advisor was just muted above
-    let synced_now = if !newly_muted_limits.is_empty() {
-        store()
-            .lock()
-            .iter()
-            .find(|r| r.id == room_id)
-            .cloned()
-            .unwrap_or(synced)
-    } else {
-        synced
-    };
-
-    // Verify ALL waiting agents in this synchronized round have 100% finished!
-    let elapsed = now_ms() - wf.step_started_at;
-    for ag in &wf.waiting_agents {
-        let Some(p) = synced_now.participants.iter().find(|x| &x.agent == ag) else {
-            continue;
-        };
-        if p.last_error.is_some() {
-            continue;
-        }
-        if p.working || p.orca_session_id.is_none() {
-            return;
-        }
-        let baseline = wf.baselines.get(ag).copied().unwrap_or(0);
-        if p.synced_assistant_count <= baseline && elapsed < IDLE_NO_REPLY_TIMEOUT_MS {
-            return;
-        }
-    }
-
-    // Every participant in the round has FINISHED their complete reply!
-    if wf.stage == "discussing" && !synced_now.queued_messages.is_empty() {
-        if let Some(next_q) = pop_next_queued(room_id) {
-            start_discussion_round(room_id, &next_q.text, false);
-            let _ = app.emit("room-updated", json!({ "roomId": room_id }));
-            return;
-        }
-    }
-
-    let mut parallel_dispatches: Vec<(String, String, String)> = Vec::new();
-    let mut kick_lead_exec = false;
-    let mut notify_done: Option<bool> = None;
-
-    {
-        let mut guard = store().lock();
-        let Some(room) = guard.iter_mut().find(|r| r.id == room_id) else {
-            return;
-        };
-        let Some(mut w) = room.workflow.take() else {
-            return;
-        };
-        if w.run_id != wf.run_id || !w.is_running() {
-            room.workflow = Some(w);
-            return;
-        }
-
-        let now = now_ms();
-        let lead_agent = w.lead_agent.clone();
-        let lead_name = agent_display_name(&lead_agent);
-        let run_id = w.run_id.clone();
-
-        match w.stage.as_str() {
-            "discussing" => {
-                if w.auto_execute || room.auto_execute {
-                    kick_lead_exec = true;
-                } else {
-                    w.stage = "awaiting_user".to_string();
-                    w.waiting_agents.clear();
-                }
-            }
-            "executing" | "fixing" => {
-                let summary = agent_round_reply(&synced_now, &lead_agent, w.round_start_msg_idx);
-                w.execution_summary = summary.clone();
-                let advisors: Vec<String> = room
-                    .participants
-                    .iter()
-                    .filter(|p| p.agent != lead_agent && p.active)
-                    .map(|p| p.agent.clone())
-                    .collect();
-
-                if advisors.is_empty() {
-                    w.stage = "done".to_string();
-                    w.waiting_agents.clear();
-                    push_stage_message(room, "completed", None, String::new());
-                    notify_done = Some(true);
-                } else {
-                    let first_rev = advisors[0].clone();
-                    let msg_count_now = room.messages.len();
-                    let prompt =
-                        build_review_prompt(&w.user_task, &lead_name, &summary, w.fix_round);
-                    let mut baselines = HashMap::new();
-                    for p in &mut room.participants {
-                        if p.agent == first_rev {
-                            baselines.insert(p.agent.clone(), p.synced_assistant_count);
-                            p.working = true;
-                            p.last_error = None;
-                            p.last_seen_room_msg_idx = msg_count_now;
-                            parallel_dispatches.push((p.agent.clone(), prompt.clone(), run_id.clone()));
-                        } else {
-                            p.working = false;
-                        }
-                    }
-                    push_stage_message(
-                        room,
-                        "reviewing",
-                        Some(&first_rev),
-                        agent_display_name(&first_rev),
-                    );
-                    let round_start = room.messages.len();
-                    w.stage = "reviewing".to_string();
-                    w.advisor_agents = advisors;
-                    w.review_idx = 0;
-                    w.review_notes.clear();
-                    w.waiting_agents = vec![first_rev];
-                    w.baselines = baselines;
-                    w.round_start_msg_idx = round_start;
-                    w.step_started_at = now;
-                }
-            }
-            "reviewing" => {
-                // Capture the current blind reviewer's audit ONLY if it didn't stop due to a rate limit
-                if let Some(cur_rev) = w.waiting_agents.first().cloned() {
-                    let was_limit_err = synced_now
-                        .participants
-                        .iter()
-                        .find(|p| p.agent == cur_rev)
-                        .and_then(|p| p.last_error.as_deref())
-                        == Some("RATE_LIMIT");
-                    if !was_limit_err {
-                        let txt = agent_round_reply(&synced_now, &cur_rev, w.round_start_msg_idx);
-                        if !txt.is_empty() {
-                            w.review_notes.push((cur_rev, txt));
-                        }
-                    }
-                }
-                w.review_idx += 1;
-
-                // Skip any reviewer that is no longer active
-                let mut next_rev_opt = None;
-                while let Some(cand) = w.advisor_agents.get(w.review_idx).cloned() {
-                    let is_active = room
-                        .participants
-                        .iter()
-                        .find(|p| p.agent == cand)
-                        .map(|p| p.active)
-                        .unwrap_or(false);
-                    if is_active {
-                        next_rev_opt = Some(cand);
-                        break;
-                    }
-                    w.review_idx += 1;
-                }
-
-                if let Some(next_rev) = next_rev_opt {
-                    let msg_count_now = room.messages.len();
-                    let prompt = build_review_prompt(
-                        &w.user_task,
-                        &lead_name,
-                        &w.execution_summary,
-                        w.fix_round,
-                    );
-                    let mut baselines = HashMap::new();
-                    for p in &mut room.participants {
-                        if p.agent == next_rev {
-                            baselines.insert(p.agent.clone(), p.synced_assistant_count);
-                            p.working = true;
-                            p.last_error = None;
-                            p.last_seen_room_msg_idx = msg_count_now;
-                            parallel_dispatches.push((p.agent.clone(), prompt.clone(), run_id.clone()));
-                        } else {
-                            p.working = false;
-                        }
-                    }
-                    push_stage_message(
-                        room,
-                        "reviewing",
-                        Some(&next_rev),
-                        agent_display_name(&next_rev),
-                    );
-                    let round_start = room.messages.len();
-                    w.waiting_agents = vec![next_rev];
-                    w.baselines = baselines;
-                    w.round_start_msg_idx = round_start;
-                    w.step_started_at = now;
-                } else {
-                    let needs_fix = w
-                        .review_notes
-                        .iter()
-                        .any(|(_, txt)| review_needs_changes(txt));
-
-                    if !needs_fix {
-                        w.stage = "done".to_string();
-                        w.waiting_agents.clear();
-                        let done_idx = room.messages.len();
-                        for p in &mut room.participants {
-                            p.last_seen_room_msg_idx = done_idx;
-                        }
-                        push_stage_message(room, "approved", None, String::new());
-                        notify_done = Some(true);
-                    } else if w.fix_round < w.max_fix_rounds {
-                        w.fix_round += 1;
-                        let msg_count_now = room.messages.len();
-                        let prompt =
-                            build_fix_prompt(&w.review_notes, w.fix_round, w.max_fix_rounds);
-                        let mut baselines = HashMap::new();
-                        for p in &mut room.participants {
-                            if p.agent == lead_agent {
-                                baselines.insert(p.agent.clone(), p.synced_assistant_count);
-                                p.working = true;
-                                p.last_error = None;
-                                p.last_seen_room_msg_idx = msg_count_now;
-                                parallel_dispatches.push((
-                                    p.agent.clone(),
-                                    prompt.clone(),
-                                    run_id.clone(),
-                                ));
-                            } else {
-                                p.working = false;
-                            }
-                        }
-                        let round_lbl = format!("{lead_name} ({}/{})", w.fix_round, w.max_fix_rounds);
-                        push_stage_message(room, "fixing", Some(&lead_agent), round_lbl);
-                        let round_start = room.messages.len();
-                        w.stage = "fixing".to_string();
-                        w.waiting_agents = vec![lead_agent];
-                        w.baselines = baselines;
-                        w.round_start_msg_idx = round_start;
-                        w.step_started_at = now;
-                    } else {
-                        w.stage = "done".to_string();
-                        w.waiting_agents.clear();
-                        let done_idx = room.messages.len();
-                        for p in &mut room.participants {
-                            p.last_seen_room_msg_idx = done_idx;
-                        }
-                        push_stage_message(room, "completed", None, String::new());
-                        notify_done = Some(false);
-                    }
-                }
-            }
-            _ => {}
-        }
-
-        room.workflow = Some(w);
-        persist(&guard);
-    }
-
-    if kick_lead_exec {
-        start_lead_execution(room_id);
-    }
-
-    for (agent, prompt, run_id) in parallel_dispatches {
-        dispatch_single_participant(room_id, &agent, &prompt, Some(run_id));
-    }
-
-    let _ = app.emit("room-updated", json!({ "roomId": room_id }));
-
-    if let Some(approved) = notify_done {
-        if approved {
-            send_room_notification(
-                app,
-                "اكتملت مهمة الفريق",
-                "Team task completed",
-                "انتهى التنفيذ واعتمدت المراجعة بنجاح.",
-                "Implementation finished and review approved.",
-            );
-        } else {
-            send_room_notification(
-                app,
-                "انتهت جولات الفريق",
-                "Team rounds finished",
-                "انتهت جولات التنفيذ والمراجعة، راجع النتيجة.",
-                "Execution and review rounds finished.",
-            );
-        }
-    }
+#[derive(Default)]
+struct Step {
+    changed: bool,
+    sends: Vec<Outgoing>,
+    notice: Option<Notice>,
 }
 
-fn pop_next_queued(room_id: &str) -> Option<QueuedRoomMessage> {
-    let mut guard = store().lock();
-    let room = guard.iter_mut().find(|r| r.id == room_id)?;
+/// Sets members aside when they run out of quota, so the rest of the room keeps moving. The last
+/// active member and the Lead of a team are never set aside.
+fn mute_limited_members(room: &mut Room, usage: &dyn Usage, now: i64) -> bool {
+    let mut changed = false;
+    for i in 0..room.participants.len() {
+        let others_active = room.participants.iter().enumerate().any(|(j, p)| j != i && p.active);
+        let is_team = room.mode == "team";
+        let p = &mut room.participants[i];
+        if p.turn_state != TurnState::Limit || !p.active {
+            continue;
+        }
+        if p.limit_resets_at.is_none() {
+            let known = usage.resets_at(&p.agent, p.model.as_deref()).filter(|t| *t > now);
+            p.limit_resets_at = Some(known.unwrap_or(now + FALLBACK_RETRY_MS));
+            changed = true;
+        }
+        if others_active && !(is_team && p.role == "lead") {
+            p.active = false;
+            changed = true;
+        }
+    }
+    changed
+}
+
+fn take_queued(room: &mut Room) -> Vec<Outgoing> {
     if room.queued_messages.is_empty() {
-        return None;
+        return Vec::new();
     }
     let next = room.queued_messages.remove(0);
-    let now = now_ms();
-    room.messages.push(RoomMessage {
-        id: Uuid::new_v4().to_string(),
-        role: "user".into(),
-        agent: None,
-        model: None,
-        effort: None,
-        stage: None,
-        source_idx: None,
-        text: next.text.clone(),
-        at: now,
-    });
-    room.updated_at = now;
-    persist(&guard);
-    Some(next)
+    open_user_turn(room, &next.text, &next.targets)
 }
 
-/// Lightweight background driver advancing active Team Mode rounds and queued room turns.
+/// Moves the room forward once everybody in the current round is finished. Touches nothing outside
+/// `room`; the returned step says what to send and what to tell the user.
+fn advance(room: &mut Room, usage: &dyn Usage, now: i64) -> Step {
+    let mut step = Step {
+        changed: mute_limited_members(room, usage, now),
+        ..Step::default()
+    };
+    let Some(mut w) = room.workflow.take() else {
+        if !room.queued_messages.is_empty() && !room.participants.iter().any(|p| p.working) {
+            step.sends = take_queued(room);
+            step.changed = true;
+        }
+        return step;
+    };
+
+    if w.is_waiting_reset() {
+        resume_after_reset(room, &mut w, usage, now, &mut step);
+        room.workflow = Some(w);
+        return step;
+    }
+    if !w.is_running() {
+        room.workflow = Some(w);
+        if !room.queued_messages.is_empty() && !room.participants.iter().any(|p| p.working) {
+            step.sends = take_queued(room);
+            step.changed = true;
+        }
+        return step;
+    }
+
+    let waiting: Vec<RoomParticipant> = room
+        .participants
+        .iter()
+        .filter(|p| w.waiting_agents.contains(&p.agent))
+        .cloned()
+        .collect();
+    if waiting.iter().any(|p| p.working) {
+        room.workflow = Some(w);
+        return step;
+    }
+
+    step.changed = true;
+    match w.stage.as_str() {
+        "discussing" => finish_discussion(room, w, &waiting, &mut step),
+        "reviewing" => {
+            finish_review(room, &mut w, waiting.first(), &mut step);
+            room.workflow = Some(w);
+        }
+        _ => {
+            finish_lead_turn(room, &mut w, usage, now, &mut step);
+            room.workflow = Some(w);
+        }
+    }
+    step
+}
+
+fn finish_discussion(room: &mut Room, mut w: TeamWorkflow, waiting: &[RoomParticipant], step: &mut Step) {
+    let anyone_replied = waiting.iter().any(|p| p.turn_state == TurnState::Done);
+    let lead_ok = waiting
+        .iter()
+        .find(|p| p.agent == w.lead_agent)
+        // A Lead out of quota still moves on: execution hands over or waits for the reset
+        .map_or(false, |p| matches!(p.turn_state, TurnState::Done | TurnState::Limit));
+
+    if !anyone_replied {
+        let stopped = !waiting.is_empty() && waiting.iter().all(|p| p.turn_state == TurnState::Interrupted);
+        w.halt(if stopped { "interrupted" } else { "failed" });
+        if stopped {
+            push_stage_message(room, "interrupted", None, String::new());
+        } else {
+            step.notice = Notice::new(
+                "الجولة لم تكتمل",
+                "The round did not finish",
+                "ولا وكيل قدر يرد. افتح الغرفة وشوف السبب.",
+                "No agent could reply. Open the room to see why.",
+            );
+        }
+        room.workflow = Some(w);
+        return;
+    }
+    if !room.queued_messages.is_empty() {
+        w.halt("awaiting_user");
+        room.workflow = Some(w);
+        step.sends = take_queued(room);
+        return;
+    }
+    let go = room.auto_execute && lead_ok;
+    w.halt("awaiting_user");
+    room.workflow = Some(w);
+    if go {
+        step.sends = open_execution(room);
+    }
+}
+
+fn finish_lead_turn(room: &mut Room, w: &mut TeamWorkflow, usage: &dyn Usage, now: i64, step: &mut Step) {
+    let state = room
+        .participants
+        .iter()
+        .find(|p| p.agent == w.lead_agent)
+        .map_or(TurnState::Interrupted, |p| p.turn_state);
+    let lead_name = agent_display_name(&w.lead_agent);
+    match state {
+        TurnState::Done => {
+            w.execution_summary = agent_round_reply(room, &w.lead_agent, w.round_start_msg_idx);
+            step.sends = begin_review(room, w);
+            if step.sends.is_empty() {
+                let limited = room
+                    .participants
+                    .iter()
+                    .any(|p| p.agent != w.lead_agent && p.last_error.as_deref() == Some(RATE_LIMIT));
+                conclude_unreviewed(room, w, limited, step);
+            }
+        }
+        TurnState::Limit => lead_out_of_quota(room, w, usage, now, step),
+        TurnState::Failed => {
+            w.halt("failed");
+            step.notice = Notice::new(
+                &format!("{lead_name} وقف قبل ما يخلص"),
+                &format!("{lead_name} stopped before finishing"),
+                "الشغل اللي اتعمل محفوظ. افتح الغرفة ودوس متابعة.",
+                "The work so far is kept. Open the room and choose Continue.",
+            );
+        }
+        _ => {
+            w.halt("interrupted");
+            push_stage_message(room, "interrupted", Some(&w.lead_agent), String::new());
+        }
+    }
+}
+
+/// The Lead finished but nobody reviewed the work. That is a plain finish when the room has no
+/// reviewers, and something to flag when they were out of quota.
+fn conclude_unreviewed(room: &mut Room, w: &mut TeamWorkflow, reviewers_missing: bool, step: &mut Step) {
+    w.waiting_agents.clear();
+    w.resume_stage = None;
+    if reviewers_missing {
+        w.stage = "unreviewed".to_string();
+        push_stage_message(room, "unreviewed", None, String::new());
+        step.notice = Notice::new(
+            "التنفيذ خلص من غير مراجعة",
+            "Finished without a review",
+            "المراجعين مش متاحين دلوقتي. راجع النتيجة بنفسك أو اطلب المراجعة بعدين.",
+            "No reviewer was available. Check the result yourself or ask for a review later.",
+        );
+    } else {
+        w.stage = "done".to_string();
+        push_stage_message(room, "completed", None, String::new());
+        step.notice = Notice::new(
+            "التنفيذ خلص",
+            "Execution finished",
+            "القائد خلص الشغل. راجع النتيجة.",
+            "The Lead finished the work. Check the result.",
+        );
+    }
+}
+
+fn finish_review(room: &mut Room, w: &mut TeamWorkflow, reviewer: Option<&RoomParticipant>, step: &mut Step) {
+    if let Some(r) = reviewer {
+        let said = agent_round_reply(room, &r.agent, w.round_start_msg_idx);
+        let finished = r.turn_state == TurnState::Done;
+        if !finished || parse_verdict(&said) == Verdict::Unclear {
+            w.missing_reviews.push(r.agent.clone());
+        }
+        if finished && !said.is_empty() {
+            w.review_notes.push((r.agent.clone(), said));
+        }
+    }
+    w.review_idx += 1;
+    if let Some(next) = next_reviewer(room, w) {
+        step.sends.push(next);
+        return;
+    }
+
+    let verdicts: Vec<Verdict> = w.review_notes.iter().map(|(_, t)| parse_verdict(t)).collect();
+    let missing = w.missing_reviews.iter().map(|a| agent_display_name(a)).collect::<Vec<_>>().join(", ");
+    if verdicts.contains(&Verdict::ChangesNeeded) {
+        if w.fix_round < w.max_fix_rounds {
+            w.fix_round += 1;
+            let lead = w.lead_agent.clone();
+            let prompt = build_fix_prompt(&w.review_notes, w.fix_round, w.max_fix_rounds);
+            let label = format!("{} ({}/{})", agent_display_name(&lead), w.fix_round, w.max_fix_rounds);
+            step.sends.extend(enter_stage(room, w, "fixing", &lead, label, prompt));
+            return;
+        }
+        w.stage = "unresolved".to_string();
+        w.waiting_agents.clear();
+        push_stage_message(room, "unresolved", None, String::new());
+        step.notice = Notice::new(
+            "لسه فيه ملاحظات مفتوحة",
+            "Open review findings remain",
+            "جولات الإصلاح خلصت والمراجعين لسه طالبين تعديلات.",
+            "The fix rounds ran out and reviewers still ask for changes.",
+        );
+        return;
+    }
+    if !verdicts.contains(&Verdict::Approved) {
+        conclude_unreviewed(room, w, true, step);
+        return;
+    }
+
+    w.stage = "done".to_string();
+    w.waiting_agents.clear();
+    let partial = !missing.is_empty();
+    push_stage_message(room, if partial { "approved_partial" } else { "approved" }, None, missing.clone());
+    step.notice = if partial {
+        Notice::new(
+            "الشغل خلص ومراجعته ناقصة",
+            "Finished with a partial review",
+            &format!("المراجعين اللي ردوا وافقوا. من غير رأي: {missing}."),
+            &format!("The reviewers who answered approved. No verdict from: {missing}."),
+        )
+    } else {
+        Notice::new(
+            "اكتملت مهمة الفريق",
+            "Team task completed",
+            "التنفيذ خلص وكل المراجعين وافقوا.",
+            "Implementation finished and every reviewer approved.",
+        )
+    };
+}
+
+/// Leaves a member in charge as the only editor.
+fn make_lead(room: &mut Room, agent: &str) {
+    for p in &mut room.participants {
+        p.role = if p.agent == agent { "lead" } else { "advisor" }.to_string();
+        if p.agent == agent {
+            p.active = true;
+        }
+    }
+}
+
+/// The Lead ran out mid-work: hand over along the Chain of Command, or wait for the reset. Unfinished
+/// work is never sent to review.
+fn lead_out_of_quota(room: &mut Room, w: &mut TeamWorkflow, usage: &dyn Usage, now: i64, step: &mut Step) {
+    let current = w.lead_agent.clone();
+    let current_name = agent_display_name(&current);
+    if w.original_lead.is_empty() {
+        w.original_lead = current.clone();
+    }
+    if w.limit_recoveries >= MAX_LIMIT_RECOVERIES {
+        w.halt("failed");
+        push_stage_message(room, "limit_paused", Some(&current), current_name.clone());
+        step.notice = Notice::new(
+            &format!("{current_name} وصل للحد تاني"),
+            &format!("{current_name} hit its limit again"),
+            "الغرفة وقفت بعد محاولات كتير. كمّل بنفسك لما الحد يتجدد.",
+            "The room stopped after many attempts. Continue it yourself once the limit resets.",
+        );
+        return;
+    }
+
+    let ids: Vec<String> = room.participants.iter().map(|p| p.agent.clone()).collect();
+    let model_of = |room: &Room, agent: &str| {
+        room.participants.iter().find(|p| p.agent == agent).and_then(|p| p.model.clone())
+    };
+    let successor = pick_next_chain_successor(
+        room.chain_enabled,
+        &w.original_lead,
+        &room.leader_chain,
+        &current,
+        &ids,
+        |cand| {
+            let still_limited = room
+                .participants
+                .iter()
+                .any(|p| p.agent == cand && p.limit_resets_at.map_or(false, |t| now < t));
+            !still_limited && usage.ready(cand, model_of(room, cand).as_deref())
+        },
+    );
+    w.limit_recoveries += 1;
+
+    if let Some(next) = successor {
+        let next_name = agent_display_name(&next);
+        let Some(np) = room.participants.iter().find(|p| p.agent == next).cloned() else {
+            return;
+        };
+        let prompt = build_handoff_prompt(room, &np, w);
+        let stage = w.stage.clone();
+        make_lead(room, &next);
+        if let Some(old) = room.participants.iter_mut().find(|p| p.agent == current) {
+            old.active = false;
+        }
+        push_stage_message(room, "leader_handoff", Some(&next), format!("{current_name} → {next_name}"));
+        w.lead_agent = next.clone();
+        step.sends.extend(arm(room, &next, prompt));
+        w.stage = stage;
+        w.waiting_agents = vec![next];
+        w.round_start_msg_idx = room.messages.len();
+        w.step_started_at = now;
+        step.notice = Notice::new(
+            &format!("القيادة انتقلت لـ {next_name}"),
+            &format!("Leadership moved to {next_name}"),
+            &format!("حد {current_name} خلص، و{next_name} بيكمّل التنفيذ."),
+            &format!("{current_name} hit its limit; {next_name} is continuing the work."),
+        );
+        return;
+    }
+
+    // No deputy can take over: wait for the first lead of the chain, or for this one
+    let target = if room.chain_enabled { w.original_lead.clone() } else { current.clone() };
+    let model = model_of(room, &target);
+    let known = room.participants.iter().find(|p| p.agent == target).and_then(|p| p.limit_resets_at);
+    let mut resume_at = if target != current && !usage.exhausted(&target, model.as_deref()) && known.map_or(true, |t| t <= now) {
+        now + 5_000
+    } else {
+        known
+            .or_else(|| usage.resets_at(&target, model.as_deref()))
+            .map_or(now + FALLBACK_RETRY_MS, |t| t + SAFETY_BUFFER_MS)
+    };
+    // It came back only to stop again at once: the published reset time is not to be trusted
+    if w.limit_recoveries > 1 && now - w.step_started_at < 90_000 {
+        resume_at = resume_at.max(now + FALLBACK_RETRY_MS);
+    }
+    resume_at = resume_at.max(now + 5_000);
+
+    let name = agent_display_name(&target);
+    push_stage_message(room, "waiting_reset", Some(&target), name.clone());
+    w.halt("waiting_reset");
+    w.resume_at = Some(resume_at);
+    w.resume_agent = Some(target);
+    w.step_started_at = now;
+    step.notice = Notice::new(
+        &format!("الغرفة مستنية حد {name} يتجدد"),
+        &format!("Waiting for {name}'s limit to reset"),
+        "هتكمّل لوحدها أول ما الحد يتجدد، طول ما البرنامج مفتوح.",
+        "It continues by itself once the limit resets, as long as this app is open.",
+    );
+}
+
+fn resume_after_reset(room: &mut Room, w: &mut TeamWorkflow, usage: &dyn Usage, now: i64, step: &mut Step) {
+    if w.resume_at.map_or(false, |t| now < t) {
+        return;
+    }
+    let target = w
+        .resume_agent
+        .clone()
+        .filter(|a| room.participants.iter().any(|p| &p.agent == a))
+        .unwrap_or_else(|| w.lead_agent.clone());
+    let Some(p) = room.participants.iter().find(|p| p.agent == target).cloned() else {
+        w.halt("failed");
+        step.changed = true;
+        return;
+    };
+    step.changed = true;
+    if usage.exhausted(&target, p.model.as_deref()) {
+        w.resume_at = Some(
+            usage
+                .resets_at(&target, p.model.as_deref())
+                .map_or(0, |t| t + SAFETY_BUFFER_MS)
+                .max(now + STILL_EXHAUSTED_RETRY_MS),
+        );
+        return;
+    }
+
+    let prompt = build_resume_after_reset_prompt(room, &p, w);
+    make_lead(room, &target);
+    unmute_recovered(room);
+    let stage = w.resume_stage.take().unwrap_or_else(|| "executing".to_string());
+    let name = agent_display_name(&target);
+    push_stage_message(room, "resumed", Some(&target), name.clone());
+    step.sends.extend(arm(room, &target, prompt));
+    w.stage = stage;
+    w.lead_agent = target.clone();
+    w.waiting_agents = vec![target];
+    w.round_start_msg_idx = room.messages.len();
+    w.resume_at = None;
+    w.resume_agent = None;
+    w.step_started_at = now;
+    step.notice = Notice::new(
+        &format!("{name} رجع يكمّل الشغل"),
+        &format!("{name} is working again"),
+        "الحد اتجدد والقائد كمّل من مكان ما وقف.",
+        "The limit reset and the Lead continued from where it stopped.",
+    );
+}
+
+pub fn step_room(room_id: &str, host: &dyn Host) {
+    let Ok(sync) = sync_room_sessions(room_id) else {
+        return;
+    };
+    let now = now_ms();
+    // Fresh numbers matter only when a limit decides what happens next
+    let limit_decides = sync.room.workflow.as_ref().map_or(false, |w| {
+        let lead_stopped = w.is_running()
+            && sync.room.participants.iter().any(|p| p.agent == w.lead_agent && p.turn_state == TurnState::Limit);
+        lead_stopped || (w.is_waiting_reset() && w.resume_at.map_or(true, |t| now >= t))
+    });
+    let usage = LiveUsage::load(limit_decides);
+
+    let step = {
+        let mut guard = store().lock();
+        let Ok(room) = find_room(&mut guard, room_id) else {
+            return;
+        };
+        let step = advance(room, &usage, now);
+        if step.changed {
+            room.updated_at = now;
+            persist(&guard);
+        }
+        step
+    };
+    send_all(room_id, step.sends);
+    if let Some(n) = step.notice {
+        host.notify(&n.ar_title, &n.en_title, &n.ar_body, &n.en_body);
+    }
+    if step.changed {
+        host.room_changed(room_id);
+    }
+}
+
+/// Background driver advancing team rounds, queued messages and limit waits, one thread per room so
+/// a slow one never holds up the others.
 pub fn spawn_team_watcher(app: AppHandle) {
     std::thread::spawn(move || loop {
         std::thread::sleep(Duration::from_millis(1500));
-        let active_room_ids: Vec<String> = {
-            let guard = store().lock();
-            guard
-                .iter()
-                .filter(|r| {
-                    r.workflow
-                        .as_ref()
-                        .map(|w| w.is_running() || w.is_waiting_reset())
-                        .unwrap_or(false)
-                        || r.participants.iter().any(|p| p.working)
-                        || !r.queued_messages.is_empty()
-                })
-                .map(|r| r.id.clone())
-                .collect()
-        };
-        if active_room_ids.is_empty() {
-            continue;
-        }
         if !paths::orca_runtime_json().is_file() {
             continue;
         }
-        for rid in active_room_ids {
-            step_room_orchestrator(&rid, &app);
-        }
+        let busy: Vec<String> = store()
+            .lock()
+            .iter()
+            .filter(|r| room_is_busy(r) || !r.queued_messages.is_empty())
+            .map(|r| r.id.clone())
+            .collect();
+        std::thread::scope(|scope| {
+            for id in &busy {
+                let app = &app;
+                scope.spawn(move || step_room(id, app));
+            }
+        });
     });
 }
 
@@ -2309,57 +2159,53 @@ pub fn spawn_team_watcher(app: AppHandle) {
 // ---------------------------------------------------------------------------
 
 pub fn get_room_detail(room_id: &str) -> Result<Value, String> {
-    let (updated_room, pending_prompts, _) = sync_room_sessions(room_id)?;
+    let RoomSync { room, prompts, activity, offline } = sync_room_sessions(room_id)?;
+    let wf = room.workflow.as_ref();
+    let working = wf.map_or(false, |w| w.is_running()) || room.participants.iter().any(|p| p.working);
+    let state = if !prompts.is_empty() {
+        "waiting"
+    } else if working {
+        "working"
+    } else if wf.map_or(false, |w| w.is_waiting_reset()) {
+        "waiting_reset"
+    } else if wf.map_or(false, |w| w.needs_attention()) {
+        "error"
+    } else {
+        "done"
+    };
 
-    let wf_running = updated_room
-        .workflow
-        .as_ref()
-        .map(|w| w.is_running())
-        .unwrap_or(false);
-    let wf_waiting = updated_room
-        .workflow
-        .as_ref()
-        .map(|w| w.is_waiting_reset())
-        .unwrap_or(false);
-    let working_any = wf_running || updated_room.participants.iter().any(|p| p.working);
-
-    let items: Vec<Value> = updated_room
-        .messages
+    // A reply cut off by Stop is only read afterwards; time puts it back where it was said
+    let mut messages: Vec<&RoomMessage> = room.messages.iter().collect();
+    messages.sort_by_key(|m| m.at);
+    let items: Vec<Value> = messages
         .iter()
-        .map(|m| {
-            if m.role == "note" {
-                json!({
-                    "type": "note",
-                    "tone": "error",
-                    "text": m.text,
-                    "at": m.at,
-                })
-            } else if m.role == "stage" {
-                json!({
-                    "type": "stage",
-                    "stage": m.stage,
-                    "agent": m.agent,
-                    "agentName": m.agent.as_deref().map(agent_display_name),
-                    "text": m.text,
-                    "at": m.at,
-                })
-            } else {
-                json!({
-                    "type": "message",
-                    "role": m.role,
-                    "agent": m.agent,
-                    "agentName": m.agent.as_deref().map(agent_display_name),
-                    "monogram": m.agent.as_deref().map(agent_monogram),
-                    "model": m.model,
-                    "effort": m.effort,
-                    "text": m.text,
-                    "at": m.at,
-                })
-            }
+        .map(|m| match m.role.as_str() {
+            "note" => json!({ "type": "note", "tone": "error", "id": m.id, "text": m.text, "at": m.at }),
+            "stage" => json!({
+                "type": "stage",
+                "id": m.id,
+                "stage": m.stage,
+                "agent": m.agent,
+                "agentName": m.agent.as_deref().map(agent_display_name),
+                "text": m.text,
+                "at": m.at,
+            }),
+            _ => json!({
+                "type": "message",
+                "id": m.id,
+                "role": m.role,
+                "agent": m.agent,
+                "agentName": m.agent.as_deref().map(agent_display_name),
+                "monogram": m.agent.as_deref().map(agent_monogram),
+                "model": m.model,
+                "effort": m.effort,
+                "text": m.text,
+                "at": m.at,
+            }),
         })
         .collect();
 
-    let participants_out: Vec<Value> = updated_room
+    let participants: Vec<Value> = room
         .participants
         .iter()
         .map(|p| {
@@ -2373,30 +2219,34 @@ pub fn get_room_detail(room_id: &str) -> Result<Value, String> {
                 "orcaSessionId": p.orca_session_id,
                 "active": p.active,
                 "working": p.working,
+                "turnState": p.turn_state,
+                "turnStartedAt": p.turn_started_at,
+                "limitResetsAt": p.limit_resets_at,
+                "activity": activity.get(&p.agent),
                 "lastError": p.last_error,
             })
         })
         .collect();
 
-    let workflow_out = updated_room.workflow.as_ref().map(|w| {
-        let waiting_names: Vec<String> = w
-            .waiting_agents
+    let workflow = wf.map(|w| {
+        let waiting_names: Vec<String> = room
+            .participants
             .iter()
-            .filter(|ag| {
-                updated_room
-                    .participants
-                    .iter()
-                    .find(|p| &p.agent == *ag)
-                    .map(|p| p.working)
-                    .unwrap_or(false)
-            })
-            .map(|ag| agent_display_name(ag))
+            .filter(|p| p.working && w.waiting_agents.contains(&p.agent))
+            .map(|p| agent_display_name(&p.agent))
             .collect();
+        let can_continue = !w.is_busy()
+            && w.stage != "awaiting_user"
+            && matches!(w.resume_stage.as_deref(), Some("executing" | "fixing"));
         json!({
             "stage": w.stage,
             "active": w.is_running(),
             "waitingReset": w.is_waiting_reset(),
             "awaitingUser": w.stage == "awaiting_user",
+            "canContinue": can_continue,
+            "canReview": matches!(w.stage.as_str(), "unreviewed" | "unresolved")
+                || (w.stage == "done" && !w.missing_reviews.is_empty())
+                || (!w.is_busy() && w.resume_stage.as_deref() == Some("reviewing")),
             "roundNum": w.round_num,
             "leadAgent": w.lead_agent,
             "originalLead": w.original_lead,
@@ -2404,95 +2254,66 @@ pub fn get_room_detail(room_id: &str) -> Result<Value, String> {
             "resumeAgent": w.resume_agent,
             "resumeAgentName": w.resume_agent.as_deref().map(agent_display_name),
             "waitingNames": waiting_names,
+            "stepStartedAt": w.step_started_at,
             "fixRound": w.fix_round,
             "maxFixRounds": w.max_fix_rounds,
         })
     });
 
     Ok(json!({
-        "id": updated_room.id,
+        "id": room.id,
         "source": "room",
         "isRoom": true,
-        "roomMode": updated_room.mode,
-        "autoExecute": updated_room.auto_execute,
-        "chainEnabled": updated_room.chain_enabled,
-        "leaderChain": updated_room.leader_chain,
-        "workflow": workflow_out,
-        "queuedMessages": updated_room.queued_messages,
+        "roomMode": room.mode,
+        "autoExecute": room.auto_execute,
+        "chainEnabled": room.chain_enabled,
+        "leaderChain": room.leader_chain,
+        "workflow": workflow,
+        "queuedMessages": room.queued_messages,
         "live": true,
         "readOnly": false,
-        "title": updated_room.title,
-        "updatedAt": updated_room.updated_at,
-        "workspace": updated_room.workspace,
-        "workspacePath": updated_room.workspace_path,
-        "working": working_any,
-        "state": if !pending_prompts.is_empty() { "waiting" } else if working_any { "working" } else if wf_waiting { "waiting_reset" } else { "done" },
-        "participants": participants_out,
+        "offline": offline,
+        "title": room.title,
+        "updatedAt": room.updated_at,
+        "workspace": room.workspace,
+        "workspacePath": room.workspace_path,
+        "working": working,
+        "state": state,
+        "participants": participants,
         "items": items,
-        "pendingPrompts": pending_prompts,
+        "pendingPrompts": prompts,
     }))
 }
 
-pub fn set_room_chain(
-    room_id: &str,
-    enabled: bool,
-    deputies: Vec<String>,
-) -> Result<Value, String> {
+pub fn set_room_chain(room_id: &str, enabled: bool, deputies: Vec<String>) -> Result<Value, String> {
     let mut guard = store().lock();
-    let room = guard
-        .iter_mut()
-        .find(|r| r.id == room_id)
-        .ok_or_else(|| "Room not found".to_string())?;
-    let lead_id = room
-        .participants
-        .iter()
-        .find(|p| p.role == "lead")
-        .map(|p| p.agent.clone())
-        .unwrap_or_default();
-    let mut cleaned = Vec::new();
+    let room = find_room(&mut guard, room_id)?;
+    let mut chain: Vec<String> = Vec::new();
     for d in deputies {
-        let trimmed = d.trim().to_string();
-        if !trimmed.is_empty()
-            && trimmed != lead_id
-            && room.participants.iter().any(|p| p.agent == trimmed)
-            && !cleaned.iter().any(|x| x == &trimmed)
-        {
-            cleaned.push(trimmed);
+        let is_deputy = room.participants.iter().any(|p| p.agent == d && p.role != "lead");
+        if is_deputy && !chain.contains(&d) {
+            chain.push(d);
         }
     }
     room.chain_enabled = enabled;
-    room.leader_chain = cleaned.clone();
+    room.leader_chain = chain.clone();
     persist(&guard);
-    Ok(json!({ "ok": true, "chainEnabled": enabled, "leaderChain": cleaned }))
+    Ok(json!({ "ok": true, "chainEnabled": enabled, "leaderChain": chain }))
 }
 
-pub fn set_room_mode(
-    room_id: &str,
-    mode: Option<&str>,
-    auto_execute: Option<bool>,
-) -> Result<Value, String> {
+pub fn set_room_mode(room_id: &str, mode: Option<&str>, auto_execute: Option<bool>) -> Result<Value, String> {
     let mut guard = store().lock();
-    let room = guard
-        .iter_mut()
-        .find(|r| r.id == room_id)
-        .ok_or_else(|| "Room not found".to_string())?;
+    let room = find_room(&mut guard, room_id)?;
     if let Some(m) = mode {
-        room.mode = match m.trim() {
-            "team" => "team".to_string(),
-            _ => "parallel".to_string(),
-        };
+        room.mode = if m.trim() == "team" { "team" } else { "parallel" }.to_string();
     }
     if let Some(ae) = auto_execute {
         room.auto_execute = ae;
-        if let Some(ref mut wf) = room.workflow {
-            wf.auto_execute = ae;
-        }
     }
     ensure_single_lead(&mut room.participants);
-    let out_mode = room.mode.clone();
-    let out_auto = room.auto_execute;
+    let out = json!({ "ok": true, "mode": room.mode, "autoExecute": room.auto_execute });
     persist(&guard);
-    Ok(json!({ "ok": true, "mode": out_mode, "autoExecute": out_auto }))
+    Ok(out)
 }
 
 pub fn update_room_participants(
@@ -2504,115 +2325,144 @@ pub fn update_room_participants(
     active: Option<bool>,
     role: Option<String>,
 ) -> Result<Value, String> {
-    let mut guard = store().lock();
-    let room = guard
-        .iter_mut()
-        .find(|r| r.id == room_id)
-        .ok_or_else(|| "Room not found".to_string())?;
+    let mut left: Option<String> = None;
+    {
+        let mut guard = store().lock();
+        let room = find_room(&mut guard, room_id)?;
+        let is_member = room.participants.iter().any(|p| p.agent == agent);
+        let is_lead = room.participants.iter().any(|p| p.agent == agent && p.role == "lead");
+        let team_busy = room.workflow.as_ref().map_or(false, |w| w.is_busy());
+        let wants_lead = action == "set_lead" || (action == "update" && role.as_deref() == Some("lead"));
+        if team_busy && ((wants_lead && !is_lead) || (action == "remove" && is_lead)) {
+            // Two leads would end up editing the same files
+            return Err("ROOM_BUSY".to_string());
+        }
 
-    match action {
-        "add" => {
-            if !room.participants.iter().any(|p| p.agent == agent) {
-                room.participants.push(RoomParticipant {
-                    agent: agent.to_string(),
-                    model: model.filter(|s| !s.trim().is_empty()),
-                    effort: effort.filter(|s| !s.trim().is_empty()),
-                    role: role.unwrap_or_else(|| "advisor".to_string()),
-                    orca_session_id: None,
-                    active: true,
-                    working: false,
-                    last_error: None,
-                    synced_assistant_count: 0,
-                    last_seen_room_msg_idx: 0,
-                });
+        match action {
+            "add" if !is_member => {
+                let role = if role.as_deref() == Some("lead") && !team_busy { "lead" } else { "advisor" };
+                room.participants
+                    .push(RoomParticipant::new(agent.to_string(), model, effort, "advisor"));
+                if role == "lead" {
+                    make_lead(room, agent);
+                }
                 ensure_single_lead(&mut room.participants);
             }
-        }
-        "remove" => {
-            if room.participants.len() <= 1 {
-                return Err("Room must keep at least one agent".to_string());
-            }
-            room.participants.retain(|p| p.agent != agent);
-            room.leader_chain.retain(|x| x != agent);
-            ensure_single_lead(&mut room.participants);
-        }
-        "set_lead" => {
-            if room.participants.iter().any(|p| p.agent == agent) {
-                for p in &mut room.participants {
-                    if p.agent == agent {
-                        p.role = "lead".to_string();
-                        p.active = true;
-                    } else {
-                        p.role = "advisor".to_string();
-                    }
+            "add" => {}
+            "remove" => {
+                if room.participants.len() <= 1 {
+                    return Err("LAST_MEMBER".to_string());
                 }
+                left = room
+                    .participants
+                    .iter()
+                    .find(|p| p.agent == agent)
+                    .and_then(|p| p.orca_session_id.clone());
+                if left == room.promoted_session {
+                    left = None;
+                }
+                room.participants.retain(|p| p.agent != agent);
                 room.leader_chain.retain(|x| x != agent);
+                if let Some(w) = room.workflow.as_mut() {
+                    w.waiting_agents.retain(|x| x != agent);
+                }
+                ensure_single_lead(&mut room.participants);
             }
-        }
-        "update" => {
-            if let Some(p) = room.participants.iter_mut().find(|x| x.agent == agent) {
-                if let Some(a) = active {
-                    if !(room.mode == "team" && p.role == "lead") {
-                        p.active = a;
+            "set_lead" | "update" => {
+                let is_team = room.mode == "team";
+                if let Some(p) = room.participants.iter_mut().find(|x| x.agent == agent) {
+                    if let Some(on) = active.filter(|_| !(is_team && is_lead)) {
+                        p.active = on;
+                        if on {
+                            p.limit_resets_at = None;
+                            p.last_error = None;
+                        }
+                    }
+                    if action == "update" {
+                        if let Some(m) = model {
+                            p.model = Some(m).filter(|s| !s.trim().is_empty());
+                        }
+                        if let Some(e) = effort {
+                            p.effort = Some(e).filter(|s| !s.trim().is_empty());
+                        }
                     }
                 }
-                if model.is_some() {
-                    p.model = model.filter(|s| !s.trim().is_empty());
-                }
-                if effort.is_some() {
-                    p.effort = effort.filter(|s| !s.trim().is_empty());
-                }
-            }
-            if let Some(ref r) = role {
-                if r == "lead" && room.participants.iter().any(|p| p.agent == agent) {
-                    for p in &mut room.participants {
-                        p.role = if p.agent == agent {
-                            "lead".to_string()
-                        } else {
-                            "advisor".to_string()
-                        };
-                    }
+                if wants_lead && is_member {
+                    make_lead(room, agent);
                     room.leader_chain.retain(|x| x != agent);
                 }
             }
+            _ => return Err("Unknown participant action".to_string()),
         }
-        _ => return Err("Unknown participant action".to_string()),
+        persist(&guard);
     }
-    persist(&guard);
+    if let Some(sid) = left {
+        hide_sessions(&[sid.clone()]);
+        std::thread::spawn(move || orca_rpc::stop_session(&sid));
+    }
     Ok(json!({ "ok": true }))
 }
 
+/// Stops every member for real: the running turns, the messages waiting behind them in Orca, and
+/// anything still on its way there. Unsent texts come back so they can be put into the composer.
 pub fn cancel_room(room_id: &str) -> Result<Value, String> {
-    let sids: Vec<String> = {
+    let (sessions, mut dropped) = {
         let mut guard = store().lock();
-        let Some(room) = guard.iter_mut().find(|r| r.id == room_id) else {
-            return Err("Room not found".to_string());
-        };
-        if let Some(ref mut wf) = room.workflow {
-            if wf.is_running() || wf.is_waiting_reset() {
-                wf.stage = "cancelled".to_string();
-                wf.waiting_agents.clear();
-                wf.resume_at = None;
-                wf.resume_agent = None;
-                wf.resume_stage = None;
-                push_stage_message(room, "cancelled", None, String::new());
-            }
-        }
-        room.queued_messages.clear();
-        let mut out = Vec::new();
-        for p in &mut room.participants {
-            p.working = false;
-            if let Some(sid) = &p.orca_session_id {
-                out.push(sid.clone());
-            }
-        }
+        let room = find_room(&mut guard, room_id)?;
+        let result = mark_stopped(room);
         persist(&guard);
-        out
+        result
     };
-    for sid in sids {
-        let _ = orca_rpc::cancel_session(&sid);
+    let stops: Vec<_> = sessions
+        .into_iter()
+        .map(|(agent, sid)| std::thread::spawn(move || (agent, orca_rpc::stop_session(&sid), sid)))
+        .collect();
+    let mut still_running = Vec::new();
+    for handle in stops {
+        let Ok((agent, result, sid)) = handle.join() else { continue };
+        last_idle_sync().lock().remove(&sid);
+        // An unreachable Orca has nothing running
+        let unreachable = result.as_ref().err().map_or(false, |e| e.starts_with("Orca runtime unreachable"));
+        if !unreachable && !result.map_or(false, |r| r.stopped) {
+            still_running.push(agent);
+        }
     }
-    Ok(json!({ "ok": true }))
+    if !still_running.is_empty() {
+        let mut guard = store().lock();
+        if let Ok(room) = find_room(&mut guard, room_id) {
+            for agent in &still_running {
+                push_stage_message(room, "stop_failed", Some(agent), String::new());
+            }
+            persist(&guard);
+        }
+    }
+    let _ = sync_room_sessions(room_id);
+    dropped.retain(|t| !t.trim().is_empty());
+    Ok(json!({ "ok": still_running.is_empty(), "dropped": dropped, "stillRunning": still_running }))
+}
+
+/// Puts the room at rest and returns the chats to stop plus the user's messages that never went out.
+/// Forgetting the pending message IDs is what makes a hand-over still in flight stop itself.
+fn mark_stopped(room: &mut Room) -> (Vec<(String, String)>, Vec<String>) {
+    let was_busy = room_is_busy(room);
+    if let Some(w) = room.workflow.as_mut().filter(|w| w.is_busy()) {
+        let resume = w.resume_stage.clone().filter(|_| w.is_waiting_reset());
+        w.halt("cancelled");
+        w.resume_stage = resume.or(w.resume_stage.take());
+    }
+    let sessions = room
+        .participants
+        .iter()
+        .filter_map(|p| Some((p.agent.clone(), p.orca_session_id.clone()?)))
+        .collect();
+    for p in room.participants.iter_mut().filter(|p| p.working) {
+        p.settle(TurnState::Interrupted, None);
+    }
+    let dropped = room.queued_messages.drain(..).map(|q| q.text).collect();
+    if was_busy {
+        push_stage_message(room, "cancelled", None, String::new());
+    }
+    (sessions, dropped)
 }
 
 pub fn rename_room(room_id: &str, title: &str) -> Result<Value, String> {
@@ -2621,136 +2471,87 @@ pub fn rename_room(room_id: &str, title: &str) -> Result<Value, String> {
         return Err("Empty title".to_string());
     }
     let mut guard = store().lock();
-    let room = guard
-        .iter_mut()
-        .find(|r| r.id == room_id)
-        .ok_or_else(|| "Room not found".to_string())?;
-    room.title = clean;
+    find_room(&mut guard, room_id)?.title = clean;
     persist(&guard);
     Ok(json!({ "ok": true }))
 }
 
 pub fn delete_room(room_id: &str) -> Result<Value, String> {
-    let mut guard = store().lock();
-    guard.retain(|r| r.id != room_id);
-    persist(&guard);
+    let removed = {
+        let mut guard = store().lock();
+        let Some(at) = guard.iter().position(|r| r.id == room_id) else {
+            return Ok(json!({ "ok": true }));
+        };
+        let room = guard.remove(at);
+        persist(&guard);
+        room
+    };
+    let sessions: Vec<String> =
+        removed.participants.iter().filter_map(|p| p.orca_session_id.clone()).collect();
+    // A chat that existed before it became a room goes back to the list; the room's own chats do not
+    let own: Vec<String> = sessions
+        .iter()
+        .filter(|sid| removed.promoted_session.as_ref() != Some(*sid))
+        .cloned()
+        .collect();
+    hide_sessions(&own);
+    for sid in sessions {
+        std::thread::spawn(move || orca_rpc::stop_session(&sid));
+    }
     Ok(json!({ "ok": true }))
 }
 
-pub fn promote_session_to_room(
-    orca_id: &str,
-    new_agent: ParticipantSpec,
-) -> Result<Value, String> {
+pub fn promote_session_to_room(orca_id: &str, new_agent: ParticipantSpec) -> Result<Value, String> {
     let sid = sessions::parse_orca_session_id(orca_id)?;
     let detail = sessions::build_orca_detail(&sid)?;
-    let orig_agent = detail
-        .get("agent")
-        .and_then(|v| v.as_str())
-        .unwrap_or("codex")
-        .to_string();
-    let title = detail
-        .get("title")
-        .and_then(|v| v.as_str())
-        .unwrap_or("Room")
-        .to_string();
-    let workspace = detail
-        .get("workspace")
-        .and_then(|v| v.as_str())
-        .unwrap_or("~")
-        .to_string();
-    let ws_path = detail
-        .get("workspacePath")
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty())
-        .map(|s| s.to_string())
-        .unwrap_or_else(|| paths::home_dir().to_string_lossy().to_string());
+    let text_of = |v: &Value, key: &str| {
+        v.get(key).and_then(|x| x.as_str()).filter(|s| !s.is_empty()).map(|s| s.to_string())
+    };
+    let agent = text_of(&detail, "agent").unwrap_or_else(|| "codex".into());
+    let model = text_of(&detail, "model");
+    let effort = text_of(&detail, "effort");
 
     let mut messages = Vec::new();
-    let mut assistant_cnt = 0usize;
-    if let Some(items) = detail.get("items").and_then(|v| v.as_array()) {
-        for it in items {
-            if it.get("type").and_then(|v| v.as_str()) == Some("message") {
-                let role = it.get("role").and_then(|v| v.as_str()).unwrap_or("user");
-                let src_idx = if role == "assistant" {
-                    let cur = assistant_cnt;
-                    assistant_cnt += 1;
-                    Some(cur)
-                } else {
-                    None
-                };
-                messages.push(RoomMessage {
-                    id: Uuid::new_v4().to_string(),
-                    role: role.to_string(),
-                    agent: if role == "assistant" {
-                        Some(orig_agent.clone())
-                    } else {
-                        None
-                    },
-                    model: detail
-                        .get("model")
-                        .and_then(|v| v.as_str())
-                        .map(|s| s.to_string()),
-                    effort: detail
-                        .get("effort")
-                        .and_then(|v| v.as_str())
-                        .map(|s| s.to_string()),
-                    stage: None,
-                    source_idx: src_idx,
-                    text: it
-                        .get("text")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .to_string(),
-                    at: it.get("at").and_then(|v| v.as_i64()).unwrap_or_else(now_ms),
-                });
-            }
+    for it in detail.get("items").and_then(|v| v.as_array()).into_iter().flatten() {
+        if it.get("type").and_then(|v| v.as_str()) != Some("message") {
+            continue;
         }
+        let from_agent = it.get("role").and_then(|v| v.as_str()) == Some("assistant");
+        let mut msg = RoomMessage::plain(
+            if from_agent { "assistant" } else { "user" },
+            &text_of(it, "text").unwrap_or_default(),
+        );
+        if from_agent {
+            msg.agent = Some(agent.clone());
+            msg.model = model.clone();
+            msg.effort = effort.clone();
+            msg.source_item = text_of(it, "itemId");
+        }
+        msg.at = it.get("at").and_then(|v| v.as_i64()).unwrap_or(msg.at);
+        messages.push(msg);
+    }
+
+    let mut lead = RoomParticipant::new(agent.clone(), model, effort, "lead");
+    lead.orca_session_id = Some(sid.clone());
+    lead.last_seen_room_msg_idx = messages.len();
+    let mut participants = vec![lead];
+    if new_agent.agent != agent {
+        participants.push(RoomParticipant::new(new_agent.agent, new_agent.model, new_agent.effort, "advisor"));
     }
 
     let now = now_ms();
     let room_id = format!("room:{}", Uuid::new_v4());
-    let mut participants = vec![RoomParticipant {
-        agent: orig_agent.clone(),
-        model: detail
-            .get("model")
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string()),
-        effort: detail
-            .get("effort")
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string()),
-        role: "lead".to_string(),
-        orca_session_id: Some(sid),
-        active: true,
-        working: false,
-        last_error: None,
-        synced_assistant_count: assistant_cnt,
-        last_seen_room_msg_idx: messages.len(),
-    }];
-    if new_agent.agent != orig_agent {
-        participants.push(RoomParticipant {
-            agent: new_agent.agent,
-            model: new_agent.model.filter(|s| !s.trim().is_empty()),
-            effort: new_agent.effort.filter(|s| !s.trim().is_empty()),
-            role: "advisor".to_string(),
-            orca_session_id: None,
-            active: true,
-            working: false,
-            last_error: None,
-            synced_assistant_count: 0,
-            last_seen_room_msg_idx: 0,
-        });
-    }
-
     let room = Room {
         id: room_id.clone(),
-        title,
-        workspace,
-        workspace_path: ws_path,
+        title: text_of(&detail, "title").unwrap_or_else(|| "Room".into()),
+        workspace: text_of(&detail, "workspace").unwrap_or_else(|| "~".into()),
+        workspace_path: text_of(&detail, "workspacePath")
+            .unwrap_or_else(|| paths::home_dir().to_string_lossy().to_string()),
         mode: "team".to_string(),
         auto_execute: false,
         chain_enabled: false,
         leader_chain: Vec::new(),
+        promoted_session: Some(sid.clone()),
         created_at: now,
         updated_at: now,
         participants,
@@ -2758,13 +2559,13 @@ pub fn promote_session_to_room(
         queued_messages: Vec::new(),
         workflow: None,
     };
-
     {
         let mut guard = store().lock();
         guard.insert(0, room);
         persist(&guard);
     }
-
+    // The room now decides what happens at a limit; a rule left on the single chat would clash
+    let _ = auto_continue::clear_rule(&sid);
     Ok(json!({ "ok": true, "id": room_id }))
 }
 
@@ -2772,121 +2573,368 @@ pub fn promote_session_to_room(
 mod tests {
     use super::*;
 
-    #[test]
-    fn verdict_parser_handles_explicit_and_fallback_reviews() {
-        assert!(!review_needs_changes("Everything looks clean.\nVERDICT: APPROVED"));
-        assert!(review_needs_changes("Found a null deref in handler.\nVERDICT: CHANGES_NEEDED"));
-        assert!(!review_needs_changes("Checked all files, no issues found."));
-        assert!(review_needs_changes("There is a critical bug in auth check."));
+    struct FakeUsage {
+        out: Vec<&'static str>,
+        resets_at: Option<i64>,
     }
 
-    #[test]
-    fn single_lead_invariant_always_enforced() {
-        let mut parts = vec![
-            RoomParticipant {
-                agent: "antigravity".into(),
-                model: None,
-                effort: None,
-                role: "advisor".into(),
-                orca_session_id: None,
-                active: true,
-                working: false,
-                last_error: None,
-                synced_assistant_count: 0,
-                last_seen_room_msg_idx: 0,
-            },
-            RoomParticipant {
-                agent: "codex".into(),
-                model: None,
-                effort: None,
-                role: "advisor".into(),
-                orca_session_id: None,
-                active: true,
-                working: false,
-                last_error: None,
-                synced_assistant_count: 0,
-                last_seen_room_msg_idx: 0,
-            },
-        ];
-        ensure_single_lead(&mut parts);
-        assert_eq!(parts[0].role, "lead");
-        assert_eq!(parts[1].role, "advisor");
+    impl Usage for FakeUsage {
+        fn ready(&self, agent: &str, _: Option<&str>) -> bool {
+            !self.out.contains(&agent)
+        }
+        fn exhausted(&self, agent: &str, _: Option<&str>) -> bool {
+            self.out.contains(&agent)
+        }
+        fn resets_at(&self, _: &str, _: Option<&str>) -> Option<i64> {
+            self.resets_at
+        }
     }
 
-    #[test]
-    fn streaming_messages_update_in_place_without_truncation_or_duplicates() {
-        let mut room = Room {
+    const OK: FakeUsage = FakeUsage { out: Vec::new(), resets_at: None };
+
+    fn room(agents: &[&str], auto_execute: bool) -> Room {
+        let mut participants: Vec<_> = agents
+            .iter()
+            .map(|a| RoomParticipant::new(a.to_string(), None, None, "advisor"))
+            .collect();
+        ensure_single_lead(&mut participants);
+        for p in &mut participants {
+            p.orca_session_id = Some(format!("sid-{}", p.agent));
+        }
+        Room {
             id: "room:test".into(),
             title: "Test".into(),
             workspace: "~".into(),
             workspace_path: ".".into(),
             mode: "team".into(),
-            auto_execute: false,
+            auto_execute,
             chain_enabled: false,
             leader_chain: Vec::new(),
+            promoted_session: None,
             created_at: 1,
             updated_at: 1,
-            participants: vec![RoomParticipant {
-                agent: "codex".into(),
-                model: None,
-                effort: None,
-                role: "lead".into(),
-                orca_session_id: Some("sid-1".into()),
-                active: true,
-                working: true,
-                last_error: None,
-                synced_assistant_count: 0,
-                last_seen_room_msg_idx: 0,
-            }],
+            participants,
             messages: Vec::new(),
             queued_messages: Vec::new(),
             workflow: None,
-        };
+        }
+    }
 
-        // Poll 1: partial 1-letter stream while still working
-        assert!(apply_live_assistant_messages(&mut room, "codex", &[("ر".into(), 10)], true));
-        assert_eq!(room.messages.len(), 1);
-        assert_eq!(room.messages[0].text, "ر");
+    fn member<'a>(r: &'a mut Room, agent: &str) -> &'a mut RoomParticipant {
+        r.participants.iter_mut().find(|p| p.agent == agent).unwrap()
+    }
 
-        // Poll 2: complete finished reply updates the EXACT same message in place!
-        assert!(apply_live_assistant_messages(
-            &mut room,
-            "codex",
-            &[("رأيي إن كلود يبقى القائد وأنا المراجع.".into(), 12)],
-            false
-        ));
-        assert_eq!(room.messages.len(), 1);
-        assert_eq!(room.messages[0].text, "رأيي إن كلود يبقى القائد وأنا المراجع.");
-        assert!(!room.participants[0].working);
+    /// Ends a member's turn the way a real sync would.
+    fn end(r: &mut Room, agent: &str, state: TurnState, text: &str) {
+        if !text.is_empty() {
+            let id = Uuid::new_v4().to_string();
+            apply_replies(r, agent, &[AssistantItem { id, text: text.into(), at: now_ms() }]);
+        }
+        let err = (state == TurnState::Limit).then(|| RATE_LIMIT.to_string());
+        let p = member(r, agent);
+        assert!(p.working, "{agent} has no turn to end");
+        p.settle(state, err);
+    }
+
+    fn stage(r: &Room) -> &str {
+        &r.workflow.as_ref().unwrap().stage
+    }
+
+    fn sent_to(step: &Step) -> Vec<&str> {
+        step.sends.iter().map(|s| s.agent.as_str()).collect()
+    }
+
+    fn step(r: &mut Room) -> Step {
+        advance(r, &OK, now_ms())
+    }
+
+    /// Discussion done, lead executing.
+    fn executing(agents: &[&str]) -> Room {
+        let mut r = room(agents, true);
+        open_user_turn(&mut r, "ابني الصفحة", &[]);
+        for a in agents {
+            end(&mut r, a, TurnState::Done, "plan");
+        }
+        assert_eq!(sent_to(&step(&mut r)), [agents[0]]);
+        assert_eq!(stage(&r), "executing");
+        r
+    }
+
+    #[test]
+    fn full_team_run_discusses_executes_reviews_fixes_and_approves() {
+        let mut r = executing(&["codex", "claude", "antigravity"]);
+        end(&mut r, "codex", TurnState::Done, "built it");
+        let s = step(&mut r);
+        assert_eq!(sent_to(&s), ["claude"]);
+        assert!(s.sends[0].prompt.contains("ابني الصفحة") && s.sends[0].prompt.contains("built it"));
+        end(&mut r, "claude", TurnState::Done, "missing a check\nVERDICT: CHANGES_NEEDED");
+        let s = step(&mut r);
+        assert_eq!(sent_to(&s), ["antigravity"]);
+        assert!(!s.sends[0].prompt.contains("missing a check"), "reviews must stay blind");
+        end(&mut r, "antigravity", TurnState::Done, "fine\nVERDICT: APPROVED");
+        let s = step(&mut r);
+        assert_eq!((stage(&r), sent_to(&s)), ("fixing", vec!["codex"]));
+        assert!(s.sends[0].prompt.contains("missing a check"));
+        end(&mut r, "codex", TurnState::Done, "fixed");
+        assert_eq!(sent_to(&step(&mut r)), ["claude"]);
+        end(&mut r, "claude", TurnState::Done, "VERDICT: APPROVED");
+        step(&mut r);
+        end(&mut r, "antigravity", TurnState::Done, "VERDICT: APPROVED");
+        let s = step(&mut r);
+        assert_eq!(stage(&r), "done");
+        assert_eq!(r.messages.last().unwrap().stage.as_deref(), Some("approved"));
+        assert!(s.notice.is_some() && s.sends.is_empty());
+    }
+
+    #[test]
+    fn nothing_advances_while_a_member_is_still_working() {
+        let mut r = room(&["codex", "claude"], true);
+        assert_eq!(open_user_turn(&mut r, "hi", &[]).len(), 2);
+        end(&mut r, "codex", TurnState::Done, "a");
+        let s = step(&mut r);
+        assert!(s.sends.is_empty() && !s.changed);
+        assert_eq!(stage(&r), "discussing");
+    }
+
+    #[test]
+    fn failed_lead_never_starts_execution_or_review() {
+        let mut r = room(&["codex", "claude"], true);
+        open_user_turn(&mut r, "hi", &[]);
+        end(&mut r, "codex", TurnState::Failed, "");
+        end(&mut r, "claude", TurnState::Done, "idea");
+        assert!(step(&mut r).sends.is_empty());
+        assert_eq!(stage(&r), "awaiting_user");
+
+        let mut r = executing(&["codex", "claude"]);
+        end(&mut r, "codex", TurnState::Failed, "half");
+        let s = step(&mut r);
+        assert!(s.sends.is_empty() && s.notice.is_some());
+        assert_eq!(stage(&r), "failed");
+        // Continue picks the work up again instead of starting over
+        let sends = open_execution(&mut r);
+        assert!(sends[0].prompt.contains("Continue Execution"));
+        assert_eq!(stage(&r), "executing");
+    }
+
+    #[test]
+    fn a_failed_round_does_not_lose_the_message() {
+        let mut r = room(&["codex", "claude"], false);
+        open_user_turn(&mut r, "سؤال مهم", &[]);
+        end(&mut r, "codex", TurnState::Failed, "");
+        end(&mut r, "claude", TurnState::Failed, "");
+        step(&mut r);
+        assert_eq!(stage(&r), "failed");
+        let retry = open_discussion(&mut r, "", true);
+        assert_eq!(retry.len(), 2);
+        assert!(retry.iter().all(|s| s.prompt.contains("سؤال مهم")));
+    }
+
+    #[test]
+    fn silent_or_failed_reviewers_never_count_as_approval() {
+        let mut r = executing(&["codex", "claude", "antigravity"]);
+        end(&mut r, "codex", TurnState::Done, "built");
+        step(&mut r);
+        end(&mut r, "claude", TurnState::Failed, "");
+        step(&mut r);
+        end(&mut r, "antigravity", TurnState::Done, "I looked at a few files.");
+        step(&mut r);
+        assert_eq!(stage(&r), "unreviewed");
+
+        let mut r = executing(&["codex", "claude", "antigravity"]);
+        end(&mut r, "codex", TurnState::Done, "built");
+        step(&mut r);
+        end(&mut r, "claude", TurnState::Limit, "");
+        step(&mut r);
+        end(&mut r, "antigravity", TurnState::Done, "VERDICT: APPROVED");
+        step(&mut r);
+        let last = r.messages.last().unwrap();
+        assert_eq!(last.stage.as_deref(), Some("approved_partial"));
+        assert!(last.text.contains("Claude"));
+    }
+
+    #[test]
+    fn open_findings_after_the_last_fix_round_are_reported() {
+        let mut r = executing(&["codex", "claude"]);
+        for _ in 0..=DEFAULT_MAX_FIX_ROUNDS {
+            end(&mut r, "codex", TurnState::Done, "try");
+            step(&mut r);
+            end(&mut r, "claude", TurnState::Done, "VERDICT: CHANGES_NEEDED");
+            step(&mut r);
+        }
+        assert_eq!(stage(&r), "unresolved");
+    }
+
+    #[test]
+    fn limited_lead_hands_over_then_waits_and_the_first_lead_returns() {
+        let mut r = executing(&["claude", "codex"]);
+        r.chain_enabled = true;
+        r.leader_chain = vec!["codex".into()];
+        let now = now_ms();
+        member(&mut r, "claude").limit_resets_at = Some(now + 3_600_000);
+        end(&mut r, "claude", TurnState::Limit, "half of it");
+        let s = step(&mut r);
+        assert_eq!((stage(&r), sent_to(&s)), ("executing", vec!["codex"]));
+        assert!(s.sends[0].prompt.contains("half of it"));
+        assert_eq!(member(&mut r, "codex").role, "lead");
+        assert!(!member(&mut r, "claude").active);
+
+        member(&mut r, "codex").limit_resets_at = Some(now + 7_200_000);
+        end(&mut r, "codex", TurnState::Limit, "more of it");
+        let s = step(&mut r);
+        assert!(s.sends.is_empty());
+        assert_eq!(stage(&r), "waiting_reset");
+        let w = r.workflow.clone().unwrap();
+        assert_eq!(w.resume_agent.as_deref(), Some("claude"));
+        assert!(w.resume_at.unwrap() >= now + 3_600_000);
+
+        assert!(advance(&mut r, &OK, now + 60_000).sends.is_empty());
+        // Usage still says "out" at the promised time: wait more instead of burning an attempt
+        let out = FakeUsage { out: vec!["claude"], resets_at: None };
+        let due = w.resume_at.unwrap() + 1;
+        assert!(advance(&mut r, &out, due).sends.is_empty());
+        assert!(r.workflow.as_ref().unwrap().resume_at.unwrap() > due);
+        let s = advance(&mut r, &OK, due + STILL_EXHAUSTED_RETRY_MS + 1);
+        assert_eq!((stage(&r), sent_to(&s)), ("executing", vec!["claude"]));
+        assert!(s.sends[0].prompt.contains("more of it"));
+        assert_eq!(member(&mut r, "claude").role, "lead");
+    }
+
+    #[test]
+    fn limited_advisor_is_set_aside_and_rejoins_after_the_reset() {
+        let mut r = room(&["codex", "claude"], false);
+        open_user_turn(&mut r, "hi", &[]);
+        member(&mut r, "claude").limit_resets_at = Some(now_ms() - 1);
+        end(&mut r, "claude", TurnState::Limit, "");
+        end(&mut r, "codex", TurnState::Done, "ok");
+        step(&mut r);
+        assert!(!member(&mut r, "claude").active);
+        let sends = open_user_turn(&mut r, "next", &[]);
+        assert_eq!(sends.len(), 2, "claude is back once its limit reset");
+    }
+
+    #[test]
+    fn stop_ends_everything_and_returns_unsent_messages() {
+        let mut r = executing(&["codex", "claude"]);
+        r.queued_messages.push(QueuedRoomMessage { id: "q".into(), text: "بعدين".into(), targets: vec![], at: 1 });
+        let (sessions, dropped) = mark_stopped(&mut r);
+        assert_eq!(sessions.len(), 2);
+        assert_eq!(dropped, ["بعدين"]);
+        assert!(!room_is_busy(&r));
+        assert_eq!(member(&mut r, "codex").pending_message_id, None);
+        for _ in 0..3 {
+            let s = step(&mut r);
+            assert!(s.sends.is_empty() && !s.changed);
+        }
+        assert!(open_execution(&mut r)[0].prompt.contains("Continue Execution"));
+    }
+
+    #[test]
+    fn stopping_a_limit_wait_cancels_the_timer_and_can_continue_later() {
+        let mut r = executing(&["codex", "claude"]);
+        end(&mut r, "codex", TurnState::Limit, "");
+        step(&mut r);
+        assert_eq!(stage(&r), "waiting_reset");
+        mark_stopped(&mut r);
+        assert!(advance(&mut r, &OK, now_ms() + 86_400_000).sends.is_empty());
+        assert!(open_execution(&mut r)[0].prompt.contains("Continue Execution"));
+    }
+
+    #[test]
+    fn queued_messages_run_in_order_with_their_recipients() {
+        let mut r = executing(&["codex", "claude"]);
+        for (text, targets) in [("one", vec!["claude".to_string()]), ("two", vec![])] {
+            r.queued_messages.push(QueuedRoomMessage { id: text.into(), text: text.into(), targets, at: 1 });
+        }
+        end(&mut r, "codex", TurnState::Done, "built");
+        step(&mut r);
+        end(&mut r, "claude", TurnState::Done, "VERDICT: APPROVED");
+        assert!(step(&mut r).sends.is_empty());
+        assert_eq!(sent_to(&step(&mut r)), ["claude"]);
+        assert!(step(&mut r).sends.is_empty(), "two waits for one");
+        end(&mut r, "claude", TurnState::Done, "x");
+        assert_eq!(step(&mut r).sends.len(), 2);
+    }
+
+    #[test]
+    fn stale_reports_cannot_end_a_newer_turn() {
+        let mut r = room(&["codex"], false);
+        let first = open_user_turn(&mut r, "a", &[]).remove(0).message_id;
+        member(&mut r, "codex").turn_state = TurnState::Running;
+        let done = turns::report_for_message(&turns::tests::page("completed", Some("success"), vec![]), "m1");
+        assert!(!apply_turn(&mut r, "codex", "older", &done, false));
+        assert!(member(&mut r, "codex").working);
+        assert!(apply_turn(&mut r, "codex", &first, &done, false));
+        assert_eq!(member(&mut r, "codex").turn_state, TurnState::Done);
+    }
+
+    #[test]
+    fn replies_stream_in_place_and_never_repeat() {
+        let mut r = room(&["codex"], false);
+        let it = |id: &str, text: &str, at| AssistantItem { id: id.into(), text: text.into(), at };
+        assert!(apply_replies(&mut r, "codex", &[it("i1", "ر", 10)]));
+        assert!(apply_replies(&mut r, "codex", &[it("i1", "رأيي كذا", 10), it("i2", "ok", 12)]));
+        // The page scrolled: the first reply is gone and another arrived
+        assert!(apply_replies(&mut r, "codex", &[it("i2", "ok", 12), it("i3", "ok", 14)]));
+        assert!(!apply_replies(&mut r, "codex", &[it("i2", "ok", 12), it("i3", "ok", 14)]));
+        let texts: Vec<_> = r.messages.iter().map(|m| m.text.as_str()).collect();
+        assert_eq!(texts, ["رأيي كذا", "ok", "ok"]);
+    }
+
+    #[test]
+    fn transcripts_saved_by_older_versions_are_not_duplicated() {
+        let mut r = room(&["codex"], false);
+        let mut old = RoomMessage::plain("assistant", "old reply");
+        old.agent = Some("codex".into());
+        old.at = 100;
+        r.messages.push(old);
+        let it = |id: &str, text: &str, at| AssistantItem { id: id.into(), text: text.into(), at };
+        apply_replies(&mut r, "codex", &[it("i0", "older, cut in the old file", 50), it("i1", "old reply", 100)]);
+        assert_eq!(r.messages.len(), 1);
+        assert!(apply_replies(&mut r, "codex", &[it("i2", "new", 200)]));
+        assert_eq!(r.messages.len(), 2);
+    }
+
+    #[test]
+    fn mentions_match_whole_names_only() {
+        let r = room(&["opencode", "opencode2", "codex"], false);
+        assert_eq!(mentioned_agents("@opencode2 شوف ده", &r.participants), ["opencode2"]);
+        assert_eq!(mentioned_agents("@opencode شوف", &r.participants), ["opencode"]);
+        assert!(mentioned_agents("mail me@codexhq.com", &r.participants).is_empty());
+        assert_eq!(mentioned_agents("@codex، و@OpenCode", &r.participants), ["codex", "opencode"]);
+    }
+
+    #[test]
+    fn restart_resumes_sent_turns_and_releases_lost_ones() {
+        let mut r = room(&["codex", "claude"], false);
+        open_user_turn(&mut r, "hi", &[]);
+        member(&mut r, "claude").orca_session_id = None;
+        let mut rooms = vec![r];
+        recover_after_restart(&mut rooms);
+        assert!(member(&mut rooms[0], "codex").working);
+        assert_eq!(member(&mut rooms[0], "claude").turn_state, TurnState::Interrupted);
+    }
+
+    #[test]
+    fn verdicts_are_read_strictly() {
+        assert_eq!(parse_verdict("All clean.\nVERDICT: APPROVED"), Verdict::Approved);
+        assert_eq!(parse_verdict("**VERDICT: CHANGES_NEEDED**"), Verdict::ChangesNeeded);
+        assert_eq!(parse_verdict("VERDICT: NOT APPROVED"), Verdict::ChangesNeeded);
+        assert_eq!(parse_verdict("Checked all files, no issues found."), Verdict::Approved);
+        assert_eq!(parse_verdict("There is a critical bug in auth."), Verdict::ChangesNeeded);
+        assert_eq!(parse_verdict("I will start by reading the files"), Verdict::Unclear);
+        assert_eq!(parse_verdict(""), Verdict::Unclear);
     }
 
     #[test]
     fn chain_of_command_follows_order_and_respects_toggle() {
-        let parts = vec!["claude".into(), "codex".into(), "antigravity".into(), "opencode2".into()];
-        let deputies = vec!["codex".into(), "antigravity".into()];
-
-        // Chain OFF -> never hands off (freezes for Lead reset)
-        assert_eq!(
-            pick_next_chain_successor(false, "claude", &deputies, "claude", &parts, |_| true),
-            None
-        );
-
-        // Chain ON -> Claude hits limit -> hands off to #2 (Codex)
-        assert_eq!(
-            pick_next_chain_successor(true, "claude", &deputies, "claude", &parts, |_| true),
-            Some("codex".into())
-        );
-
-        // Codex already exhausted -> skips to #3 (Antigravity), never touches OpenCode2 (not in chain)
-        assert_eq!(
-            pick_next_chain_successor(true, "claude", &deputies, "claude", &parts, |a| a != "codex"),
-            Some("antigravity".into())
-        );
-
-        // Everyone in chain exhausted -> returns None (triggers wait for Lead #1 reset!)
-        assert_eq!(
-            pick_next_chain_successor(true, "claude", &deputies, "antigravity", &parts, |_| true),
-            None
-        );
+        let parts = ["claude", "codex", "antigravity", "opencode2"].map(String::from);
+        let deputies = ["codex", "antigravity"].map(String::from);
+        let pick = |on, cur: &str, ready: fn(&str) -> bool| {
+            pick_next_chain_successor(on, "claude", &deputies, cur, &parts, ready)
+        };
+        assert_eq!(pick(false, "claude", |_| true), None);
+        assert_eq!(pick(true, "claude", |_| true).as_deref(), Some("codex"));
+        assert_eq!(pick(true, "claude", |a| a != "codex").as_deref(), Some("antigravity"));
+        assert_eq!(pick(true, "antigravity", |_| true), None);
     }
 }

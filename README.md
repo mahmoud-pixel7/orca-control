@@ -8,12 +8,12 @@ A minimal, native Windows desktop control center for **Orca** AI agents — buil
 
 ## Key Features · أهم المميزات
 
-- **Single Unified Screen:** Live Limit Radar in the top bar (supports any number of Orca providers — pin or hide any provider dynamically), deduplicated conversation sidebar, and full chat canvas with zero page clutter.
+- **Single Unified Screen:** Conversations grouped by what needs you first, the limits left for every provider in the side column (show or hide any), and the chat itself.
 - **Multi-Agent Rooms & Seamless Handoffs:** Start a live chat with one agent, hand off mid-conversation to another agent when a usage limit is hit, or open a **Multi-Agent Room** with 2+ agents collaborating inside one conversation — each with its own **Model** and **Reasoning Effort**.
 - **Workspace Folder Picker:** Pick any local project folder right when starting a chat or room, with quick-access recent folders.
 - **Built-in Hex Voice Dictation:** Native microphone button inside the chat composer wired directly to Hex's local `/dictations` API (with live level feedback and zero clipboard hijacking).
 - **Pending Approval Alerts:** Automatically surfaces agents waiting for permission or questions at the top of the window (plus native Windows desktop notifications when minimized to tray) with one-click Allow / Deny responses.
-- **Low-RAM Headless Engine Control:** Launch and run Orca in **Headless (Low-RAM)** mode without its full desktop GUI, switch to full Orca Desktop anytime, trim optional Orca background services, and auto-repair stale agent binary paths after desktop updates.
+- **Low-RAM Headless Engine Control:** Launch and run Orca in **Headless (Low-RAM)** mode without its full desktop GUI, switch to full Orca Desktop anytime, trim optional Orca background services, and repair stale agent paths automatically after an agent updates — while Orca is running, without a restart.
 - **Read-Only Archive Continuity:** Browse local Codex, Claude, OpenCode, and Antigravity archives without duplicating live Orca sessions — and continue any archived conversation in a new live session with real carried-over context.
 - **100% Local & Private:** Zero external network calls, zero telemetry, zero hardcoded user paths, and zero modification of Orca application binaries.
 
@@ -48,6 +48,7 @@ Double-click `orca-control.exe` (or pin a shortcut to your Desktop / Taskbar). C
 
 ```text
 ui/                  Minimalist bilingual HTML/CSS/JS frontend (bundled into the executable)
+ui/js/               core (state, helpers), side, home, chat, popovers, voice, main (events, start-up)
 ui/fonts/            Open-source OFL fonts (IBM Plex Sans Arabic + Instrument Serif)
 src-tauri/src/       Native Rust backend:
   orca_rpc.rs          Named-pipe RPC client, CLI runner, canonical operation envelopes
@@ -55,6 +56,10 @@ src-tauri/src/       Native Rust backend:
   limits.rs            Dynamic provider-agnostic usage limits + Codex local fallback
   sessions.rs          Live sessions, approval scanner, model catalogs, deduplicated archives
   rooms.rs             Multi-agent room orchestrator with shared cross-agent context
+  turns.rs             What an agent's turn is doing: running, finished, stopped, failed, limit reached
+  auto_continue.rs     Waiting for a limit to reset, or switching to a backup agent
+  storage.rs           Crash-safe saving and loading of the app's files
+  live_tests.rs        Opt-in checks against a real Orca (ORCA_LIVE_WS=<folder>, --ignored)
   sqlite_win.rs        Zero-dependency wrapper around Windows winsqlite3.dll
   paths.rs             Dynamic OS path discovery (no hardcoded usernames)
   prefs.rs             Persistent user preferences (theme, language, pinned limits, workspaces)
