@@ -203,8 +203,8 @@ fn codex_local_fallback() -> Option<Value> {
     None
 }
 
-/// Claude Desktop records a usage sample every ~5 minutes while running; treat samples within 20 min as live.
-const CLAUDE_DESKTOP_FRESH_MS: i64 = 20 * 60 * 1000;
+/// Allow two five-minute samples plus a small delay before marking a reading stale.
+const CLAUDE_READING_FRESH_MS: i64 = 12 * 60 * 1000;
 const CLAUDE_USAGE_MAX_BYTES: u64 = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -298,7 +298,7 @@ fn latest_claude_desktop_sample(
     }
     let sample = best?;
     if let Some(limit) = max_age_ms {
-        if now.saturating_sub(sample.timestamp_ms) > limit {
+        if now.saturating_sub(sample.timestamp_ms) >= limit {
             return None;
         }
     }
@@ -515,7 +515,7 @@ pub fn build_dynamic_limits(
             let mut updated_at = raw_obj.and_then(|o| o.get("updatedAt")).and_then(|v| v.as_i64());
             let mut source = "orca";
             if key == "claude" && !claude_uses_managed {
-                if let Some((sample, _)) = claude_desktop_reading(now, Some(CLAUDE_DESKTOP_FRESH_MS)) {
+                if let Some((sample, _)) = claude_desktop_reading(now, Some(CLAUDE_READING_FRESH_MS)) {
                     if sample.timestamp_ms > updated_at.unwrap_or(0) {
                         let mut next_s = claude_desktop_window(sample.session_used, 300);
                         let mut next_w = claude_desktop_window(sample.weekly_used, 10080);
@@ -601,7 +601,7 @@ pub fn build_dynamic_limits(
                 && !claude_uses_managed
                 && matches!(status_code, "unavailable" | "fetching" | "after_run" | "network" | "orca_down")
             {
-                claude_desktop_reading(now, Some(CLAUDE_DESKTOP_FRESH_MS))
+                claude_desktop_reading(now, Some(CLAUDE_READING_FRESH_MS))
             } else {
                 None
             };
@@ -647,7 +647,8 @@ pub fn build_dynamic_limits(
                     "plan": if kept { raw_obj.and_then(|o| o.get("planType")).and_then(|v| v.as_str()).map(agent_display_name) } else { None },
                     "session": if kept { session } else { Value::Null },
                     "weekly": if kept { weekly } else { Value::Null },
-                    "updatedAt": raw_obj.and_then(|o| o.get("updatedAt")).and_then(|v| v.as_i64()).filter(|&t| t > 0),
+                    // A failed Claude request is timestamped at the attempt, not at the last sample.
+                    "updatedAt": if key == "claude" { None } else { raw_obj.and_then(|o| o.get("updatedAt")).and_then(|v| v.as_i64()).filter(|&t| t > 0) },
                     "errorCode": status_code,
                     "errorText": if raw_error.is_empty() { Value::Null } else { json!(orca_rpc::truncate_clean(raw_error, 160)) },
                 })
@@ -711,6 +712,15 @@ fn merge_saved_at(
     let mut changed = false;
     for p in limits["providers"].as_array_mut().into_iter().flatten() {
         let Some(id) = p["id"].as_str().map(str::to_string) else { continue };
+        // Orca can keep reporting "ok" for a cached result. Compare its actual age
+        // before choosing the newest reading for display.
+        if id == "claude" && p["live"] == true
+            && p["updatedAt"].as_i64().is_some_and(|t| now.saturating_sub(t) >= CLAUDE_READING_FRESH_MS)
+        {
+            p["live"] = json!(false);
+            p["stale"] = json!(true);
+            p["status"] = json!("stale");
+        }
         let status = p["status"].as_str().unwrap_or("").to_string();
         if p["live"] == json!(true) {
             if p["source"] == json!("claude-desktop") {
@@ -840,20 +850,58 @@ mod tests {
         });
         std::fs::write(&path, body.to_string()).unwrap();
 
-        let fresh = latest_claude_desktop_sample(&[path.clone()], "org-a", now, Some(CLAUDE_DESKTOP_FRESH_MS)).unwrap();
+        let fresh = latest_claude_desktop_sample(&[path.clone()], "org-a", now, Some(CLAUDE_READING_FRESH_MS)).unwrap();
         assert_eq!(fresh.session_used, Some(88.0));
         assert_eq!(fresh.weekly_used, Some(64.0));
         assert_eq!(fresh.timestamp_ms, now - 3 * 60_000);
 
         // Stale past max_age_ms is rejected for live mode, accepted when max_age_ms is None
-        let later = now + 25 * 60_000;
-        assert!(latest_claude_desktop_sample(&[path.clone()], "org-a", later, Some(CLAUDE_DESKTOP_FRESH_MS)).is_none());
+        let later = fresh.timestamp_ms + 12 * 60_000;
+        let fresh_at = |at| latest_claude_desktop_sample(std::slice::from_ref(&path), "org-a", at, Some(CLAUDE_READING_FRESH_MS));
+        assert!(fresh_at(later - 1).is_some());
+        assert!(fresh_at(later).is_none());
         let older = latest_claude_desktop_sample(&[path.clone()], "org-a", later, None).unwrap();
         assert_eq!(older.session_used, Some(88.0));
 
         // Wrong org returns None
         assert!(latest_claude_desktop_sample(&[path], "org-unknown", now, None).is_none());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn claude_keeps_sample_time_when_refresh_fails_and_recovers_on_new_reading() {
+        let now = 1_800_000_000_000_i64;
+        let at = now - 12 * 60_000;
+        let mut saved = Map::new();
+        let failed = claude(json!({
+            "status": "error", "usageMetadata": { "failureKind": "stale-token" },
+            "updatedAt": now, "weekly": { "usedPercent": 57 }
+        }));
+        assert!(failed["updatedAt"].is_null());
+        let desktop = ClaudeDesktopSample {
+            timestamp_ms: at, session_used: Some(2.0), weekly_used: Some(64.0),
+        };
+        let (shown, _) = merge_saved_at(
+            json!({ "providers": [failed] }), &mut saved, now, Some((desktop, None)),
+        );
+        let p = &shown["providers"][0];
+        assert_eq!(p["status"], "stale");
+        assert_eq!(p["updatedAt"], at);
+        assert_eq!(p["weekly"]["usedPercent"], 64.0);
+
+        let ok = |timestamp: i64| json!({ "providers": [{
+            "id": "claude", "status": "ok", "live": true, "stale": false,
+            "available": true, "updatedAt": timestamp, "weekly": { "usedPercent": 65 }
+        }] });
+        let (old, _) = merge_saved_at(ok(at), &mut saved, now, None);
+        assert_eq!(old["providers"][0]["status"], "stale");
+        let (new, _) = merge_saved_at(ok(now), &mut saved, now, None);
+        assert_eq!(new["providers"][0]["status"], "ok");
+        assert_eq!(new["providers"][0]["updatedAt"], now);
+        let retry = claude(json!({ "status": "error", "updatedAt": now + 5000 }));
+        let (last, _) = merge_saved_at(json!({ "providers": [retry] }), &mut saved, now + 5000, None);
+        assert_eq!(last["providers"][0]["updatedAt"], now);
+        assert_eq!(last["providers"][0]["status"], "stale");
     }
 
     #[test]
@@ -877,7 +925,7 @@ mod tests {
                 "buckets": []
             }]
         });
-        assert!(merge_saved_at(orca_live, &mut saved, now, None).1);
+        assert!(merge_saved_at(orca_live, &mut saved, now - 60 * 60_000, None).1);
 
         // Fresh Claude Desktop reading before reset keeps Orca's reset times
         let desktop_live = json!({

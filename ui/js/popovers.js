@@ -82,9 +82,14 @@ const PANELS = {
       return `<div class="lim"><div><span>${esc(label)}</span><b class="${levelOf(used)}">${esc(t('usedOf', used))}</b></div>${meter(used)}${win.resetsAt > Date.now() ? `<small>${esc(t('resets', fmtReset(win.resetsAt)))}</small>` : ''}</div>`;
     };
     const bars = pr.buckets && pr.buckets.length ? pr.buckets.map((b) => bar(bucketName(b), b.window)).join('') : bar(t('session5h'), pr.session) + bar(t('weekly'), pr.weekly);
+    const when = pr.id === 'claude' && pr.available && pr.updatedAt > 0 && Number.isFinite(new Date(pr.updatedAt).getTime())
+      ? fmtDate(pr.updatedAt, { dateStyle: 'medium', timeStyle: 'short' })
+      : '';
+    const hint = pr.id === 'claude' ? t('claudeStaleHint') : t('staleHint', pr.name);
     return (
       `<div class="pop-line"><h2>${esc(pr.name)}${pr.plan ? ` · ${esc(pr.plan)}` : ''}</h2><span class="hint">${esc(limitStatus(pr.status))}</span></div>` +
-      `${bars}${pr.stale ? `<p class="hint">${esc(t('staleHint', pr.name))}</p>` : ''}<button class="btn sm quiet" data-act="hide-provider" data-arg="${esc(pr.id)}" type="button">${esc(t('hideLimit'))}</button>`
+      (when ? `<div class="pop-line"><span>${esc(t('readingTime'))}</span><bdi>${esc(when)}</bdi></div>` : '') +
+      `${bars}${pr.stale ? `<p class="hint">${esc(hint)}</p>` : ''}<button class="btn sm quiet" data-act="hide-provider" data-arg="${esc(pr.id)}" type="button">${esc(t('hideLimit'))}</button>`
     );
   },
 

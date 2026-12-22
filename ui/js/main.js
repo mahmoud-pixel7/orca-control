@@ -22,6 +22,7 @@ async function refreshState(force) {
         S.prefs.recentWorkspaces = st.prefs.recentWorkspaces;
       }
       renderShell();
+      if (S.popover?.kind === 'limit' && S.popover.arg === 'claude') renderPopover();
       renderHome();
       if (S.mode === 'chat') {
         renderStatus();
