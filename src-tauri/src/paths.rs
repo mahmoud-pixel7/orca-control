@@ -73,6 +73,33 @@ pub fn claude_projects_dir() -> PathBuf {
     home_dir().join(".claude").join("projects")
 }
 
+pub fn claude_credentials_file() -> PathBuf {
+    home_dir().join(".claude").join(".credentials.json")
+}
+
+/// Locates Claude Desktop's local `plan-usage-history.json` files (empty in unit tests).
+pub fn claude_usage_history_files() -> Vec<PathBuf> {
+    if cfg!(test) {
+        return Vec::new();
+    }
+    let mut files = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(local_app_data().join("Claude-Data")) {
+        for entry in entries.flatten() {
+            let candidate = entry.path().join("plan-usage-history.json");
+            if candidate.is_file() {
+                files.push(candidate);
+            }
+        }
+    }
+    let roaming_candidate = roaming_app_data()
+        .join("Claude")
+        .join("plan-usage-history.json");
+    if roaming_candidate.is_file() {
+        files.push(roaming_candidate);
+    }
+    files
+}
+
 pub fn opencode_db() -> PathBuf {
     home_dir()
         .join(".local")

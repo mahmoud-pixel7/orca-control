@@ -77,11 +77,11 @@ pub fn get_status(force: bool) -> Value {
     cache_get_or_load("orca:status", Duration::from_secs(4), force, load_status)
 }
 
-pub fn load_accounts() -> Value {
+pub fn load_accounts(refresh_usage: bool) -> Value {
     // Same request `orca account list` makes, without starting the command line for it
     let direct = orca_rpc::runtime_rpc(
         "accounts.list",
-        json!({ "refreshUsage": false, "refreshStaleUsage": true }),
+        json!({ "refreshUsage": refresh_usage, "refreshStaleUsage": true }),
         14_000,
     );
     match direct {
@@ -107,7 +107,9 @@ pub fn load_accounts() -> Value {
 }
 
 pub fn get_accounts(force: bool) -> Value {
-    cache_get_or_load("orca:accounts", Duration::from_secs(12), force, load_accounts)
+    cache_get_or_load("orca:accounts", Duration::from_secs(12), force, || {
+        load_accounts(force)
+    })
 }
 
 /// The agents Orca found and the user did not switch off, in Orca's own order.

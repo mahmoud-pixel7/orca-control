@@ -27,11 +27,12 @@ const folderName = (path) => String(path || '').replace(/[\\/]+$/, '').split(/[\
 
 function agentCard(a) {
   const on = S.picked.some((p) => p.agent === a.id);
-  const pair = limitPair(providerOf(a.id));
+  const prov = providerOf(a.id);
+  const pair = limitPair(prov);
   const foot = !a.available ? esc(t('signin')) : pair.length ? limitCells(pair) : esc(t('ready'));
   return (
     `<button class="agent-card" data-agent="${agentKey(a.id)}" data-pick-agent="${esc(a.id)}" data-sort-id="${esc(a.id)}" title="${esc(t('dragHint'))}" data-focus="pick-${esc(a.id)}" aria-pressed="${on}"${a.available ? '' : ' disabled'} type="button">` +
-    `${mark(a.id)}<b>${esc(a.name)}</b><span class="tick">${IC.check}</span><span class="foot">${foot}</span></button>`
+    `${mark(a.id)}<b>${esc(a.name)}</b><span class="tick">${IC.check}</span><span class="foot${prov && prov.stale ? ' stale' : ''}">${foot}</span></button>`
   );
 }
 

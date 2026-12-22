@@ -6,7 +6,7 @@ use serde_json::{json, Map, Value};
 use std::collections::HashSet;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 pub fn agent_display_name(id: &str) -> String {
@@ -203,6 +203,164 @@ fn codex_local_fallback() -> Option<Value> {
     None
 }
 
+/// Claude Desktop records a usage sample every ~5 minutes while running; treat samples within 20 min as live.
+const CLAUDE_DESKTOP_FRESH_MS: i64 = 20 * 60 * 1000;
+const CLAUDE_USAGE_MAX_BYTES: u64 = 16 * 1024 * 1024;
+
+#[derive(Debug, Clone, PartialEq)]
+struct ClaudeDesktopSample {
+    timestamp_ms: i64,
+    session_used: Option<f64>,
+    weekly_used: Option<f64>,
+}
+
+/// Reads the signed-in Claude org ID and subscription plan from `~/.claude/.credentials.json`
+/// without retaining any secret token.
+fn read_claude_account_identity(path: &Path) -> Option<(String, Option<String>)> {
+    let meta = std::fs::metadata(path).ok()?;
+    if meta.len() > 1024 * 1024 {
+        return None;
+    }
+    let text = std::fs::read_to_string(path).ok()?;
+    let val: Value = serde_json::from_str(&text).ok()?;
+    let oauth = val.get("claudeAiOauth")?.as_object()?;
+    let org = oauth
+        .get("organizationUuid")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?
+        .to_string();
+    let plan = oauth
+        .get("subscriptionType")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(agent_display_name);
+    Some((org, plan))
+}
+
+/// Picks the newest Claude Desktop usage sample for the exact `expected_org`.
+fn latest_claude_desktop_sample(
+    files: &[PathBuf],
+    expected_org: &str,
+    now: i64,
+    max_age_ms: Option<i64>,
+) -> Option<ClaudeDesktopSample> {
+    let mut best: Option<ClaudeDesktopSample> = None;
+    for path in files {
+        let Ok(meta) = std::fs::metadata(path) else {
+            continue;
+        };
+        if meta.len() == 0 || meta.len() > CLAUDE_USAGE_MAX_BYTES {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(path) else {
+            continue;
+        };
+        let Ok(root) = serde_json::from_str::<Value>(&text) else {
+            continue;
+        };
+        let Some(samples) = root.get("samples").and_then(|v| v.as_array()) else {
+            continue;
+        };
+        for sample in samples {
+            if sample.get("org").and_then(|v| v.as_str()) != Some(expected_org) {
+                continue;
+            }
+            let Some(t) = sample.get("t").and_then(|v| v.as_i64()) else {
+                continue;
+            };
+            if t <= 0 || t > now + 5 * 60 * 1000 {
+                continue;
+            }
+            let Some(u) = sample.get("u").and_then(|v| v.as_object()) else {
+                continue;
+            };
+            let session_used = u
+                .get("fh")
+                .and_then(|v| v.as_f64())
+                .map(|v| v.clamp(0.0, 100.0));
+            let weekly_used = u
+                .get("sd")
+                .and_then(|v| v.as_f64())
+                .map(|v| v.clamp(0.0, 100.0));
+            if session_used.is_none() && weekly_used.is_none() {
+                continue;
+            }
+            if best.as_ref().map_or(true, |b| t > b.timestamp_ms) {
+                best = Some(ClaudeDesktopSample {
+                    timestamp_ms: t,
+                    session_used,
+                    weekly_used,
+                });
+            }
+        }
+    }
+    let sample = best?;
+    if let Some(limit) = max_age_ms {
+        if now.saturating_sub(sample.timestamp_ms) > limit {
+            return None;
+        }
+    }
+    Some(sample)
+}
+
+fn claude_desktop_reading(now: i64, max_age_ms: Option<i64>) -> Option<(ClaudeDesktopSample, Option<String>)> {
+    let files = paths::claude_usage_history_files();
+    if files.is_empty() {
+        return None;
+    }
+    let (org, plan) = read_claude_account_identity(&paths::claude_credentials_file())?;
+    let sample = latest_claude_desktop_sample(&files, &org, now, max_age_ms)?;
+    Some((sample, plan))
+}
+
+fn claude_desktop_window(used: Option<f64>, minutes: i64) -> Value {
+    match used {
+        Some(u) => json!({
+            "usedPercent": u,
+            "windowMinutes": minutes,
+            "resetsAt": Value::Null,
+            "resetDescription": Value::Null,
+        }),
+        None => Value::Null,
+    }
+}
+
+/// Preserves a previously known reset time on a Claude Desktop reading when the sample still
+/// belongs to that same window (taken before the reset time and usage has not dropped back down).
+fn carry_resets_if_valid(window: &mut Value, prev: &Value, sample_t: i64, now: i64) {
+    let Some(w_obj) = window.as_object_mut() else {
+        return;
+    };
+    if w_obj.get("resetsAt").and_then(|v| v.as_i64()).is_some() {
+        return;
+    }
+    let Some(prev_obj) = prev.as_object() else {
+        return;
+    };
+    let Some(prev_resets) = prev_obj.get("resetsAt").and_then(|v| v.as_i64()).filter(|&r| r > 0) else {
+        return;
+    };
+    if sample_t >= prev_resets {
+        return;
+    }
+    if now < prev_resets {
+        if let (Some(cur_u), Some(prev_u)) = (
+            w_obj.get("usedPercent").and_then(|v| v.as_f64()),
+            prev_obj.get("usedPercent").and_then(|v| v.as_f64()),
+        ) {
+            if cur_u + 1.0 < prev_u {
+                return;
+            }
+        }
+    }
+    w_obj.insert("resetsAt".into(), json!(prev_resets));
+    if let Some(desc) = prev_obj.get("resetDescription").filter(|v| v.is_string()) {
+        w_obj.insert("resetDescription".into(), desc.clone());
+    }
+}
+
 /// Maps Orca installed agent IDs to rate-limit provider keys.
 pub fn provider_for_agent(agent_id: &str) -> &str {
     match agent_id {
@@ -293,6 +451,13 @@ pub fn build_dynamic_limits(
         }
     }
 
+    let now = now_ms();
+    let claude_uses_managed = data
+        .pointer("/claude/activeAccountId")
+        .and_then(|v| v.as_str())
+        .map(|s| !s.is_empty())
+        .unwrap_or(false);
+
     let mut providers = Vec::new();
     for key in keys {
         let raw = rate_limits.get(&key);
@@ -345,6 +510,28 @@ pub fn build_dynamic_limits(
                     }
                 }
             }
+            let mut session = parse_limit_window(raw_obj.and_then(|o| o.get("session")));
+            let mut weekly = parse_limit_window(raw_obj.and_then(|o| o.get("weekly")));
+            let mut updated_at = raw_obj.and_then(|o| o.get("updatedAt")).and_then(|v| v.as_i64());
+            let mut source = "orca";
+            if key == "claude" && !claude_uses_managed {
+                if let Some((sample, _)) = claude_desktop_reading(now, Some(CLAUDE_DESKTOP_FRESH_MS)) {
+                    if sample.timestamp_ms > updated_at.unwrap_or(0) {
+                        let mut next_s = claude_desktop_window(sample.session_used, 300);
+                        let mut next_w = claude_desktop_window(sample.weekly_used, 10080);
+                        carry_resets_if_valid(&mut next_s, &session, sample.timestamp_ms, now);
+                        carry_resets_if_valid(&mut next_w, &weekly, sample.timestamp_ms, now);
+                        if !next_s.is_null() {
+                            session = next_s;
+                        }
+                        if !next_w.is_null() {
+                            weekly = next_w;
+                        }
+                        updated_at = Some(sample.timestamp_ms);
+                        source = "claude-desktop";
+                    }
+                }
+            }
             json!({
                 "id": key,
                 "name": agent_display_name(&key),
@@ -353,12 +540,12 @@ pub fn build_dynamic_limits(
                 "live": true,
                 "stale": false,
                 "status": "ok",
-                "source": "orca",
+                "source": source,
                 "plan": plan,
-                "session": parse_limit_window(raw_obj.and_then(|o| o.get("session"))),
-                "weekly": parse_limit_window(raw_obj.and_then(|o| o.get("weekly"))),
+                "session": session,
+                "weekly": weekly,
                 "buckets": buckets_out,
-                "updatedAt": raw_obj.and_then(|o| o.get("updatedAt")).and_then(|v| v.as_i64()),
+                "updatedAt": updated_at,
                 "errorCode": Value::Null,
                 "errorText": Value::Null,
             })
@@ -410,24 +597,61 @@ pub fn build_dynamic_limits(
                 ("unavailable", "network") => "network",
                 (code, _) => code,
             };
-            let kept = matches!(status_code, "unavailable" | "fetching" | "after_run" | "network") && !(session.is_null() && weekly.is_null());
-            let status_code = if kept { "stale" } else { status_code };
-            json!({
-                "id": key,
-                "name": agent_display_name(&key),
-                "monogram": agent_monogram(&key),
-                "available": kept,
-                "live": false,
-                "stale": kept,
-                "status": status_code,
-                "source": Value::Null,
-                "plan": if kept { raw_obj.and_then(|o| o.get("planType")).and_then(|v| v.as_str()).map(agent_display_name) } else { None },
-                "session": if kept { session } else { Value::Null },
-                "weekly": if kept { weekly } else { Value::Null },
-                "updatedAt": raw_obj.and_then(|o| o.get("updatedAt")).and_then(|v| v.as_i64()).filter(|&t| t > 0),
-                "errorCode": status_code,
-                "errorText": if raw_error.is_empty() { Value::Null } else { json!(orca_rpc::truncate_clean(raw_error, 160)) },
-            })
+            let desktop_live = if key == "claude"
+                && !claude_uses_managed
+                && matches!(status_code, "unavailable" | "fetching" | "after_run" | "network" | "orca_down")
+            {
+                claude_desktop_reading(now, Some(CLAUDE_DESKTOP_FRESH_MS))
+            } else {
+                None
+            };
+            if let Some((sample, creds_plan)) = desktop_live {
+                let mut next_s = claude_desktop_window(sample.session_used, 300);
+                let mut next_w = claude_desktop_window(sample.weekly_used, 10080);
+                carry_resets_if_valid(&mut next_s, &session, sample.timestamp_ms, now);
+                carry_resets_if_valid(&mut next_w, &weekly, sample.timestamp_ms, now);
+                let plan = raw_obj
+                    .and_then(|o| o.get("planType"))
+                    .and_then(|v| v.as_str())
+                    .map(agent_display_name)
+                    .or(creds_plan);
+                json!({
+                    "id": key,
+                    "name": agent_display_name(&key),
+                    "monogram": agent_monogram(&key),
+                    "available": true,
+                    "live": true,
+                    "stale": false,
+                    "status": "ok",
+                    "source": "claude-desktop",
+                    "plan": plan,
+                    "session": next_s,
+                    "weekly": next_w,
+                    "buckets": [],
+                    "updatedAt": sample.timestamp_ms,
+                    "errorCode": Value::Null,
+                    "errorText": Value::Null,
+                })
+            } else {
+                let kept = matches!(status_code, "unavailable" | "fetching" | "after_run" | "network") && !(session.is_null() && weekly.is_null());
+                let status_code = if kept { "stale" } else { status_code };
+                json!({
+                    "id": key,
+                    "name": agent_display_name(&key),
+                    "monogram": agent_monogram(&key),
+                    "available": kept,
+                    "live": false,
+                    "stale": kept,
+                    "status": status_code,
+                    "source": Value::Null,
+                    "plan": if kept { raw_obj.and_then(|o| o.get("planType")).and_then(|v| v.as_str()).map(agent_display_name) } else { None },
+                    "session": if kept { session } else { Value::Null },
+                    "weekly": if kept { weekly } else { Value::Null },
+                    "updatedAt": raw_obj.and_then(|o| o.get("updatedAt")).and_then(|v| v.as_i64()).filter(|&t| t > 0),
+                    "errorCode": status_code,
+                    "errorText": if raw_error.is_empty() { Value::Null } else { json!(orca_rpc::truncate_clean(raw_error, 160)) },
+                })
+            }
         };
 
         if let Some(obj) = entry.as_object_mut() {
@@ -435,6 +659,9 @@ pub fn build_dynamic_limits(
             obj.insert("visible".into(), json!(visible));
             obj.insert("pinned".into(), json!(is_pinned));
             obj.insert("hidden".into(), json!(is_hidden));
+            if key == "claude" && claude_uses_managed {
+                obj.insert("managedAccount".into(), json!(true));
+            }
         }
         providers.push(entry);
     }
@@ -457,7 +684,9 @@ pub fn with_saved_readings(limits: Value) -> Value {
     let mut saved = SAVED
         .get_or_init(|| Mutex::new(crate::storage::load_json(&saved_file()).unwrap_or_default()))
         .lock();
-    let (limits, changed) = merge_saved(limits, &mut saved);
+    let now = now_ms();
+    let claude_stale_desktop = claude_desktop_reading(now, None);
+    let (limits, changed) = merge_saved_at(limits, &mut saved, now, claude_stale_desktop);
     if changed {
         if let Ok(body) = serde_json::to_string(&*saved) {
             let _ = crate::storage::atomic_write(&saved_file(), &body);
@@ -466,31 +695,86 @@ pub fn with_saved_readings(limits: Value) -> Value {
     limits
 }
 
-const READING: [&str; 4] = ["session", "weekly", "buckets", "plan"];
+const READING: [&str; 5] = ["session", "weekly", "buckets", "plan", "updatedAt"];
 
-fn merge_saved(mut limits: Value, saved: &mut Map<String, Value>) -> (Value, bool) {
+#[cfg(test)]
+fn merge_saved(limits: Value, saved: &mut Map<String, Value>) -> (Value, bool) {
+    merge_saved_at(limits, saved, now_ms(), None)
+}
+
+fn merge_saved_at(
+    mut limits: Value,
+    saved: &mut Map<String, Value>,
+    now: i64,
+    claude_desktop_any: Option<(ClaudeDesktopSample, Option<String>)>,
+) -> (Value, bool) {
     let mut changed = false;
     for p in limits["providers"].as_array_mut().into_iter().flatten() {
         let Some(id) = p["id"].as_str().map(str::to_string) else { continue };
         let status = p["status"].as_str().unwrap_or("").to_string();
         if p["live"] == json!(true) {
+            if p["source"] == json!("claude-desktop") {
+                if let Some(last) = saved.get(&id).cloned() {
+                    let sample_t = p["updatedAt"].as_i64().unwrap_or(now);
+                    carry_resets_if_valid(&mut p["session"], &last["session"], sample_t, now);
+                    carry_resets_if_valid(&mut p["weekly"], &last["weekly"], sample_t, now);
+                    if p["plan"].is_null() && !last["plan"].is_null() {
+                        p["plan"] = last["plan"].clone();
+                    }
+                }
+            }
             let reading: Map<String, Value> = READING.iter().map(|k| (k.to_string(), p[*k].clone())).collect();
             let reading = Value::Object(reading);
             if saved.get(&id) != Some(&reading) {
                 saved.insert(id, reading);
                 changed = true;
             }
-        } else if matches!(status.as_str(), "unavailable" | "fetching" | "after_run" | "network" | "orca_down") {
-            let Some(last) = saved.get(&id) else { continue };
+        } else if matches!(status.as_str(), "signin" | "no_subscription") {
+            // Another account may sign in next: its limits are not these
+            changed |= saved.remove(&id).is_some();
+        } else if matches!(status.as_str(), "unavailable" | "fetching" | "after_run" | "network" | "orca_down" | "stale") {
+            let saved_entry = saved.get(&id).cloned();
+            let saved_at = saved_entry.as_ref().and_then(|v| v["updatedAt"].as_i64()).unwrap_or(0);
+            let cur_at = if status == "stale" { p["updatedAt"].as_i64().unwrap_or(0) } else { 0 };
+            if id == "claude" && p.get("managedAccount") != Some(&json!(true)) {
+                if let Some((ref sample, ref creds_plan)) = claude_desktop_any {
+                    if sample.timestamp_ms > saved_at && sample.timestamp_ms > cur_at {
+                        let mut next_s = claude_desktop_window(sample.session_used, 300);
+                        let mut next_w = claude_desktop_window(sample.weekly_used, 10080);
+                        if let Some(ref last) = saved_entry {
+                            carry_resets_if_valid(&mut next_s, &last["session"], sample.timestamp_ms, now);
+                            carry_resets_if_valid(&mut next_w, &last["weekly"], sample.timestamp_ms, now);
+                        }
+                        carry_resets_if_valid(&mut next_s, &p["session"], sample.timestamp_ms, now);
+                        carry_resets_if_valid(&mut next_w, &p["weekly"], sample.timestamp_ms, now);
+                        p["session"] = next_s;
+                        p["weekly"] = next_w;
+                        p["buckets"] = json!([]);
+                        p["updatedAt"] = json!(sample.timestamp_ms);
+                        if p["plan"].is_null() {
+                            p["plan"] = creds_plan
+                                .as_ref()
+                                .map(|s| json!(s))
+                                .or_else(|| saved_entry.as_ref().map(|l| l["plan"].clone()))
+                                .unwrap_or(Value::Null);
+                        }
+                        p["available"] = json!(true);
+                        p["stale"] = json!(true);
+                        p["status"] = json!("stale");
+                        continue;
+                    }
+                }
+            }
+            if status == "stale" && saved_at <= cur_at {
+                continue;
+            }
+            let Some(last) = saved_entry else { continue };
             for k in READING {
                 p[k] = last[k].clone();
             }
             p["available"] = json!(true);
             p["stale"] = json!(true);
             p["status"] = json!("stale");
-        } else if matches!(status.as_str(), "signin" | "no_subscription") {
-            // Another account may sign in next: its limits are not these
-            changed |= saved.remove(&id).is_some();
         }
     }
     (limits, changed)
@@ -538,5 +822,107 @@ mod tests {
         assert!(merge_saved(one("signin", false, Value::Null), &mut saved).1);
         let (shown, _) = merge_saved(one("after_run", false, Value::Null), &mut saved);
         assert_eq!(shown["providers"][0]["available"], json!(false));
+    }
+
+    #[test]
+    fn claude_desktop_sample_matches_org_and_freshness() {
+        let dir = std::env::temp_dir().join(format!("orca-claude-usage-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("plan-usage-history.json");
+        let now: i64 = 1_800_000_000_000;
+        let body = json!({
+            "version": 2,
+            "samples": [
+                { "t": now - 10 * 60_000, "org": "org-a", "u": { "fh": 42, "sd": 51 } },
+                { "t": now - 2 * 60_000, "org": "org-b", "u": { "fh": 99, "sd": 99 } },
+                { "t": now - 3 * 60_000, "org": "org-a", "u": { "fh": 88, "sd": 64 } }
+            ]
+        });
+        std::fs::write(&path, body.to_string()).unwrap();
+
+        let fresh = latest_claude_desktop_sample(&[path.clone()], "org-a", now, Some(CLAUDE_DESKTOP_FRESH_MS)).unwrap();
+        assert_eq!(fresh.session_used, Some(88.0));
+        assert_eq!(fresh.weekly_used, Some(64.0));
+        assert_eq!(fresh.timestamp_ms, now - 3 * 60_000);
+
+        // Stale past max_age_ms is rejected for live mode, accepted when max_age_ms is None
+        let later = now + 25 * 60_000;
+        assert!(latest_claude_desktop_sample(&[path.clone()], "org-a", later, Some(CLAUDE_DESKTOP_FRESH_MS)).is_none());
+        let older = latest_claude_desktop_sample(&[path.clone()], "org-a", later, None).unwrap();
+        assert_eq!(older.session_used, Some(88.0));
+
+        // Wrong org returns None
+        assert!(latest_claude_desktop_sample(&[path], "org-unknown", now, None).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn claude_desktop_carries_still_valid_resets_only() {
+        let now: i64 = 1_800_000_000_000;
+        let resets_5h = now + 30 * 60_000;
+        let resets_wk = now + 2 * 86_400_000;
+        let mut saved = Map::new();
+        let orca_live = json!({
+            "providers": [{
+                "id": "claude",
+                "live": true,
+                "available": true,
+                "stale": false,
+                "status": "ok",
+                "source": "orca",
+                "plan": "Pro",
+                "updatedAt": now - 60 * 60_000,
+                "session": { "usedPercent": 40.0, "windowMinutes": 300, "resetsAt": resets_5h, "resetDescription": "7:40 PM" },
+                "weekly": { "usedPercent": 57.0, "windowMinutes": 10080, "resetsAt": resets_wk, "resetDescription": "Wed 5:00 AM" },
+                "buckets": []
+            }]
+        });
+        assert!(merge_saved_at(orca_live, &mut saved, now, None).1);
+
+        // Fresh Claude Desktop reading before reset keeps Orca's reset times
+        let desktop_live = json!({
+            "providers": [{
+                "id": "claude",
+                "live": true,
+                "available": true,
+                "stale": false,
+                "status": "ok",
+                "source": "claude-desktop",
+                "plan": null,
+                "updatedAt": now - 60_000,
+                "session": { "usedPercent": 88.0, "windowMinutes": 300, "resetsAt": null, "resetDescription": null },
+                "weekly": { "usedPercent": 64.0, "windowMinutes": 10080, "resetsAt": null, "resetDescription": null },
+                "buckets": []
+            }]
+        });
+        let (merged, _) = merge_saved_at(desktop_live, &mut saved, now, None);
+        let c = &merged["providers"][0];
+        assert_eq!(c["session"]["usedPercent"], json!(88.0));
+        assert_eq!(c["session"]["resetsAt"], json!(resets_5h));
+        assert_eq!(c["weekly"]["usedPercent"], json!(64.0));
+        assert_eq!(c["weekly"]["resetsAt"], json!(resets_wk));
+        assert_eq!(c["plan"], json!("Pro"));
+
+        // After the 5-hour window resets, a post-reset sample drops the old 5h resetsAt while keeping weekly resetsAt
+        let after_reset = resets_5h + 5 * 60_000;
+        let desktop_after = json!({
+            "providers": [{
+                "id": "claude",
+                "live": true,
+                "available": true,
+                "stale": false,
+                "status": "ok",
+                "source": "claude-desktop",
+                "plan": "Pro",
+                "updatedAt": after_reset,
+                "session": { "usedPercent": 4.0, "windowMinutes": 300, "resetsAt": null, "resetDescription": null },
+                "weekly": { "usedPercent": 65.0, "windowMinutes": 10080, "resetsAt": null, "resetDescription": null },
+                "buckets": []
+            }]
+        });
+        let (merged2, _) = merge_saved_at(desktop_after, &mut saved, after_reset + 60_000, None);
+        let c2 = &merged2["providers"][0];
+        assert!(c2["session"]["resetsAt"].is_null());
+        assert_eq!(c2["weekly"]["resetsAt"], json!(resets_wk));
     }
 }

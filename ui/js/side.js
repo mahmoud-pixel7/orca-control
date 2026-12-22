@@ -147,8 +147,8 @@ function renderLimits() {
         .map((p) => {
           const pair = pairs.get(p.id);
           return (
-            `<button class="limit-row" data-pop="limit" data-arg="${esc(p.id)}" data-sort-id="${esc(p.id)}" data-focus="lim-${esc(p.id)}" type="button">` +
-            `<span class="lim-name" title="${esc(t('dragHint'))}"><b dir="ltr">${esc(p.name)}</b>${pair.length ? `<small>${esc(t('resetsLabel'))}</small>` : ''}</span>` +
+            `<button class="limit-row${p.stale ? ' stale' : ''}" data-pop="limit" data-arg="${esc(p.id)}" data-sort-id="${esc(p.id)}" data-focus="lim-${esc(p.id)}" type="button">` +
+            `<span class="lim-name" title="${esc(p.stale ? limitStatus(p.status) : t('dragHint'))}"><b dir="ltr">${esc(p.name)}</b>${pair.length ? `<small>${esc(p.stale ? t('staleShort') : t('resetsLabel'))}</small>` : ''}</span>` +
             `${pair.length ? cell(pair, 'short5h') + cell(pair, 'shortWeek') : `<span class="hint">${esc(limitStatus(p.status))}</span>`}</button>`
           );
         })
