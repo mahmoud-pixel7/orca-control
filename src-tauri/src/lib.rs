@@ -670,9 +670,12 @@ fn inspect_chat_ending(
     };
 
     let rejected_without_turn = failed_jid.is_some() && final_report.turn_item_id.is_none();
-    // Auto-continue only acts when `latest_report` itself failed; if a follow-up message was
-    // rejected while the latest turn succeeded, auto-continue will not step in so we must notify.
-    let handled_by_auto = armed && turns::latest_report(page).phase == turns::TurnPhase::Failed;
+    // Auto-continue only steps in when `latest_report` itself failed on a usage limit.
+    // Non-limit failures and rejected follow-ups are not handled by auto-continue, so we must notify.
+    let latest = turns::latest_report(page);
+    let handled_by_auto = armed
+        && latest.phase == turns::TurnPhase::Failed
+        && latest.limit.is_some();
 
     let name = limits::agent_display_name(&chat.agent);
     let sig = final_report.turn_item_id.unwrap_or_else(|| {
@@ -1453,21 +1456,53 @@ mod watcher_tests {
             }
         );
 
-        // Contrast: when latestTurn itself failed and auto-continue IS armed, stay silent so
-        // auto-continue handles it and sends its own notification.
-        let primary_failed = json!({
+        // Contrast 1: when latestTurn itself failed on a usage limit and auto-continue IS armed,
+        // stay silent so auto-continue handles it and sends its own notification.
+        let primary_limit_failed = json!({
             "working": false,
             "submissions": [{ "clientMessageId": "msg-1", "dispatchState": "accepted" }],
             "latestTurn": {
                 "itemId": "turn-1",
                 "turn": { "state": "failed", "outcome": "failure", "userItemId": "orca:msg-1" }
             },
-            "items": []
+            "items": [{
+                "turnScope": { "turnItemId": "turn-1" },
+                "body": { "kind": "error", "failure": { "kind": "usageLimitReached" }, "text": "Limit reached" }
+            }]
         });
         let primary = watched(Some("msg-1"), now - 10_000);
         assert_eq!(
-            inspect_chat_ending(&primary_failed, &primary, true, false, now),
+            inspect_chat_ending(&primary_limit_failed, &primary, true, false, now),
             ChatOutcome::DoneSilent
+        );
+
+        // Contrast 2: when latestTurn failed due to a normal (non-limit) error while auto-continue
+        // is armed, auto-continue will NOT intervene, so notifications MUST still alert!
+        let primary_normal_failed = json!({
+            "working": false,
+            "submissions": [{ "clientMessageId": "msg-1", "dispatchState": "accepted" }],
+            "latestTurn": {
+                "itemId": "turn-1",
+                "turn": { "state": "failed", "outcome": "failure", "userItemId": "orca:msg-1" }
+            },
+            "items": [{
+                "turnScope": { "turnItemId": "turn-1" },
+                "body": { "kind": "error", "text": "unexpected crash" }
+            }]
+        });
+        assert_eq!(
+            inspect_chat_ending(&primary_normal_failed, &primary, true, false, now),
+            ChatOutcome::Notify {
+                title: "Codex stopped before finishing".into(),
+                sig: "turn-1".into(),
+            }
+        );
+        assert_eq!(
+            inspect_chat_ending(&primary_normal_failed, &primary, true, true, now),
+            ChatOutcome::Notify {
+                title: "Codex وقف قبل ما يخلّص".into(),
+                sig: "turn-1".into(),
+            }
         );
     }
 }
