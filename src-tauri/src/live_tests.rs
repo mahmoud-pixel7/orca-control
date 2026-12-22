@@ -131,9 +131,12 @@ fn live_direct_room() {
     let d = run_room(&id, 150);
     let said = |agent: &str| {
         let all = d["items"].as_array().unwrap();
-        all.iter().filter(|i| i["agent"] == json!(agent) && i["role"] == json!("assistant")).count()
+        let own = all.iter().filter(|i| i["agent"] == json!(agent) && i["role"] == json!("assistant"));
+        own.map(|i| text(i, "text")).collect::<Vec<_>>().join("\n")
     };
-    assert_eq!((said("codex"), said("antigravity") >= 2), (1, true));
+    // One reply or two: both questions are answered, and only by those they were for
+    assert!(said("codex").contains("Cairo") && !said("codex").contains("Paris"));
+    assert!(said("antigravity").contains("Cairo") && said("antigravity").contains("Paris"));
     rooms::delete_room(&id).unwrap();
 }
 
@@ -297,6 +300,54 @@ fn live_question_is_answered_once() {
         assert_eq!(replies, 2);
         assert!(!d["items"].to_string().contains("NEXT:"));
         rooms::delete_room(&text(&made, "id")).unwrap();
+    }
+}
+
+/// Each member picks a number; afterwards everyone must know whose number is whose, in every mode.
+#[test]
+#[ignore]
+fn live_members_know_who_said_what() {
+    let rooms: Vec<_> = ["team", "equal", "parallel"]
+        .into_iter()
+        .map(|mode| {
+            let made = rooms::create_room(
+                vec![spec("codex", "lead"), spec("claude", "advisor"), spec("antigravity", "advisor")],
+                Some(workspace()),
+                "A game, no files needed: each of you makes up a random four-digit number. Do not use any tool. Reply with only the number.".into(),
+                Some(mode.into()),
+                Some(false),
+            )
+            .unwrap();
+            (mode, text(&made, "id"))
+        })
+        .collect();
+    for (_, id) in &rooms {
+        run_room(id, 150);
+        rooms::send_room_message(
+            id,
+            "Who wrote which number, yourself included, and who sent the message that started the game? Reply on one line, exactly: Codex=<number>, Claude=<number>, Antigravity=<number>, starter=<name>".into(),
+            None,
+        )
+        .unwrap();
+    }
+    for (mode, id) in &rooms {
+        let d = run_room(id, 150);
+        let said: Vec<(String, String)> = d["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|i| i["role"] == json!("assistant"))
+            .map(|i| (text(i, "agent"), text(i, "text").trim().trim_matches(|c: char| !c.is_alphanumeric()).to_lowercase()))
+            .collect();
+        println!("  {mode}: {said:?}");
+        for agent in ["codex", "claude", "antigravity"] {
+            let number = &said.iter().find(|(a, _)| a == agent).unwrap().1;
+            let answers: Vec<_> = said.iter().filter(|(_, s)| s.contains("starter")).collect();
+            assert_eq!(answers.len(), 3);
+            assert_eq!(said.iter().filter(|(_, s)| s == number).count(), 1, "two members picked the same number: run it again");
+            assert!(answers.iter().all(|(_, s)| s.contains(&format!("{agent}={number}")) && s.contains("starter=user")));
+        }
+        rooms::delete_room(id).unwrap();
     }
 }
 

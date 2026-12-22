@@ -18,6 +18,9 @@ pub struct UserPrefs {
     /// Agents left out of the lists for choosing one
     #[serde(default)]
     pub hidden_agents: Vec<String>,
+    /// The order the person dragged the agents into, used wherever agents are listed
+    #[serde(default)]
+    pub agent_order: Vec<String>,
     #[serde(default)]
     pub recent_workspaces: Vec<String>,
     #[serde(default)]
@@ -54,6 +57,7 @@ impl Default for UserPrefs {
             pinned_providers: Vec::new(),
             hidden_providers: Vec::new(),
             hidden_agents: Vec::new(),
+            agent_order: Vec::new(),
             recent_workspaces: Vec::new(),
             last_workspace: None,
             keep_in_tray: false,

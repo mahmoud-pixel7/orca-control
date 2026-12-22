@@ -30,7 +30,7 @@ function agentCard(a) {
   const pair = limitPair(providerOf(a.id));
   const foot = !a.available ? esc(t('signin')) : pair.length ? limitCells(pair) : esc(t('ready'));
   return (
-    `<button class="agent-card" data-agent="${agentKey(a.id)}" data-pick-agent="${esc(a.id)}" data-focus="pick-${esc(a.id)}" aria-pressed="${on}"${a.available ? '' : ' disabled'} type="button">` +
+    `<button class="agent-card" data-agent="${agentKey(a.id)}" data-pick-agent="${esc(a.id)}" data-sort-id="${esc(a.id)}" title="${esc(t('dragHint'))}" data-focus="pick-${esc(a.id)}" aria-pressed="${on}"${a.available ? '' : ' disabled'} type="button">` +
     `${mark(a.id)}<b>${esc(a.name)}</b><span class="tick">${IC.check}</span><span class="foot">${foot}</span></button>`
   );
 }
@@ -52,7 +52,7 @@ function homeTop() {
   if (!agents.length) {
     return html + (S.state && !orcaUp() ? '' : `<div class="notice"><span class="spin s"></span><p>${esc(t('loadingAgents'))}</p></div>`);
   }
-  html += `<div class="agents" role="group" aria-label="${esc(t('agents'))}">${agents.map(agentCard).join('')}</div>` +
+  html += `<div class="agents" data-sort role="group" aria-label="${esc(t('agents'))}">${agents.map(agentCard).join('')}</div>` +
     `<button class="btn sm quiet which" data-pop="agents" data-focus="which-agents" type="button">${IC.gear} ${esc(t(hiddenCount ? 'whichAgentsN' : 'whichAgents', hiddenCount))}</button>`;
   if (S.picked.length) {
     html += '<div class="team">';
@@ -65,7 +65,7 @@ function homeTop() {
         (together ? `<label class="check"><input type="checkbox" id="autoRun" data-focus="autorun"${S.autoRun ? ' checked' : ''}> ${esc(t('autoRun'))}</label>` : '') +
         '</div>';
     }
-    html += S.picked
+    html += inOrder(S.picked, (p) => p.agent)
       .map(
         (p) =>
           `<div class="team-row">${mark(p.agent, 's')}<b>${esc(agentName(p.agent))}</b>` +

@@ -97,20 +97,35 @@ const limitStatus = (code) => t(STATUS_KEYS[code] || 'unavailable');
 
 function renderLimits() {
   const all = (S.state && S.state.limits && S.state.limits.providers) || [];
-  const shown = all.filter((p) => p.visible);
+  const shown = inOrder(all.filter((p) => p.visible), (p) => p.id);
+  const pairs = new Map(shown.map((p) => [p.id, limitPair(p)]));
+  const cell = (pair, key) => {
+    const x = pair.find((y) => y.key === key);
+    if (!x) return '<span class="lim-use"></span>';
+    return (
+      `<span class="lim-use"${resetTitle(x)}><em class="${levelOf(x.used)}">${x.used == null ? '—' : `${x.used}%`}</em>${meter(x.used || 0)}` +
+      `<small>${esc(fmtResetShort(x.resetsAt) || '—')}</small></span>`
+    );
+  };
   const busy = $('#limits')._busy;
   paint(
     $('#limits'),
     `<header><span>${esc(t('limitsUsed'))}</span><button class="icon-btn" data-act="refresh-limits" data-focus="refresh-limits" title="${esc(t('refreshLimits'))}" aria-label="${esc(t('refreshLimits'))}"${busy ? ' disabled' : ''} type="button">${busy ? '<span class="spin s"></span>' : IC.refresh}</button></header>` +
+      (shown.some((p) => pairs.get(p.id).length)
+        ? `<div class="limit-heads" aria-hidden="true"><span></span><span>${esc(t('short5h'))}</span><span>${esc(t('shortWeek'))}</span></div>`
+        : '') +
+      '<div class="limit-rows" data-sort>' +
       shown
         .map((p) => {
-          const pair = limitPair(p);
+          const pair = pairs.get(p.id);
           return (
-            `<button class="limit-row" data-pop="limit" data-arg="${esc(p.id)}" data-focus="lim-${esc(p.id)}" type="button">` +
-            `<span dir="ltr">${esc(p.name)}</span>${pair.length ? limitCells(pair) : `<span class="hint">${esc(limitStatus(p.status))}</span>`}</button>`
+            `<button class="limit-row" data-pop="limit" data-arg="${esc(p.id)}" data-sort-id="${esc(p.id)}" data-focus="lim-${esc(p.id)}" type="button">` +
+            `<span class="lim-name" title="${esc(t('dragHint'))}"><b dir="ltr">${esc(p.name)}</b>${pair.length ? `<small>${esc(t('resetsLabel'))}</small>` : ''}</span>` +
+            `${pair.length ? cell(pair, 'short5h') + cell(pair, 'shortWeek') : `<span class="hint">${esc(limitStatus(p.status))}</span>`}</button>`
           );
         })
-        .join('')
+        .join('') +
+      '</div>'
   );
   $('#limits').hidden = !shown.length;
 }

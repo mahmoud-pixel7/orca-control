@@ -2449,8 +2449,10 @@ pub fn build_archive_detail(raw_id: &str) -> Result<Value, String> {
             .rev()
             .take(6)
             .collect();
+        let author = meta.get("agentName").and_then(|v| v.as_str()).unwrap_or("assistant");
         for m in recent.into_iter().rev() {
-            let role = m.get("role").and_then(|v| v.as_str()).unwrap_or("user");
+            let from_agent = m.get("role").and_then(|v| v.as_str()) == Some("assistant");
+            let role = if from_agent { author } else { "User" };
             let txt = truncate_clean(m.get("text").and_then(|v| v.as_str()).unwrap_or(""), 420);
             handoff_lines.push(format!("[{role}]: {txt}"));
         }

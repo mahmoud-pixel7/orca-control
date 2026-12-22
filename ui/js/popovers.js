@@ -112,7 +112,7 @@ const PANELS = {
       `<h2>${esc(t('settingsTitle'))}</h2><div>` +
       toggle('keepInTray', t('keepInTray'), !!prefs.keepInTray) +
       toggle('notifications', t('notifications'), prefs.notifications !== false) +
-      `</div>${installedAgents().length ? `<hr><h3>${esc(t('shownAgents'))}</h3><div>${agentToggles()}</div>` : ''}${providers.length ? `<hr><h3>${esc(t('shownLimits'))}</h3><div>${providers.map((x) => toggle('provider', x.name, x.visible, `data-arg="${esc(x.id)}"`)).join('')}</div>` : ''}<hr>` +
+      `</div>${installedAgents().length ? `<hr><h3>${esc(t('shownAgents'))}</h3><div>${agentToggles()}</div>` : ''}${providers.length ? `<hr><h3>${esc(t('shownLimits'))}</h3><div>${inOrder(providers, (x) => x.id).map((x) => toggle('provider', x.name, x.visible, `data-arg="${esc(x.id)}"`)).join('')}</div>` : ''}<hr>` +
       `<button class="btn sm quiet" data-act="refresh-all" type="button">${IC.refresh} ${esc(t('refreshAll'))}</button>`
     );
   },

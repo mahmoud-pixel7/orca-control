@@ -35,8 +35,8 @@ const Mention = { items: [], at: 0, from: 0 };
 
 /** Who can be addressed here: a room's members, or the agents picked on the start page. */
 function mentionMembers() {
-  if (S.mode === 'chat') return S.detail && S.detail.isRoom ? S.detail.participants : [];
-  return S.picked.length > 1 ? S.picked.map((p) => ({ agent: p.agent, name: agentName(p.agent), active: true })) : [];
+  if (S.mode === 'chat') return S.detail && S.detail.isRoom ? inOrder(S.detail.participants, (p) => p.agent) : [];
+  return S.picked.length > 1 ? inOrder(S.picked, (p) => p.agent).map((p) => ({ agent: p.agent, name: agentName(p.agent), active: true })) : [];
 }
 
 function closeMentions() {

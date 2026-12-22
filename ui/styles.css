@@ -170,6 +170,12 @@ em.full, b.full { color: var(--bad) !important; }
 @keyframes breathe { 50% { opacity: .25; } }
 @keyframes turn { to { transform: rotate(1turn); } }
 
+/* Lists of agents that can be dragged into another order */
+[data-sort] { position: relative; }
+.sorting, .sorting * { cursor: grabbing !important; user-select: none; }
+.sorting [data-sort-id] { will-change: transform; }
+.held { position: relative; z-index: 5; background: var(--raised) !important; box-shadow: var(--shadow); }
+
 /* ---------- Side ---------- */
 .side { display: flex; flex-direction: column; min-height: 0; background: var(--side); border-inline-end: 1px solid var(--line); }
 .side-head { display: flex; align-items: center; gap: 9px; padding: 14px 14px 10px; }
@@ -203,10 +209,18 @@ em.full, b.full { color: var(--bad) !important; }
 .limits { padding: 10px 14px 8px; border-top: 1px solid var(--line); }
 .limits header { display: flex; align-items: center; justify-content: space-between; color: var(--text-3); font-size: 12px; }
 .limits header .icon-btn { width: 24px; height: 24px; }
-.limit-row { display: grid; grid-template-columns: 74px minmax(0, 1fr) minmax(0, 1fr); align-items: center; gap: 12px; width: 100%; min-height: 38px; padding: 3px 4px; margin-inline: -4px; border-radius: 6px; text-align: start; font-size: 12.5px; }
+.limit-heads { display: grid; grid-template-columns: 72px minmax(0, 1fr) minmax(0, 1fr); gap: 14px; color: var(--text-3); font-size: 11.5px; }
+.limit-row { display: grid; grid-template-columns: 72px minmax(0, 1fr) minmax(0, 1fr); align-items: center; gap: 14px; width: calc(100% + 8px); min-height: 42px; padding: 3px 4px; margin-inline: -4px; border-radius: 6px; text-align: start; font-size: 12.5px; }
 .limit-row:hover { background: var(--raised); }
-.limit-row > span:first-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-2); }
-html[dir='rtl'] .limit-row > span:first-child { text-align: right; }
+.lim-name, .lim-use { min-width: 0; line-height: 1.45; }
+.lim-name b, .lim-name small, .lim-use small { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.lim-name b { font-weight: 400; color: var(--text-2); }
+html[dir='rtl'] .lim-name b { text-align: right; }
+.lim-name small, .lim-use small { color: var(--text-3); font-size: 11px; }
+/* How much is used beside its bar, and under them when it starts over */
+.lim-use { display: grid; grid-template-columns: 31px minmax(0, 1fr); align-items: center; }
+.lim-use em { font-style: normal; font-weight: 500; font-size: 12px; color: var(--text); font-variant-numeric: tabular-nums; }
+.lim-use small { grid-column: 1 / -1; font-variant-numeric: tabular-nums; }
 .limit-row .hint { grid-column: 2 / -1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; }
 .side-foot { display: flex; align-items: center; gap: 4px; padding: 6px 10px 10px; }
 .engine { display: flex; align-items: center; gap: 8px; flex: 1; min-width: 0; min-height: 32px; padding: 0 8px; border-radius: var(--r-s); color: var(--text-2); font-size: 13px; text-align: start; }
@@ -410,9 +424,8 @@ dialog::backdrop { background: rgb(0 0 0 / .5); }
 .toast.leaving { opacity: 0; }
 
 @media (max-width: 1040px) {
-  .limit-row { grid-template-columns: 64px minmax(0, 1fr) minmax(0, 1fr); gap: 8px; font-size: 12px; }
-  .limit-row .lim-cell { gap: 1px 2px; font-size: 11px; }
-  .limit-row .lim-cell small { font-size: 10.5px; }
+  .limit-heads, .limit-row { grid-template-columns: 62px minmax(0, 1fr) minmax(0, 1fr); gap: 8px; font-size: 12px; }
+  .lim-name small, .lim-use small { font-size: 10.5px; }
   #shell { grid-template-columns: 252px minmax(0, 1fr); }
   .chat-head .btn.quiet span { display: none; }
 }

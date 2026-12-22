@@ -49,7 +49,7 @@ function openChat(id) {
   S.detailMisses = 0;
   S.sel = { agent: '', model: '', effort: '', touched: false };
   $('#canvas').innerHTML =
-    '<header class="chat-head" id="chatHead"></header><div class="members" id="members"></div>' +
+    '<header class="chat-head" id="chatHead"></header><div class="members" id="members" data-sort></div>' +
     '<div class="stream"><div class="messages" id="messages"><div id="msgs"></div></div>' +
     `<button class="btn sm jump" id="jump" data-act="jump" type="button" hidden>${IC.down} ${esc(t('jumpDown'))}</button></div>` +
     '<div class="dock" id="dock" hidden><div><div class="status" id="status" role="status"></div><div id="composerSlot"></div></div></div>';
@@ -142,10 +142,10 @@ function renderMembers() {
     $('#members'),
     !d.isRoom
       ? ''
-      : d.participants
+      : inOrder(d.participants, (p) => p.agent)
           .map(
             (p) =>
-              `<button class="member${p.active ? '' : ' off'}" data-pop="member" data-arg="${esc(p.agent)}" data-focus="member-${esc(p.agent)}" type="button">` +
+              `<button class="member${p.active ? '' : ' off'}" data-pop="member" data-arg="${esc(p.agent)}" data-sort-id="${esc(p.agent)}" title="${esc(t('dragHint'))}" data-focus="member-${esc(p.agent)}" type="button">` +
               `${mark(p.agent, 's')}<span>${esc(p.name)}</span>${isTeam() && p.role === 'lead' ? `<small class="lead">${esc(t('roleLead'))}</small>` : ''}` +
               `${p.working ? '<span class="spin s live"></span>' : ''}${p.readsLater ? `<small>${esc(t('readsLater'))}</small>` : p.editing ? `<small class="edits">${esc(t('editing'))}</small>` : memberNote(p)}</button>`
           )

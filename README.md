@@ -8,13 +8,14 @@ A minimal, native Windows desktop control center for **Orca** AI agents — buil
 
 ## Key Features · أهم المميزات
 
-- **Single Unified Screen:** Conversations grouped by what needs you first, how much of each provider's 5-hour and weekly limit is used, side by side (0 to 100%, blue then yellow then red), and the chat itself. Chats at work carry a spinner, and the agents offered on the home page can be shown or hidden.
+- **Single Unified Screen:** Conversations grouped by what needs you first, how much of each provider's 5-hour and weekly limit is used, side by side (0 to 100%, blue then yellow then red) and when each starts over, and the chat itself. Chats at work carry a spinner, and the agents offered on the home page can be shown or hidden, and dragged into the order you like.
 - **Multi-Agent Rooms & Seamless Handoffs:** Start a live chat with one agent, hand off mid-conversation to another agent when a usage limit is hit, or open a **Multi-Agent Room** with 2+ agents collaborating inside one conversation — each with its own **Model** and **Reasoning Effort**.
 - **Three Ways to Work in a Room:**
   - *With a lead* — everyone discusses, the lead does the work, the rest review it.
-  - *No lead* — each agent writes a plan without seeing the others, then they score the plans with no names on them and never score their own. The author of the best plan does the work and the rest review it.
+  - *No lead* — each agent writes a plan without seeing the others, then they score the plans with no names on them and never score their own. Names come back once the scores are in. The author of the best plan does the work and the rest review it.
   - *Direct* — everyone simply answers you.
 - **One Agent Edits at a Time:** In every mode only one agent is asked to change files, unless you give each its own files. If the project is a git repository, files that change during a discussion or review round are reported in the chat. Starting work in a folder where another chat is already working asks first.
+- **Everyone Knows Who Is Speaking:** Every message an agent gets in a room names its sender and who it is for, together with who the agent itself is and who else is in the room. A reply that imitates the user's words cannot pass for them.
 - **Messages Go Straight Out:** Type `@` to pick who you are talking to (one, several, or everyone). Codex, Claude and Antigravity read a message while they work; an agent that cannot, such as OpenCode, keeps its running work and reads the message when it finishes. In a one-agent chat such a message can also be sent at once.
 - **Workspace Folder Picker:** Pick any local project folder right when starting a chat or room, with quick-access recent folders.
 - **Built-in Hex Voice Dictation:** Native microphone button inside the chat composer wired directly to Hex's local `/dictations` API (with live level feedback and zero clipboard hijacking). Pressing Send while recording stops, transcribes and sends in one step.
@@ -54,7 +55,7 @@ Double-click `orca-control.exe` (or pin a shortcut to your Desktop / Taskbar). C
 
 ```text
 ui/                  Minimalist bilingual HTML/CSS/JS frontend (bundled into the executable)
-ui/js/               core (state, helpers), side, mention, home, chat, popovers, voice, main (events, start-up)
+ui/js/               core (state, helpers), side, mention, home, chat, popovers, voice, drag, main (events, start-up)
 ui/icons/agents/     Agent logos
 ui/fonts/            Open-source OFL fonts (IBM Plex Sans Arabic + Instrument Serif)
 src-tauri/src/       Native Rust backend:
@@ -71,7 +72,7 @@ src-tauri/src/       Native Rust backend:
   live_tests.rs        Opt-in checks against a real Orca (ORCA_LIVE_WS=<folder>, --ignored)
   sqlite_win.rs        Zero-dependency wrapper around Windows winsqlite3.dll
   paths.rs             Dynamic OS path discovery (no hardcoded usernames)
-  prefs.rs             Persistent user preferences (theme, language, pinned limits, hidden agents, workspaces)
+  prefs.rs             Persistent user preferences (theme, language, pinned limits, hidden agents and their order, workspaces)
 ```
 
 ---

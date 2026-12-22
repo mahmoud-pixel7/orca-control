@@ -226,6 +226,17 @@ function fmtReset(ms) {
   return `${day} ${clock}${left}`;
 }
 
+/** When a limit starts over, as short as it can be said: "2:19 PM", "Sun 4:41 AM". */
+function fmtResetShort(ms) {
+  if (!ms || ms < Date.now()) return '';
+  const day = new Date(Number(ms)).toDateString();
+  const clock = fmtClock(ms);
+  if (day === new Date().toDateString()) return clock;
+  // "Tomorrow" is too long a word for this place in English
+  if (S.lang === 'ar' && day === new Date(Date.now() + 864e5).toDateString()) return `${t('tomorrow')} ${clock}`;
+  return `${fmtDate(ms, { weekday: 'short' })} ${clock}`;
+}
+
 function fmtElapsed(ms) {
   const s = Math.max(0, Math.floor(ms / 1000));
   const pad = (n) => String(n).padStart(2, '0');
@@ -237,7 +248,18 @@ const AGENT_NAMES = {
   codex: 'Codex', antigravity: 'Antigravity', claude: 'Claude',
   opencode2: 'OpenCode 2', opencode: 'OpenCode', hermes: 'Hermes', gemini: 'Gemini',
 };
-const installedAgents = () => (S.state && S.state.agents) || [];
+/** The same agent under its name in the limits list. */
+const orderKey = (id) => (id === 'opencodeGo' || isOpenCode(id) ? 'opencode' : id);
+/** A list in the order the person dragged the agents into. New ones come after, as they were. */
+function inOrder(list, idOf) {
+  const order = (S.prefs && S.prefs.agentOrder) || [];
+  const rank = (x) => {
+    const at = order.indexOf(orderKey(idOf(x)));
+    return at < 0 ? order.length : at;
+  };
+  return order.length ? [...list].sort((a, b) => rank(a) - rank(b)) : list;
+}
+const installedAgents = () => inOrder((S.state && S.state.agents) || [], (a) => a.id);
 const agentName = (id) => (installedAgents().find((a) => a.id === id) || {}).name || AGENT_NAMES[id] || id || '';
 const agentKey = (id) => (AGENT_NAMES[id] ? String(id).replace(/2$/, '') : 'other');
 const AGENT_LOGOS = { codex: 'codex.png', claude: 'claude.svg', antigravity: 'antigravity.png', opencode: 'opencode.png', hermes: 'hermes.png' };
@@ -271,7 +293,7 @@ function usedOf(win, stale) {
   return Math.min(100, Math.max(0, Math.round(Number(win.usedPercent))));
 }
 
-/** The two limits every provider is shown with: `[{ key, used }]`, the 5-hour one first. */
+/** The two limits every provider is shown with: `[{ key, used, resetsAt }]`, the 5-hour one first. */
 function limitPair(p) {
   if (!p || !p.available) return [];
   const worst = (fits) => (p.buckets || []).map((b) => b.window).filter((w) => w && fits(w.windowMinutes || 0)).sort((a, b) => usedOf(b) - usedOf(a))[0];
@@ -280,7 +302,7 @@ function limitPair(p) {
     ['short5h', p.session || worst((m) => m > 0 && m < day)],
     ['shortWeek', p.weekly || worst((m) => m >= day)],
   ]
-    .map(([key, win]) => ({ key, used: usedOf(win, p.stale) }))
+    .map(([key, win]) => ({ key, used: usedOf(win, p.stale), resetsAt: (win && win.resetsAt) || 0 }))
     // A limit missing from a saved reading is unknown, not unused
     .filter((x, _, both) => x.used != null || (p.stale && both.some((y) => y.used != null)));
 }
@@ -293,9 +315,10 @@ const providerOf = (agentId) => {
 /** Blue while there is room, yellow when it is filling up, red when it is nearly full. */
 const levelOf = (used) => (used >= 90 ? 'full' : used >= 70 ? 'mid' : '');
 const meter = (used) => `<span class="meter ${levelOf(used)}"><i style="width:${used}%"></i></span>`;
+const resetTitle = (x) => (x.resetsAt > Date.now() ? ` title="${esc(t('resets', fmtReset(x.resetsAt)))}"` : '');
 const limitCells = (pair) =>
   pair
-    .map((x) => `<span class="lim-cell"><small>${esc(t(x.key))}</small><em class="${levelOf(x.used)}">${x.used == null ? '—' : `${x.used}%`}</em>${meter(x.used || 0)}</span>`)
+    .map((x) => `<span class="lim-cell"${resetTitle(x)}><small>${esc(t(x.key))}</small><em class="${levelOf(x.used)}">${x.used == null ? '—' : `${x.used}%`}</em>${meter(x.used || 0)}</span>`)
     .join('');
 
 /* ---------- Models ---------- */
@@ -394,6 +417,7 @@ function modelPickers(sel, pick) {
 /** Replaces an element's content only when it changed, keeping keyboard focus where it was. */
 function paint(el, html) {
   if (!el || el._html === html) return false;
+  if (S.sorting && el.contains(S.sorting)) return false; // being rearranged by hand; drawn again on release
   const active = document.activeElement;
   const key = active && el.contains(active) ? active.dataset.focus || active.dataset.openId : null;
   el.innerHTML = html;

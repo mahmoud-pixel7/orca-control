@@ -500,13 +500,15 @@ pub fn is_agent_ready_for_handoff(
     !(tel.available && tel.exhausted)
 }
 
-fn continuation_text(rule: &AutoContinueRule, switching: bool) -> String {
+/// `switch`: the agent that was working and the one taking over, when they differ.
+fn continuation_text(rule: &AutoContinueRule, switch: Option<(&str, &str)>) -> String {
     let custom = rule.prompt.trim();
     if !custom.is_empty() {
         return custom.to_string();
     }
-    if switching {
-        "The previous agent reached its usage limit. Review the conversation above and continue from where it stopped to complete the remaining work.".to_string()
+    if let Some((from, to)) = switch {
+        let (from, to) = (agent_display_name(from), agent_display_name(to));
+        format!("You are {to}. The assistant's replies above were written by {from}, which reached its usage limit. Review the conversation above and continue from where {from} stopped to complete the remaining work.")
     } else {
         "Continue from where you stopped and complete the remaining work without repeating finished steps.".to_string()
     }
@@ -658,7 +660,7 @@ pub fn spawn_watcher(app: AppHandle) {
 
                     let current_agent = current_session_agent(&sid, &live_rows, &records, &rule);
                     let switching = target_agent != current_agent;
-                    let msg = continuation_text(&rule, switching);
+                    let msg = continuation_text(&rule, switching.then_some((current_agent.as_str(), target_agent.as_str())));
                     if !is_current(&rule, seen) {
                         continue;
                     }
@@ -788,7 +790,7 @@ pub fn spawn_watcher(app: AppHandle) {
                         &installed_rows,
                         &fresh_limits,
                     ) {
-                        let msg = continuation_text(&rule, true);
+                        let msg = continuation_text(&rule, Some((&current_agent, alt_agent)));
                         if !is_current(&rule, seen) {
                             continue;
                         }
