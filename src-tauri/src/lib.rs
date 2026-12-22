@@ -626,9 +626,11 @@ fn inspect_chat_ending(
         }
     };
 
-    // Check any follow-up messages sent while this chat was working:
-    // - If answered mid-turn inside the primary turn, `still_to_answer` becomes false once done.
-    // - If queued into a separate follow-up turn, wait until that follow-up turn settles too.
+    // Check every follow-up message sent while this chat was working:
+    // - If any follow-up is still running/queued, keep waiting.
+    // - If any follow-up failed or was rejected (e.g., usage limit reached), never report success.
+    // - Otherwise, if answered mid-turn inside the primary turn, `still_to_answer` becomes false once done.
+    let mut failed_followup: Option<(turns::TurnReport, String)> = None;
     for (jid, jat) in &chat.joined_messages {
         let jr = turns::report_for_message(page, jid);
         let opened_own_turn = jr.turn_item_id.is_some() && jr.turn_item_id != final_report.turn_item_id;
@@ -636,17 +638,42 @@ fn inspect_chat_ending(
             if !jr.phase.is_settled() {
                 return ChatOutcome::StillWorking;
             }
-            final_report = jr;
-        } else if turns::still_to_answer(page, jid, now.saturating_sub(*jat) < LOST_JOINED_MESSAGE_MS) {
+            if jr.phase == turns::TurnPhase::Failed {
+                let keep_prev = failed_followup
+                    .as_ref()
+                    .map_or(false, |(prev, _)| prev.limit.is_some() && jr.limit.is_none());
+                if !keep_prev {
+                    failed_followup = Some((jr, jid.clone()));
+                }
+            } else {
+                final_report = jr;
+            }
+        } else if jr.phase == turns::TurnPhase::Failed {
+            let keep_prev = failed_followup
+                .as_ref()
+                .map_or(false, |(prev, _)| prev.limit.is_some() && jr.limit.is_none());
+            if !keep_prev {
+                failed_followup = Some((jr, jid.clone()));
+            }
+        } else if jr.phase != turns::TurnPhase::Cancelled
+            && turns::still_to_answer(page, jid, now.saturating_sub(*jat) < LOST_JOINED_MESSAGE_MS)
+        {
             return ChatOutcome::StillWorking;
         }
     }
 
+    let failed_jid = if let Some((fail_report, fail_jid)) = failed_followup {
+        final_report = fail_report;
+        Some(fail_jid)
+    } else {
+        None
+    };
+
     let name = limits::agent_display_name(&chat.agent);
     let sig = final_report.turn_item_id.unwrap_or_else(|| {
-        chat.joined_messages
-            .last()
-            .map(|(m, _)| format!("msg:{m}"))
+        failed_jid
+            .map(|m| format!("rejected:{m}"))
+            .or_else(|| chat.joined_messages.last().map(|(m, _)| format!("msg:{m}")))
             .or_else(|| chat.message_id.as_ref().map(|m| format!("msg:{m}")))
             .unwrap_or_else(|| {
                 page.pointer("/liveCursor/sequence")
@@ -1282,6 +1309,91 @@ mod watcher_tests {
             ChatOutcome::Notify {
                 title: "Codex is done".into(),
                 sig: "turn-2".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn rejected_followup_after_successful_turn_reports_failure_not_success() {
+        let now = 1_800_000_000_000_i64;
+        let mut active = HashMap::new();
+        notifications::merge_watched_chat(&mut active, "s1".into(), watched(Some("msg-1"), now - 15_000));
+        notifications::merge_watched_chat(&mut active, "s1".into(), watched(Some("msg-2"), now - 8_000));
+        notifications::merge_watched_chat(&mut active, "s1".into(), watched(Some("msg-3"), now - 4_000));
+        let chat = active.remove("s1").unwrap();
+
+        // Turn 1 succeeded, msg-2 was accepted mid-turn, but msg-3 was rejected due to usage limit
+        let limit_rejected = json!({
+            "working": false,
+            "submissions": [
+                { "clientMessageId": "msg-1", "dispatchState": "accepted" },
+                { "clientMessageId": "msg-2", "dispatchState": "accepted" },
+                {
+                    "clientMessageId": "msg-3",
+                    "dispatchState": "rejected",
+                    "rejection": { "kind": "usageLimitReached" }
+                }
+            ],
+            "latestTurn": {
+                "itemId": "turn-1",
+                "turn": { "state": "completed", "userItemId": "orca:msg-1" }
+            },
+            "items": []
+        });
+        assert_eq!(
+            inspect_chat_ending(&limit_rejected, &chat, false, false, now),
+            ChatOutcome::Notify {
+                title: "Codex hit its limit before finishing".into(),
+                sig: "rejected:msg-3".into(),
+            }
+        );
+        assert_eq!(
+            inspect_chat_ending(&limit_rejected, &chat, false, true, now),
+            ChatOutcome::Notify {
+                title: "حد Codex خلص قبل ما يكمّل".into(),
+                sig: "rejected:msg-3".into(),
+            }
+        );
+
+        // If msg-2 failed while msg-3 is still queued/running, wait until msg-3 settles, then still report failure
+        let mixed_still_queued = json!({
+            "working": false,
+            "queuedMessages": [{ "messageId": "msg-3", "state": "waiting" }],
+            "submissions": [
+                { "clientMessageId": "msg-1", "dispatchState": "accepted" },
+                { "clientMessageId": "msg-2", "dispatchState": "rejected", "reason": "agent crashed" }
+            ],
+            "latestTurn": {
+                "itemId": "turn-1",
+                "turn": { "state": "completed", "userItemId": "orca:msg-1" }
+            },
+            "items": []
+        });
+        assert_eq!(
+            inspect_chat_ending(&mixed_still_queued, &chat, false, false, now),
+            ChatOutcome::StillWorking
+        );
+
+        // Once msg-3 is accepted (or completes), the earlier failure on msg-2 is still reported
+        let mixed_done = json!({
+            "working": false,
+            "queuedMessages": [],
+            "submissions": [
+                { "clientMessageId": "msg-1", "dispatchState": "accepted" },
+                { "clientMessageId": "msg-2", "dispatchState": "rejected", "reason": "agent crashed" },
+                { "clientMessageId": "msg-3", "dispatchState": "accepted" }
+            ],
+            "latestTurn": {
+                "itemId": "turn-1",
+                "turn": { "state": "completed", "userItemId": "orca:msg-1" }
+            },
+            "items": []
+        });
+        assert_eq!(
+            inspect_chat_ending(&mixed_done, &chat, false, false, now),
+            ChatOutcome::Notify {
+                title: "Codex stopped before finishing".into(),
+                sig: "rejected:msg-2".into(),
             }
         );
     }
