@@ -45,6 +45,7 @@ function openChat(id) {
   closePopover();
   S.mode = 'chat';
   S.currentId = id;
+  invoke('set_active_chat', { id }).catch(() => {});
   S.detail = seenDetails.get(id) || null;
   S.detailMisses = 0;
   S.sel = { agent: '', model: '', effort: '', touched: false };

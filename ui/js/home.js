@@ -160,6 +160,7 @@ function showHome(focus) {
   closePopover();
   S.mode = 'new';
   S.currentId = null;
+  invoke('set_active_chat', { id: null }).catch(() => {});
   S.detail = null;
   $('#canvas').innerHTML = `<div class="home" id="home"><div class="home-in"><div class="home-in" id="homeTop"></div>${composerHtml(t('askPlaceholder'))}</div></div>`;
   wireComposer();

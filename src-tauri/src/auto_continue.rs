@@ -14,7 +14,6 @@ use std::path::PathBuf;
 use std::sync::OnceLock;
 use std::time::Duration;
 use tauri::{AppHandle, Emitter};
-use tauri_plugin_notification::NotificationExt;
 use windows_sys::Win32::System::Power::{SetThreadExecutionState, ES_CONTINUOUS, ES_SYSTEM_REQUIRED};
 
 const SAFETY_BUFFER_MS: i64 = 120_000; // 2 minutes past provider reset timestamp
@@ -521,16 +520,7 @@ fn continuation_text(rule: &AutoContinueRule, switch: Option<(&str, &str)>) -> S
 
 fn emit_and_notify(app: &AppHandle, rule: &AutoContinueRule, ar_title: &str, en_title: &str, ar_body: &str, en_body: &str) {
     let _ = app.emit("auto-continue-updated", rule);
-    let p = prefs::get_prefs();
-    if !p.notifications {
-        return;
-    }
-    let (title, body) = if p.lang == "ar" {
-        (ar_title, ar_body)
-    } else {
-        (en_title, en_body)
-    };
-    let _ = app.notification().builder().title(title).body(body).show();
+    crate::notifications::notify_if_enabled(ar_title, en_title, ar_body, en_body);
 }
 
 // ---------------------------------------------------------------------------

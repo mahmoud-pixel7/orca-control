@@ -4,6 +4,7 @@ mod hex_dictation;
 mod limits;
 #[cfg(test)]
 mod live_tests;
+mod notifications;
 mod orca_control;
 mod orca_rpc;
 mod paths;
@@ -28,7 +29,6 @@ use std::time::Duration;
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, WindowEvent};
-use tauri_plugin_notification::NotificationExt;
 
 // ---------------------------------------------------------------------------
 // Tauri Async Commands (all blocking I/O offloaded to blocking pool)
@@ -83,14 +83,19 @@ async fn launch_session(
     effort: Option<String>,
 ) -> Result<Value, String> {
     tokio::task::spawn_blocking(move || {
-        sessions::launch_orca_session(
+        let res = sessions::launch_orca_session(
             &agent,
             workspace.as_deref(),
             &prompt,
             model.as_deref(),
             effort.as_deref(),
             &orca_rpc::new_operation_id(),
-        )
+        )?;
+        if let Some(sid) = res.get("sessionId").and_then(|v| v.as_str()) {
+            let title = orca_rpc::truncate_clean(prompt.trim(), 70);
+            notifications::watch_started_chat(sid.to_string(), agent.clone(), title);
+        }
+        Ok(res)
     })
     .await
     .map_err(|e| e.to_string())?
@@ -108,14 +113,24 @@ async fn send_message(
         if let Ok(sid) = sessions::parse_orca_session_id(&id) {
             auto_continue::notify_user_took_over(&sid);
         }
-        sessions::send_orca_message(
+        let res = sessions::send_orca_message(
             &id,
             &text,
             agent.as_deref(),
             model.as_deref(),
             effort.as_deref(),
             &orca_rpc::new_operation_id(),
-        )
+        )?;
+        if let Some(sid) = res.get("sessionId").and_then(|v| v.as_str()) {
+            let ag = res
+                .get("agent")
+                .and_then(|v| v.as_str())
+                .unwrap_or("agent")
+                .to_string();
+            let title = orca_rpc::truncate_clean(text.trim(), 70);
+            notifications::watch_started_chat(sid.to_string(), ag, title);
+        }
+        Ok(res)
     })
     .await
     .map_err(|e| e.to_string())?
@@ -509,20 +524,36 @@ if ($res -eq [System.Windows.Forms.DialogResult]::OK) {{
     .map_err(|e| e.to_string())?
 }
 
+#[tauri::command]
+fn set_active_chat(id: Option<String>) {
+    notifications::set_active_chat(id);
+}
+
+#[tauri::command]
+async fn test_notification() -> Result<Value, String> {
+    tokio::task::spawn_blocking(notifications::send_test)
+        .await
+        .map_err(|e| e.to_string())
+}
+
 // ---------------------------------------------------------------------------
 // Background Watcher: Approvals and Finished Chats (Native Windows Notifications)
 // ---------------------------------------------------------------------------
 
-/// How a single chat's turn ended, in words, or nothing when the person stopped it or something else
-/// carries it on.
-fn ending_of(session_id: &str, chat: &sessions::AtWork, arabic: bool) -> Option<String> {
+/// How a single chat's turn ended, in words, plus its turn signature for deduplication.
+fn ending_of(session_id: &str, chat: &sessions::AtWork, arabic: bool) -> Option<(String, String)> {
     let page = orca_rpc::history_page(session_id, 20, 5_000).ok()?;
     if page["working"] == json!(true) {
         return None;
     }
     let name = limits::agent_display_name(&chat.agent);
     let report = turns::latest_report(&page);
-    match report.phase {
+    let sig = report.turn_item_id.unwrap_or_else(|| {
+        page.pointer("/liveCursor/sequence")
+            .map(|v| v.to_string())
+            .unwrap_or_default()
+    });
+    let title = match report.phase {
         turns::TurnPhase::Done if arabic => Some(format!("{name} خلّص")),
         turns::TurnPhase::Done => Some(format!("{name} is done")),
         turns::TurnPhase::Failed if auto_continue::is_armed(session_id) => None,
@@ -533,22 +564,28 @@ fn ending_of(session_id: &str, chat: &sessions::AtWork, arabic: bool) -> Option<
             (false, false) => format!("{name} stopped before finishing"),
         }),
         _ => None,
-    }
+    }?;
+    Some((title, sig))
 }
 
 fn spawn_chat_watcher(app: AppHandle) {
     std::thread::spawn(move || {
         let mut notified: HashSet<String> = HashSet::new();
+        let mut notified_turns: HashMap<String, String> = HashMap::new();
         let mut at_work: HashMap<String, sessions::AtWork> = HashMap::new();
         loop {
-            std::thread::sleep(Duration::from_secs(7));
+            std::thread::sleep(Duration::from_secs(3));
             let p = prefs::get_prefs();
             if !p.notifications {
                 at_work.clear();
+                let _ = notifications::take_watched_chats();
                 continue;
             }
             if !paths::orca_runtime_json().is_file() {
                 continue;
+            }
+            for (sid, started) in notifications::take_watched_chats() {
+                at_work.entry(sid).or_insert(started);
             }
             let Some(scan) = sessions::scan_live_chats() else {
                 continue;
@@ -564,19 +601,16 @@ fn spawn_chat_watcher(app: AppHandle) {
                 .collect();
             notified.retain(|k| active_keys.contains(k));
 
-            let win_focused = app
-                .get_webview_window("main")
-                .and_then(|w| w.is_focused().ok())
-                .unwrap_or(false);
-
             // Rooms speak for their own members
             let in_rooms = rooms::all_room_orca_session_ids();
             for (sid, chat) in std::mem::replace(&mut at_work, scan.at_work) {
-                if at_work.contains_key(&sid) || in_rooms.contains(&sid) || win_focused {
+                if at_work.contains_key(&sid) || in_rooms.contains(&sid) || notifications::is_watching(&app, &sid) {
                     continue;
                 }
-                if let Some(title) = ending_of(&sid, &chat, p.lang == "ar") {
-                    let _ = app.notification().builder().title(title).body(chat.title).show();
+                if let Some((title, sig)) = ending_of(&sid, &chat, p.lang == "ar") {
+                    if notifications::record_notified_turn(&mut notified_turns, &sid, &sig) {
+                        let _ = notifications::send(&title, &chat.title);
+                    }
                 }
             }
 
@@ -588,7 +622,7 @@ fn spawn_chat_watcher(app: AppHandle) {
                     continue;
                 };
                 let key = format!("{sid}:{iid}");
-                if notified.insert(key) && !win_focused {
+                if notified.insert(key) && !notifications::is_watching(&app, sid) {
                     let agent = pr
                         .get("agentName")
                         .and_then(|v| v.as_str())
@@ -608,12 +642,7 @@ fn spawn_chat_watcher(app: AppHandle) {
                             title_txt.to_string(),
                         )
                     };
-                    let _ = app
-                        .notification()
-                        .builder()
-                        .title(n_title)
-                        .body(n_body)
-                        .show();
+                    let _ = notifications::send(&n_title, &n_body);
                 }
             }
         }
@@ -762,6 +791,7 @@ pub fn run() {
                 };
                 let _ = win.set_theme(Some(theme));
             }
+            notifications::init_on_startup();
             orca_control::start_with_app(app.handle().clone());
             spawn_chat_watcher(app.handle().clone());
             auto_continue::spawn_watcher(app.handle().clone());
@@ -818,6 +848,8 @@ pub fn run() {
             open_link,
             close_app,
             pick_folder,
+            set_active_chat,
+            test_notification,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Orca Control");

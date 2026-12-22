@@ -33,8 +33,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
-use tauri::{AppHandle, Emitter, Manager};
-use tauri_plugin_notification::NotificationExt;
+use tauri::{AppHandle, Emitter};
 use uuid::Uuid;
 
 const DEFAULT_MAX_FIX_ROUNDS: u32 = 2;
@@ -714,8 +713,8 @@ pub fn create_room(
 pub trait Host {
     fn room_changed(&self, room_id: &str);
     fn notify(&self, ar_title: &str, en_title: &str, ar_body: &str, en_body: &str);
-    /// The person has the app in front of them.
-    fn is_watched(&self) -> bool {
+    /// The person has this exact room open in front of them.
+    fn is_watched(&self, _room_id: &str) -> bool {
         false
     }
 }
@@ -726,16 +725,11 @@ impl Host for AppHandle {
     }
 
     fn notify(&self, ar_title: &str, en_title: &str, ar_body: &str, en_body: &str) {
-        let p = prefs::get_prefs();
-        if !p.notifications {
-            return;
-        }
-        let (title, body) = if p.lang == "ar" { (ar_title, ar_body) } else { (en_title, en_body) };
-        let _ = self.notification().builder().title(title).body(body).show();
+        crate::notifications::notify_if_enabled(ar_title, en_title, ar_body, en_body);
     }
 
-    fn is_watched(&self) -> bool {
-        self.get_webview_window("main").and_then(|w| w.is_focused().ok()).unwrap_or(false)
+    fn is_watched(&self, room_id: &str) -> bool {
+        crate::notifications::is_watching(self, room_id)
     }
 }
 
@@ -2619,8 +2613,8 @@ impl Notice {
             .map(|n| Self { minor: true, ..n })
     }
 
-    fn tell(&self, host: &dyn Host) {
-        if !(self.minor && host.is_watched()) {
+    fn tell(&self, room_id: &str, host: &dyn Host) {
+        if !(self.minor && host.is_watched(room_id)) {
             host.notify(&self.ar_title, &self.en_title, &self.ar_body, &self.en_body);
         }
     }
@@ -3280,7 +3274,7 @@ pub fn step_room(room_id: &str, host: &dyn Host) {
     };
     send_round(room_id, &ws, read_only, step.sends);
     if let Some(n) = step.notice {
-        n.tell(host);
+        n.tell(room_id, host);
     }
     if step.changed {
         host.room_changed(room_id);
@@ -3305,10 +3299,10 @@ pub fn spawn_team_watcher(app: AppHandle) {
             let (busy, answered) = {
                 let rooms = store().lock();
                 let busy: Vec<String> = rooms.iter().filter(|r| room_is_busy(r)).map(|r| r.id.clone()).collect();
-                let answered: Vec<_> = rooms
+                let answered: Vec<(String, Notice)> = rooms
                     .iter()
                     .filter(|r| answering.contains(&r.id) && !busy.contains(&r.id) && was_answered(r))
-                    .filter_map(Notice::answered)
+                    .filter_map(|r| Notice::answered(r).map(|n| (r.id.clone(), n)))
                     .collect();
                 // Rounds announce their own ending; plain answers do not
                 answering = rooms
@@ -3318,7 +3312,7 @@ pub fn spawn_team_watcher(app: AppHandle) {
                     .collect();
                 (busy, answered)
             };
-            answered.iter().for_each(|n| n.tell(&app));
+            answered.iter().for_each(|(id, n)| n.tell(id, &app));
             std::thread::scope(|scope| {
                 for id in &busy {
                     let app = &app;

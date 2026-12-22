@@ -144,6 +144,18 @@ const ACTIONS = {
     if (S.mode === 'chat') await reloadDetail();
     toast(t('refreshed'));
   },
+  'test-notification': async (el) => {
+    const res = await attempt(() => invoke('test_notification'), el);
+    if (!res) return;
+    if (!res.ok) return toast(t('testNotifFailed'), true);
+    const warn = {
+      app_off: 'testNotifAppOff',
+      win_off: 'testNotifWinOff',
+      win_app_off: 'testNotifWinAppOff',
+      win_dnd: 'testNotifDnd',
+    }[res.warning];
+    toast(t(warn || 'testNotifSent'), !!warn);
+  },
   'retry-models': async (el) => {
     const id = el.dataset.agentId;
     el.disabled = true;

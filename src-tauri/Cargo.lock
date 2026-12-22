@@ -2375,6 +2375,7 @@ dependencies = [
  "tauri-plugin-notification",
  "tauri-plugin-single-instance",
  "tauri-plugin-window-state",
+ "tauri-winrt-notification",
  "tokio",
  "uuid",
  "windows-sys 0.59.0",
