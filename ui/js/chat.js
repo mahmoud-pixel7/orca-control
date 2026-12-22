@@ -206,9 +206,9 @@ function saidHtml(group, speaker) {
 function ideasHtml(it) {
   const left = it.ideas.some((x) => !x.taken);
   const rows = it.ideas.map((x, i) => {
-    const lead = x.leadAgrees == null ? '' : `<b class="${x.leadAgrees ? 'for' : 'against'}">${esc(t(x.leadAgrees ? 'leadFor' : 'leadAgainst', it.agentName || ''))}</b>${x.leadSays ? `: <bdi>${esc(x.leadSays)}</bdi>` : ''}`;
+    const lead = x.leadAgrees == null ? '' : `<b class="${x.leadAgrees ? 'for' : 'against'}">${esc(t(x.leadAgrees ? 'leadFor' : 'leadAgainst', it.agentName || ''))}</b>${x.leadSays ? `: <bdi>${window.MD.inline(x.leadSays)}</bdi>` : ''}`;
     return (
-      `<label class="choice idea${x.taken ? ' taken' : ''}"><input type="checkbox" value="${i}"${x.taken ? ' checked disabled' : ''}><span class="any">${esc(x.text)}</span>` +
+      `<label class="choice idea${x.taken ? ' taken' : ''}"><input type="checkbox" value="${i}"${x.taken ? ' checked disabled' : ''}><span class="any">${window.MD.inline(x.text)}</span>` +
       `<small>${esc(x.taken ? t('ideaTaken') : t('ideaFrom', joinNames(x.by.map(agentName))))}</small>${lead ? `<small>${lead}</small>` : ''}</label>`
     );
   });

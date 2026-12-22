@@ -1900,18 +1900,21 @@ fn clean_prompt_title(text: &str) -> String {
     truncate_clean(s, 100)
 }
 
-fn collect_recent_jsonl_in(dir: &Path, limit: usize) -> Vec<PathBuf> {
+/// The newest transcripts in `dir` and up to `depth` levels of folders below it.
+fn collect_recent_jsonl_in(dir: &Path, depth: usize, limit: usize) -> Vec<PathBuf> {
     if !dir.is_dir() {
         return Vec::new();
     }
     let mut files = Vec::new();
-    let mut stack = vec![dir.to_path_buf()];
-    while let Some(cur) = stack.pop() {
+    let mut stack = vec![(dir.to_path_buf(), depth)];
+    while let Some((cur, left)) = stack.pop() {
         if let Ok(entries) = std::fs::read_dir(&cur) {
             for entry in entries.flatten() {
                 let p = entry.path();
                 if p.is_dir() {
-                    stack.push(p);
+                    if left > 0 {
+                        stack.push((p, left - 1));
+                    }
                 } else if p.extension().and_then(|e| e.to_str()) == Some("jsonl") {
                     files.push((file_mtime_ms(&p), p));
                 }
@@ -1925,7 +1928,8 @@ fn collect_recent_jsonl_in(dir: &Path, limit: usize) -> Vec<PathBuf> {
 fn load_codex_archives() -> Vec<Value> {
     let base = paths::codex_sessions_dir();
     let mut items = Vec::new();
-    for path in collect_recent_jsonl_in(&base, 18) {
+    // year/month/day
+    for path in collect_recent_jsonl_in(&base, 3, 18) {
         let mut title = String::new();
         let mut cwd = String::new();
         let mut last_seen = file_mtime_ms(&path);
@@ -2010,7 +2014,8 @@ fn claude_project_label(path: &Path) -> String {
 fn load_claude_archives() -> Vec<Value> {
     let base = paths::claude_projects_dir();
     let mut items = Vec::new();
-    for path in collect_recent_jsonl_in(&base, 18) {
+    // A chat sits right in its project's folder; deeper files belong to the helpers it started
+    for path in collect_recent_jsonl_in(&base, 1, 18) {
         let mut title = String::new();
         let mut first_prompt = String::new();
         let mut last_prompt = String::new();
@@ -2623,6 +2628,19 @@ mod tests {
         ] });
         assert_eq!(native_ids(&rec), ["e0151088-fc75", "01a29a6f-8d26", "ses_d6673168"]);
         assert!(native_ids(&json!({})).is_empty());
+    }
+
+    #[test]
+    fn a_chats_helpers_are_not_listed_as_chats() {
+        let base = std::env::temp_dir().join(format!("orca-control-archive-{}", uuid::Uuid::new_v4()));
+        let helpers = base.join("project/chat/subagents");
+        std::fs::create_dir_all(helpers.join("workflows/run")).unwrap();
+        for file in [base.join("project/chat.jsonl"), helpers.join("agent-1.jsonl"), helpers.join("workflows/run/agent-2.jsonl")] {
+            std::fs::write(file, "{}").unwrap();
+        }
+        assert_eq!(collect_recent_jsonl_in(&base, 1, 18), [base.join("project").join("chat.jsonl")]);
+        assert_eq!(collect_recent_jsonl_in(&base, 5, 18).len(), 3);
+        std::fs::remove_dir_all(&base).unwrap();
     }
 
     #[test]

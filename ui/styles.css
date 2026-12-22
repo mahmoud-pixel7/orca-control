@@ -391,10 +391,10 @@ input[type='checkbox'], input[type='radio'] { accent-color: var(--ink); width: 1
 .md li > ul, .md li > ol { margin-top: 4px; }
 .md li.task { list-style: none; margin-inline-start: -22px; }
 .md li.task input { margin-inline-end: 7px; vertical-align: -3px; }
-.md a { color: inherit; text-decoration: underline; text-underline-offset: 3px; text-decoration-color: var(--text-3); }
+.md a, .idea a { color: inherit; text-decoration: underline; text-underline-offset: 3px; text-decoration-color: var(--text-3); }
 .md blockquote { padding-inline-start: 13px; border-inline-start: 2px solid var(--line-2); color: var(--text-2); }
 .md hr { border: 0; border-top: 1px solid var(--line); margin: 18px 0; }
-.md code { padding: 1px 5px; border-radius: 5px; background: var(--raised); font: 13px var(--mono); direction: ltr; unicode-bidi: isolate; }
+.md code, .idea code { padding: 1px 5px; border-radius: 5px; background: var(--raised); font: 13px var(--mono); direction: ltr; unicode-bidi: isolate; }
 .said.me .md code { background: var(--card); }
 .md .code { border: 1px solid var(--line); border-radius: var(--r-m); overflow: hidden; background: var(--card); direction: ltr; }
 .md .code header { display: flex; align-items: center; justify-content: space-between; margin: 0; padding: 3px 5px 3px 13px; color: var(--text-3); font: 12px var(--mono); }

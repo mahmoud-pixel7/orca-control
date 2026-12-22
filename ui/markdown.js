@@ -137,5 +137,5 @@ window.MD = (function () {
     return out.join('');
   }
 
-  return { esc, render };
+  return { esc, inline, render };
 })();
