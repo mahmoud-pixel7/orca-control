@@ -1,85 +1,165 @@
-# Orca Control · أوركا — مركز التحكم
+<div align="center">
 
-A minimal, native Windows desktop control center for **Orca** AI agents — built with a **Rust + Tauri v2** core and a single-screen bilingual (**Arabic RTL / English LTR**) interface in **Dark** and **Light** themes.
+<img src="src-tauri/icons/128x128.png" alt="" width="88">
 
-مركز تحكم محلي وخفيف لوكلاء الذكاء الاصطناعي عبر **أوركا** — مبني بقلب **Rust** في نافذة ويندوز مستقلة (شاشة واحدة موحّدة تدعم العربي والإنجليزي، والوضع الفاتح والغامق، مع أيقونة في شريط المهام).
+# Orca Control
 
----
+**Put several AI coding agents on the same task, and follow all your projects from one window.**
 
-## Key Features · أهم المميزات
+A small native Windows app on top of [Orca](https://github.com/stablyai/orca). It works with Codex, Claude, Antigravity, OpenCode and other agents Orca can open as a chat.
 
-- **Single Unified Screen:** Conversations grouped by what needs you first, how much of each provider's 5-hour and weekly limit is used, side by side (0 to 100%, blue then yellow then red) and when each starts over, and the chat itself. Chats at work carry a spinner, and the agents offered on the home page can be shown or hidden, and dragged into the order you like.
-- **Multi-Agent Rooms & Seamless Handoffs:** Start a live chat with one agent, hand off mid-conversation to another agent when a usage limit is hit, or open a **Multi-Agent Room** with 2+ agents collaborating inside one conversation — each with its own **Model** and **Reasoning Effort**.
-- **Three Ways to Work in a Room:**
-  - *With a lead* — the lead writes a plan while the others give their ideas, then they review that plan: what is strong, what is weak, what would be better. The lead settles one final plan and you approve it, or write what to change. The lead alone does the work and the rest review it. Small changes skip the plan review.
-    - Reviewers can also note improvements that are not needed for approval. The lead says what it thinks of each, and you tick the ones you want done.
-    - If the lead runs out of quota, the next agent in your order takes over. New rooms start with this on; change it in the room settings.
-  - *No lead* — each agent writes a plan without seeing the others, then they score the plans with no names on them and never score their own. Names come back once the scores are in. The author of the best plan does the work and the rest review it.
-  - *Direct* — everyone simply answers you.
-- **One Agent Edits at a Time:** In every mode only one agent is asked to change files, unless you give each its own files. If the project is a git repository, files that change during a discussion or review round are reported in the chat. Starting work in a folder where another chat is already working asks first.
-- **Everyone Knows Who Is Speaking:** Every message an agent gets in a room names its sender and who it is for, together with who the agent itself is and who else is in the room. A reply that imitates the user's words cannot pass for them.
-- **Messages Go Straight Out:** Type `@` to pick who you are talking to (one, several, or everyone). Codex, Claude and Antigravity read a message while they work; an agent that cannot, such as OpenCode, keeps its running work and reads the message when it finishes. In a one-agent chat such a message can also be sent at once.
-- **Workspace Folder Picker:** Pick any local project folder right when starting a chat or room, with quick-access recent folders.
-- **Built-in Hex Voice Dictation:** Native microphone button inside the chat composer wired directly to Hex's local `/dictations` API (with live level feedback and zero clipboard hijacking). Pressing Send while recording stops, transcribes and sends in one step.
-- **Pending Approval Alerts:** Automatically surfaces agents waiting for permission or questions at the top of the window (plus native Windows desktop notifications when minimized to tray) with one-click Allow / Deny responses.
-- **Several Projects at Once:** The list shows what each working chat is doing right now, rooms waiting for your approval stay on top, and chats that finished while you were elsewhere are marked until you open them. When the window is not in front, a Windows notification tells you that a chat finished, stopped early or ran out of quota.
-- **Orca Opens and Closes with the App:** Orca starts in the background when Orca Control opens and stops when it closes; closing asks first if a chat is still working or waiting for a limit. Only what the app needs is kept running: Orca's hidden browser is closed, unused features are turned off, and quiet agents are closed after three minutes and resume on the next message. The full Orca window can still be opened anytime, and stale agent paths are repaired automatically after an agent updates.
-- **Read-Only Archive Continuity:** Browse local Codex, Claude, OpenCode, and Antigravity archives without duplicating live Orca sessions — and continue any archived conversation in a new live session with real carried-over context.
-- **100% Local & Private:** Zero external network calls, zero telemetry, zero hardcoded user paths, and zero modification of Orca application binaries.
+![Windows 10 | 11](https://img.shields.io/badge/Windows-10%20%7C%2011-0078D4?style=flat-square)
+![Rust and Tauri v2](https://img.shields.io/badge/Rust-Tauri%20v2-B7410E?style=flat-square)
+[![License: MIT](https://img.shields.io/badge/License-MIT-3DA639?style=flat-square)](LICENSE)
 
----
+[How a room works](#how-a-room-works) · [Features](#features) · [Install](#install) · [First chat](#first-chat) · [Privacy](#privacy) · [Development](#development)
 
-## Requirements · المتطلبات
+<picture>
+  <source media="(prefers-color-scheme: light)" srcset="docs/images/plan-light.png">
+  <img src="docs/images/plan-dark.png" alt="A room where Codex wrote the final plan after Claude and Antigravity reviewed it. The plan waits for approval, and the side list shows other projects at work." width="100%">
+</picture>
 
-- **Windows 10 / 11** (uses built-in WebView2 and `winsqlite3.dll`)
-- **Orca** installed locally
-- To build from source: **Rust** (stable toolchain, 1.77+)
+<sub>The pictures on this page show demo data.</sub>
 
----
+</div>
 
-## Build & Run · البناء والتشغيل
+## Why
+
+Different models are good at different things. Getting the best of several usually means copying one agent's answer into another's window, over and over. Orca Control does that part for you: the agents share one conversation, review each other's plans and work, and you make the decisions.
+
+## How a room works
+
+A room is one conversation with two or more agents. This is the usual path, with one agent as the lead:
+
+1. **Discuss.** The lead writes a plan while the others give their ideas.
+2. **Review the plan.** The others say what is strong, what is weak and what would be better.
+3. **Approve.** The lead settles one final plan. You approve it, or write what to change.
+4. **Work.** The lead does the work alone.
+5. **Review the work.** The others check it, and the lead fixes what they find.
+6. **Improve.** Reviewers can suggest extras. The lead gives its opinion on each, and you tick the ones you want.
+
+Small changes skip the plan review. If the lead runs out of quota, the next agent in your order takes over.
+
+There are three kinds of room:
+
+| Room | Who plans | Who edits files | Good for |
+| --- | --- | --- | --- |
+| **With a lead** | The lead, reviewed by the others | The lead | Most work |
+| **No lead** | Everyone, without seeing the other plans. They then score the plans with the names hidden, never their own | The author of the best plan | Choosing between different approaches |
+| **Direct** | Nobody; each agent simply answers you | Nobody, unless you address one agent with `@` | Questions and second opinions |
+
+<table>
+  <tr>
+    <td width="50%"><img src="docs/images/new-room.png" alt="Starting a room: choosing agents, the lead, and each agent's model and effort"></td>
+    <td width="50%"><img src="docs/images/ideas.png" alt="Ideas for improvement after an approved review, each with the lead's opinion"></td>
+  </tr>
+  <tr>
+    <td align="center"><sub>Pick the agents, the lead, and a model and effort for each</sub></td>
+    <td align="center"><sub>Pick which improvement ideas get done</sub></td>
+  </tr>
+</table>
+
+## Features
+
+### Follow several projects
+
+- The list puts what needs you first, then what has just finished, then what is working, with the step each chat is on right now.
+- Permission requests and questions from any agent appear at the top of the window, ready to answer.
+- Windows notifications tell you when a chat finishes, stops early, runs out of quota or needs an answer while you are in another window.
+- You are asked first before starting work in a folder where another chat is already working.
+
+### Usage limits
+
+- See how much of each provider's 5-hour and weekly limit is used, and when it resets.
+- When a limit runs out, a chat can wait for the reset and continue by itself, or switch to a backup agent that gets the conversation so far.
+
+### Talking to agents
+
+- Type `@` to address one agent, several, or everyone.
+- Codex, Claude and Antigravity read a new message while they work. Others, such as OpenCode, read it when they finish.
+- Every message in a room says who wrote it and who it is for, so agents do not mix up you and each other.
+- Dictate with the microphone button if [Hex](https://github.com/anomalyco/hex) is installed.
+- Read old Codex, Claude, OpenCode and Antigravity chats, and continue any of them in a new one.
+
+### Light on your PC
+
+- Orca starts in the background with the app and closes with it, or both can stay in the system tray.
+- Parts of Orca the app does not need are turned off, and idle agents are closed until your next message.
+- The full Orca window is still one click away.
+
+The interface is available in English and Arabic, with dark and light themes.
+
+## Install
+
+There is no ready-made download yet, so you build the app from source. You need:
+
+- Windows 10 or 11
+- [Orca](https://orca.dev/download), with at least one agent signed in
+- [Rust](https://rustup.rs) 1.77 or newer, with the MSVC toolchain
 
 ```powershell
-cd src-tauri
+git clone https://github.com/mahmoud-pixel7/orca-control.git
+cd orca-control\src-tauri
 cargo build --release
 ```
 
-The standalone executable is produced at:
+The app is one file, `src-tauri\target\release\orca-control.exe`. Move it wherever you like and open it.
 
-```text
-src-tauri\target\release\orca-control.exe
+## First chat
+
+1. Open Orca Control. It starts Orca for you. The first time, it opens in Arabic: press **EN** at the top of the side list for English.
+2. Pick one agent for a normal chat, or several for a room.
+3. Choose the project folder, write what you need, and send it.
+4. In a room, read the final plan and press **Approve and start**.
+
+## Privacy
+
+- Orca Control has no account and no telemetry, and makes no internet calls of its own. The agents still talk to their own providers, as they do in Orca.
+- Rooms and settings are saved on your PC, in `%LOCALAPPDATA%\OrcaControl`.
+- Orca's program files are never changed.
+
+## Development
+
+The backend is Rust with Tauri v2. The interface is plain HTML, CSS and JavaScript with no build step, and is packed into the executable.
+
+```powershell
+cd src-tauri
+cargo test
 ```
 
-Double-click `orca-control.exe` (or pin a shortcut to your Desktop / Taskbar). Closing the window also closes Orca; a setting keeps both running in the Windows system tray instead.
+Tests that talk to a real Orca are skipped by default. To run them, set `ORCA_LIVE_WS` to an empty folder. They use your agents' quota:
 
----
-
-## Architecture · الهيكل
-
-```text
-ui/                  Minimalist bilingual HTML/CSS/JS frontend (bundled into the executable)
-ui/js/               core (state, helpers), side, mention, home, chat, popovers, voice, drag, main (events, start-up)
-ui/icons/agents/     Agent logos
-ui/fonts/            Open-source OFL fonts (IBM Plex Sans Arabic + Instrument Serif)
-src-tauri/src/       Native Rust backend:
-  orca_rpc.rs          Named-pipe RPC client, CLI runner, canonical operation envelopes
-  orca_control.rs      Headless/Desktop lifecycle tied to the app, path auto-repair, low-RAM profile
-  processes.rs         Finds, measures and ends Orca's processes through Windows
-  limits.rs            Dynamic provider-agnostic usage limits + Codex local fallback
-  sessions.rs          Live sessions, approval scanner, model catalogs, deduplicated archives
-  rooms.rs             Multi-agent room orchestrator with shared cross-agent context
-  guard.rs             Notices files changed in a round that should only talk (git projects)
-  turns.rs             What an agent's turn is doing: running, finished, stopped, failed, limit reached
-  auto_continue.rs     Waiting for a limit to reset, or switching to a backup agent
-  storage.rs           Crash-safe saving and loading of the app's files
-  live_tests.rs        Opt-in checks against a real Orca (ORCA_LIVE_WS=<folder>, --ignored)
-  sqlite_win.rs        Zero-dependency wrapper around Windows winsqlite3.dll
-  paths.rs             Dynamic OS path discovery (no hardcoded usernames)
-  prefs.rs             Persistent user preferences (theme, language, pinned limits, hidden agents and their order, workspaces)
+```powershell
+$env:ORCA_LIVE_WS = "C:\path\to\empty-folder"
+cargo test live_ -- --ignored --nocapture
 ```
 
----
+<details>
+<summary><b>Project layout</b></summary>
 
-## License · الرخصة
+<br>
 
-[MIT License](LICENSE) · See [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md) for bundled open-source font and library notices.
+| Path | What it does |
+| --- | --- |
+| `ui/js/` | The interface: side list, home page, chat, mentions, popovers, dictation, drag and drop |
+| `ui/i18n.js` | Every text on screen, in English and Arabic |
+| `src-tauri/src/rooms.rs` | Runs rooms: discussion, plan review, work, review, ideas |
+| `src-tauri/src/sessions.rs` | Live chats, permission requests, model lists, old chats |
+| `src-tauri/src/turns.rs` | Tells whether an agent is running, finished, stopped, failed or out of quota |
+| `src-tauri/src/limits.rs` | Usage limits of each provider |
+| `src-tauri/src/auto_continue.rs` | Waits for a limit to reset, or switches to a backup agent |
+| `src-tauri/src/guard.rs` | Notices files changed in a round that should only talk (git projects) |
+| `src-tauri/src/orca_control.rs` | Starts and stops Orca, repairs agent paths, saves memory |
+| `src-tauri/src/orca_rpc.rs` | Talks to Orca over its local pipe and command line |
+| `src-tauri/src/processes.rs` | Finds, measures and ends Orca's processes |
+| `src-tauri/src/hex_dictation.rs` | Dictation through Hex |
+| `src-tauri/src/storage.rs`, `prefs.rs`, `paths.rs`, `sqlite_win.rs` | Saved files, settings, locations on disk, reading local databases |
+| `src-tauri/src/live_tests.rs` | Tests against a real Orca |
+
+</details>
+
+## License
+
+[MIT](LICENSE). Fonts, logos and libraries are listed in [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).
+
+Orca Control is an independent project. It is not made or endorsed by Orca or by the makers of the agents it works with.
