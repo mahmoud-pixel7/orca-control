@@ -16,10 +16,10 @@ A small native Windows app on top of [Orca](https://github.com/stablyai/orca). I
 
 <picture>
   <source media="(prefers-color-scheme: light)" srcset="docs/images/plan-light.png">
-  <img src="docs/images/plan-dark.png" alt="A room where Codex wrote the final plan after Claude and Antigravity reviewed it. The plan waits for approval, and the side list shows other projects at work." width="100%">
+  <img src="docs/images/plan-dark.png" alt="The final plan from Codex, with points taken from Claude and Antigravity, waiting for approval" width="100%">
 </picture>
 
-<sub>The pictures on this page show demo data.</sub>
+<sub>A real room: Codex, Antigravity and Claude improving a small budget page. Names of private chats are blurred.</sub>
 
 </div>
 
@@ -50,12 +50,20 @@ There are three kinds of room:
 
 <table>
   <tr>
-    <td width="50%"><img src="docs/images/new-room.png" alt="Starting a room: choosing agents, the lead, and each agent's model and effort"></td>
-    <td width="50%"><img src="docs/images/ideas.png" alt="Ideas for improvement after an approved review, each with the lead's opinion"></td>
+    <td width="50%"><img src="docs/images/new-room.png" alt="Starting a room: three agents, the lead, a model and effort for each, and the task"></td>
+    <td width="50%"><img src="docs/images/plan-review.png" alt="Claude reviewing the plan: what is strong, then the weak points in order of importance"></td>
   </tr>
   <tr>
-    <td align="center"><sub>Pick the agents, the lead, and a model and effort for each</sub></td>
-    <td align="center"><sub>Pick which improvement ideas get done</sub></td>
+    <td align="center"><sub><b>1.</b> Pick the agents, the lead, and a model and effort for each</sub></td>
+    <td align="center"><sub><b>2.</b> The others review the plan</sub></td>
+  </tr>
+  <tr>
+    <td width="50%"><img src="docs/images/work.png" alt="Codex doing the approved work alone, with its progress in the chat"></td>
+    <td width="50%"><img src="docs/images/ideas.png" alt="Reviewed and approved work, with ideas for improvement and the opinion of the lead on each"></td>
+  </tr>
+  <tr>
+    <td align="center"><sub><b>3.</b> After your approval, the lead does the work</sub></td>
+    <td align="center"><sub><b>4.</b> The work is approved, and you pick which ideas come next</sub></td>
   </tr>
 </table>
 
