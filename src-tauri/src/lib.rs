@@ -669,6 +669,11 @@ fn inspect_chat_ending(
         None
     };
 
+    let rejected_without_turn = failed_jid.is_some() && final_report.turn_item_id.is_none();
+    // Auto-continue only acts when `latest_report` itself failed; if a follow-up message was
+    // rejected while the latest turn succeeded, auto-continue will not step in so we must notify.
+    let handled_by_auto = armed && turns::latest_report(page).phase == turns::TurnPhase::Failed;
+
     let name = limits::agent_display_name(&chat.agent);
     let sig = final_report.turn_item_id.unwrap_or_else(|| {
         failed_jid
@@ -684,12 +689,14 @@ fn inspect_chat_ending(
     let title = match final_report.phase {
         turns::TurnPhase::Done if arabic => Some(format!("{name} خلّص")),
         turns::TurnPhase::Done => Some(format!("{name} is done")),
-        turns::TurnPhase::Failed if armed => None,
-        turns::TurnPhase::Failed => Some(match (final_report.limit.is_some(), arabic) {
-            (true, true) => format!("حد {name} خلص قبل ما يكمّل"),
-            (true, false) => format!("{name} hit its limit before finishing"),
-            (false, true) => format!("{name} وقف قبل ما يخلّص"),
-            (false, false) => format!("{name} stopped before finishing"),
+        turns::TurnPhase::Failed if handled_by_auto => None,
+        turns::TurnPhase::Failed => Some(match (final_report.limit.is_some(), rejected_without_turn, arabic) {
+            (true, _, true) => format!("حد {name} خلص قبل ما يكمّل"),
+            (true, _, false) => format!("{name} hit its limit before finishing"),
+            (false, true, true) => format!("في رسالة ما اتنفّذتش مع {name}"),
+            (false, true, false) => format!("A follow-up message failed in {name}"),
+            (false, false, true) => format!("{name} وقف قبل ما يخلّص"),
+            (false, false, false) => format!("{name} stopped before finishing"),
         }),
         _ => None,
     };
@@ -1392,9 +1399,75 @@ mod watcher_tests {
         assert_eq!(
             inspect_chat_ending(&mixed_done, &chat, false, false, now),
             ChatOutcome::Notify {
-                title: "Codex stopped before finishing".into(),
+                title: "A follow-up message failed in Codex".into(),
                 sig: "rejected:msg-2".into(),
             }
+        );
+        assert_eq!(
+            inspect_chat_ending(&mixed_done, &chat, false, true, now),
+            ChatOutcome::Notify {
+                title: "في رسالة ما اتنفّذتش مع Codex".into(),
+                sig: "rejected:msg-2".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn rejected_followup_still_notifies_when_auto_continue_is_armed() {
+        let now = 1_800_000_000_000_i64;
+        let mut active = HashMap::new();
+        notifications::merge_watched_chat(&mut active, "s1".into(), watched(Some("msg-1"), now - 10_000));
+        notifications::merge_watched_chat(&mut active, "s1".into(), watched(Some("msg-2"), now - 4_000));
+        let chat = active.remove("s1").unwrap();
+
+        // Turn 1 succeeded, follow-up msg-2 was rejected on usage limit while auto-continue is armed.
+        // Auto-continue only inspects latestTurn (which is Done), so notifications MUST still alert!
+        let limit_rejected = json!({
+            "working": false,
+            "submissions": [
+                { "clientMessageId": "msg-1", "dispatchState": "accepted" },
+                {
+                    "clientMessageId": "msg-2",
+                    "dispatchState": "rejected",
+                    "rejection": { "kind": "usageLimitReached" }
+                }
+            ],
+            "latestTurn": {
+                "itemId": "turn-1",
+                "turn": { "state": "completed", "userItemId": "orca:msg-1" }
+            },
+            "items": []
+        });
+        assert_eq!(
+            inspect_chat_ending(&limit_rejected, &chat, true, false, now),
+            ChatOutcome::Notify {
+                title: "Codex hit its limit before finishing".into(),
+                sig: "rejected:msg-2".into(),
+            }
+        );
+        assert_eq!(
+            inspect_chat_ending(&limit_rejected, &chat, true, true, now),
+            ChatOutcome::Notify {
+                title: "حد Codex خلص قبل ما يكمّل".into(),
+                sig: "rejected:msg-2".into(),
+            }
+        );
+
+        // Contrast: when latestTurn itself failed and auto-continue IS armed, stay silent so
+        // auto-continue handles it and sends its own notification.
+        let primary_failed = json!({
+            "working": false,
+            "submissions": [{ "clientMessageId": "msg-1", "dispatchState": "accepted" }],
+            "latestTurn": {
+                "itemId": "turn-1",
+                "turn": { "state": "failed", "outcome": "failure", "userItemId": "orca:msg-1" }
+            },
+            "items": []
+        });
+        let primary = watched(Some("msg-1"), now - 10_000);
+        assert_eq!(
+            inspect_chat_ending(&primary_failed, &primary, true, false, now),
+            ChatOutcome::DoneSilent
         );
     }
 }
