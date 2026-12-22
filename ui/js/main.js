@@ -39,7 +39,9 @@ function refreshSessions(force) {
   if (!sessionsJob) {
     sessionsJob = invoke('get_sessions', { force: !!force })
       .then((res) => {
-        S.sessions = res.items || [];
+        const items = res.items || [];
+        noteFinished(S.sessions, items);
+        S.sessions = items;
       })
       .catch(() => {
         S.sessions = S.sessions || [];
@@ -188,6 +190,7 @@ const ACTIONS = {
   'room-discuss': (el) => roomCommand('room_discuss_round', el),
   'room-execute': (el) => roomCommand('room_execute_lead', el),
   'room-review': (el) => roomCommand('room_review', el),
+  'do-ideas': doIdeas,
   'cancel-handoff': () => {
     S.sel.touched = false;
     renderTools();
@@ -433,6 +436,12 @@ function listen() {
     if (agents && agents.length) toast(t('agentsUpdated', joinNames(agents.map(agentName))));
   });
 }
+
+window.addEventListener('focus', () => {
+  if (S.mode !== 'chat' || !S.fresh.has(S.currentId)) return;
+  sawChat(S.currentId);
+  renderSidebar();
+});
 
 async function poll() {
   for (let tick = 1; ; tick++) {

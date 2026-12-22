@@ -231,6 +231,11 @@ pub fn clear_rule(raw_id: &str) -> Result<Value, String> {
     Ok(json!({ "ok": true }))
 }
 
+/// A limit in this chat is taken care of, and announced, by its own rule.
+pub fn is_armed(session_id: &str) -> bool {
+    store().read().get(session_id).map_or(false, |rule| rule.enabled)
+}
+
 /// Called when the user sends a message or presses Stop, so a running `waiting_reset` timer never
 /// acts behind their back. The handled stop stays remembered and is not picked up again.
 pub fn notify_user_took_over(session_id: &str) {

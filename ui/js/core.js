@@ -80,6 +80,7 @@ const S = {
   drafts: Memo.get('drafts', {}), // chat ID -> unsent text ('new' = home screen)
   pending: {}, // chat ID -> [{ text, at, seen }] sent, not yet in the transcript
   stopping: new Set(),
+  fresh: new Set(Memo.get('fresh', [])), // chats that finished while the person was elsewhere
   hex: { state: 'idle', targetId: null, chatId: null, startedAt: 0, timer: null, level: 0 },
   popover: null,
 };
@@ -279,7 +280,8 @@ function shownAgents(keep) {
   return list.length ? list : all;
 }
 
-const joinNames = (names) => names.join(S.lang === 'ar' ? '، ' : ', ');
+// Each name keeps its own direction, so Latin names stay in order inside an Arabic line
+const joinNames = (names) => names.map((n) => `\u2068${n}\u2069`).join(S.lang === 'ar' ? '، ' : ', ');
 
 const orcaUp = () => !!(S.state && S.state.orca && S.state.orca.running);
 const orcaStarting = () => !!(S.engineBusy || (S.state && S.state.orca && S.state.orca.starting));

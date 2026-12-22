@@ -40,11 +40,37 @@ function visibleRows() {
   });
 }
 
-/** What a conversation needs or is doing: [group, css class, text]. */
+const RECENT_MS = 2 * 24 * 60 * 60 * 1000;
+const isBusyRow = (it) => it.state === 'working' || it.state === 'waiting';
+
+/** Remembers the chats that finished while the person was looking at something else. */
+function noteFinished(before, now) {
+  const were = new Set((before || []).filter(isBusyRow).map((x) => x.id));
+  for (const it of now) {
+    if (isBusyRow(it)) S.fresh.delete(it.id);
+    else if (were.has(it.id) && it.state !== 'waiting_reset' && !(S.mode === 'chat' && S.currentId === it.id && document.hasFocus())) S.fresh.add(it.id);
+  }
+  Memo.set('fresh', [...S.fresh].slice(-60));
+}
+
+function sawChat(id) {
+  if (S.fresh.delete(id)) Memo.set('fresh', [...S.fresh]);
+}
+
+/** Where a conversation belongs in the list, and what it needs or is doing: [group, css class, text]. */
 function rowState(it, asking) {
+  const [group, cls, text] = stateOf(it, asking);
+  return !group && S.fresh.has(it.id) ? ['fresh', cls || 'good', text || t('justDone')] : [group, cls, text];
+}
+
+function stateOf(it, asking) {
   const rule = it.sessionId && S.state && S.state.autoContinue ? S.state.autoContinue[it.sessionId] : null;
   if (asking.has(it.id) || it.state === 'waiting') return ['needsYou', 'need', t('waitingYou')];
-  if (it.state === 'working') return ['workingNow', '', t(it.workflowStage ? 'stage_' + it.workflowStage : 'working')];
+  if (it.state === 'working') {
+    const who = (it.atWork || []).length ? joinNames(it.atWork) : '';
+    return ['workingNow', '', [t(it.workflowStage ? 'stage_' + it.workflowStage : 'working'), who].filter(Boolean).join(': ')];
+  }
+  if (it.awaitingGo) return [Date.now() - (it.updatedAt || 0) < RECENT_MS ? 'needsYou' : '', 'need', t(it.openPlan ? 'planWaits' : 'goWaits')];
   if (it.state === 'waiting_reset') return ['', 'need', t('resumesAt', fmtClock(it.resumeAt))];
   if (rule && rule.enabled && rule.status === 'waiting_reset') return ['', 'need', t('resumesAt', fmtClock(rule.resumeAt))];
   if (it.state === 'limit') return ['', 'fail', t('limitReached')];
@@ -71,18 +97,20 @@ function renderSidebar() {
     return;
   }
   const asking = new Set(((S.state && S.state.pendingPrompts) || []).map((p) => p.id));
-  const groups = new Map(['needsYou', 'workingNow', 'today', 'yesterday', 'thisWeek', 'older'].map((g) => [g, []]));
+  const groups = new Map(['needsYou', 'fresh', 'workingNow', 'today', 'yesterday', 'thisWeek', 'older'].map((g) => [g, []]));
   const shown = rows.slice(0, S.listLimit || 150);
   for (const it of shown) {
     const [group, cls, text] = rowState(it, asking);
     const who = rowAgents(it).slice(0, 3);
     const marks = it.isRoom ? who.map((id) => mark(id, 's')).join('') : mark(it.agent);
     const folder = it.workspace && it.workspace !== '~' ? it.workspace : '';
-    const sub = text ? `<span class="${cls}">${esc(text)}</span>` : `<bdi dir="ltr">${esc(folder || it.agentName || agentName(it.agent))}</bdi>`;
+    const place = `<bdi dir="ltr">${esc(folder || (text ? '' : it.agentName || agentName(it.agent)))}</bdi>`;
+    const sub = text ? `<span class="${cls}">${esc(text)}</span>${folder ? `<span class="at">· ${place}</span>` : ''}` : place;
+    const doing = group === 'workingNow' ? toolLine(it.activity) : '';
     groups.get(group || dayGroup(it.updatedAt || 0)).push(
       `<button class="chat-row${group === 'workingNow' ? ' working' : ''}" data-open-id="${esc(it.id)}" aria-current="${S.mode === 'chat' && it.id === S.currentId}" title="${esc(it.title || '')}" type="button">` +
-        `<span class="marks">${marks}</span><span><b class="any">${esc(it.title || t('newChat'))}</b><small>${sub}</small></span>` +
-        `<small>${group === 'workingNow' ? `<span class="spin s live" title="${esc(t('workingNow'))}"></span>` : group ? '<span class="dot warn"></span>' : esc(relTime(it.updatedAt))}</small></button>`
+        `<span class="marks">${marks}</span><span><b class="any">${esc(it.title || t('newChat'))}</b><small class="about">${sub}</small>${doing ? `<small>${doing}</small>` : ''}</span>` +
+        `<small>${group === 'workingNow' ? `<span class="spin s live" title="${esc(t('workingNow'))}"></span>` : group ? `<span class="dot ${group === 'fresh' ? (cls === 'good' ? 'ok' : 'bad') : 'warn'}"></span>` : esc(relTime(it.updatedAt))}</small></button>`
     );
   }
   let html = '';

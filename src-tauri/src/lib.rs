@@ -20,7 +20,7 @@ use crate::orca_rpc::CREATE_NO_WINDOW;
 use crate::prefs::UserPrefs;
 use crate::rooms::ParticipantSpec;
 use serde_json::{json, Value};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::os::windows::process::CommandExt;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -203,6 +203,14 @@ async fn room_execute_lead(room_id: String) -> Result<Value, String> {
 #[tauri::command]
 async fn room_review(room_id: String) -> Result<Value, String> {
     tokio::task::spawn_blocking(move || rooms::trigger_review(&room_id))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+/// Has the improvements the person picked carried out.
+#[tauri::command]
+async fn room_do_ideas(room_id: String, message_id: String, picks: Vec<usize>) -> Result<Value, String> {
+    tokio::task::spawn_blocking(move || rooms::do_ideas(&room_id, &message_id, &picks))
         .await
         .map_err(|e| e.to_string())?
 }
@@ -502,22 +510,50 @@ if ($res -eq [System.Windows.Forms.DialogResult]::OK) {{
 }
 
 // ---------------------------------------------------------------------------
-// Background Watcher for Pending Approvals (Native Windows Notifications)
+// Background Watcher: Approvals and Finished Chats (Native Windows Notifications)
 // ---------------------------------------------------------------------------
 
-fn spawn_approval_watcher(app: AppHandle) {
+/// How a single chat's turn ended, in words, or nothing when the person stopped it or something else
+/// carries it on.
+fn ending_of(session_id: &str, chat: &sessions::AtWork, arabic: bool) -> Option<String> {
+    let page = orca_rpc::history_page(session_id, 20, 5_000).ok()?;
+    if page["working"] == json!(true) {
+        return None;
+    }
+    let name = limits::agent_display_name(&chat.agent);
+    let report = turns::latest_report(&page);
+    match report.phase {
+        turns::TurnPhase::Done if arabic => Some(format!("{name} خلّص")),
+        turns::TurnPhase::Done => Some(format!("{name} is done")),
+        turns::TurnPhase::Failed if auto_continue::is_armed(session_id) => None,
+        turns::TurnPhase::Failed => Some(match (report.limit.is_some(), arabic) {
+            (true, true) => format!("حد {name} خلص قبل ما يكمّل"),
+            (true, false) => format!("{name} hit its limit before finishing"),
+            (false, true) => format!("{name} وقف قبل ما يخلّص"),
+            (false, false) => format!("{name} stopped before finishing"),
+        }),
+        _ => None,
+    }
+}
+
+fn spawn_chat_watcher(app: AppHandle) {
     std::thread::spawn(move || {
         let mut notified: HashSet<String> = HashSet::new();
+        let mut at_work: HashMap<String, sessions::AtWork> = HashMap::new();
         loop {
             std::thread::sleep(Duration::from_secs(7));
             let p = prefs::get_prefs();
             if !p.notifications {
+                at_work.clear();
                 continue;
             }
             if !paths::orca_runtime_json().is_file() {
                 continue;
             }
-            let prompts = sessions::scan_all_pending_prompts();
+            let Some(scan) = sessions::scan_live_chats() else {
+                continue;
+            };
+            let prompts = scan.prompts;
             let active_keys: HashSet<String> = prompts
                 .iter()
                 .filter_map(|pr| {
@@ -532,6 +568,17 @@ fn spawn_approval_watcher(app: AppHandle) {
                 .get_webview_window("main")
                 .and_then(|w| w.is_focused().ok())
                 .unwrap_or(false);
+
+            // Rooms speak for their own members
+            let in_rooms = rooms::all_room_orca_session_ids();
+            for (sid, chat) in std::mem::replace(&mut at_work, scan.at_work) {
+                if at_work.contains_key(&sid) || in_rooms.contains(&sid) || win_focused {
+                    continue;
+                }
+                if let Some(title) = ending_of(&sid, &chat, p.lang == "ar") {
+                    let _ = app.notification().builder().title(title).body(chat.title).show();
+                }
+            }
 
             for pr in &prompts {
                 let Some(sid) = pr.get("sessionId").and_then(|v| v.as_str()) else {
@@ -716,7 +763,7 @@ pub fn run() {
                 let _ = win.set_theme(Some(theme));
             }
             orca_control::start_with_app(app.handle().clone());
-            spawn_approval_watcher(app.handle().clone());
+            spawn_chat_watcher(app.handle().clone());
             auto_continue::spawn_watcher(app.handle().clone());
             orca_control::spawn_agent_update_watcher(app.handle().clone());
             rooms::spawn_team_watcher(app.handle().clone());
@@ -747,6 +794,7 @@ pub fn run() {
             room_discuss_round,
             room_execute_lead,
             room_review,
+            room_do_ideas,
             cancel_queued_message,
             send_queued_now,
             promote_to_room,

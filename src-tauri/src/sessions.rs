@@ -928,6 +928,7 @@ pub fn load_orca_sessions() -> (Vec<Value>, Option<String>) {
             "updatedAt": updated,
             "workspace": workspace,
             "workspacePath": ws_full,
+            "activity": if state == "working" { known_activity(&sid) } else { None },
             "state": state,
             "lastMessage": truncate_clean(last_msg, 160),
         }));
@@ -1150,8 +1151,41 @@ pub fn current_activity(page: &Value) -> Value {
         .unwrap_or("");
     json!({
         "tool": body.get("name").and_then(|v| v.as_str()).unwrap_or(""),
-        "detail": truncate_clean(detail, 110),
+        "detail": truncate_clean(bare_command(detail), 110),
     })
+}
+
+/// The command itself, without the shell program it is handed to.
+fn bare_command(line: &str) -> &str {
+    static SHELL: OnceLock<Regex> = OnceLock::new();
+    let shell = SHELL.get_or_init(|| {
+        Regex::new(r#"(?i)^\s*(?:"[^"]*[\\/])?(?:[^\s"]*[\\/])?(?:powershell|pwsh|cmd|bash|zsh|sh)(?:\.exe)?"?\s+(?:-(?:noprofile|noninteractive|nologo|login|executionpolicy\s+\S+)\s+)*(?:-command|-c|-lc|/c)\s+"#).unwrap()
+    });
+    let Some(head) = shell.find(line) else {
+        return line;
+    };
+    let inner = line[head.end()..].trim();
+    let quote = inner.chars().next().filter(|c| matches!(c, '"' | '\''));
+    quote.and_then(|q| inner.strip_prefix(q)).map_or(inner, |x| x.strip_suffix(quote.unwrap()).unwrap_or(x))
+}
+
+fn activities() -> &'static Mutex<HashMap<String, Value>> {
+    static ALL: OnceLock<Mutex<HashMap<String, Value>>> = OnceLock::new();
+    ALL.get_or_init(Default::default)
+}
+
+/// Keeps what a chat's agent is doing for the list of conversations, which does not read the chats.
+pub fn note_activity(session_id: &str, activity: &Value) {
+    let mut all = activities().lock();
+    if activity.is_null() {
+        all.remove(session_id);
+    } else {
+        all.insert(session_id.to_string(), activity.clone());
+    }
+}
+
+pub fn known_activity(session_id: &str) -> Option<Value> {
+    activities().lock().get(session_id).cloned()
 }
 
 /// Messages waiting behind the running turn, plus ones Orca handed back.
@@ -1177,12 +1211,29 @@ pub fn count_messages(entries: &[Value]) -> usize {
         .count()
 }
 
-/// Scans all active/open Orca sessions for pending approvals or questions!
-pub fn scan_all_pending_prompts() -> Vec<Value> {
+/// A chat whose agent is at work.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AtWork {
+    pub agent: String,
+    pub title: String,
+}
+
+/// What the open chats need and are doing.
+#[derive(Default)]
+pub struct LiveScan {
+    pub prompts: Vec<Value>,
+    /// By session ID
+    pub at_work: HashMap<String, AtWork>,
+}
+
+/// Reads the open chats: requests waiting for the person, and who is at work on what. `None` when
+/// Orca does not answer.
+pub fn scan_live_chats() -> Option<LiveScan> {
     let (live_rows, err) = load_live_agents();
     if err.is_some() {
-        return Vec::new();
+        return None;
     }
+    let mut at_work = HashMap::new();
     let mut out = Vec::new();
     for row in live_rows.iter().take(16) {
         let Some(sid) = row.get("orcaSessionId").and_then(|v| v.as_str()) else {
@@ -1203,6 +1254,12 @@ pub fn scan_all_pending_prompts() -> Vec<Value> {
             continue;
         };
         let page = hist.get("page").unwrap_or(&Value::Null);
+        note_activity(sid, &current_activity(page));
+        if page["working"] == json!(true) {
+            let text = |key: &str| row.get(key).and_then(|v| v.as_str()).unwrap_or("");
+            let agent = Some(text("agent")).filter(|a| !a.is_empty()).unwrap_or("codex").to_string();
+            at_work.insert(sid.to_string(), AtWork { agent, title: truncate_clean(text("title"), 70) });
+        }
         let has_actionable = page
             .get("actionablePromptIds")
             .and_then(|v| v.as_array())
@@ -1225,7 +1282,7 @@ pub fn scan_all_pending_prompts() -> Vec<Value> {
             out.push(p);
         }
     }
-    out
+    Some(LiveScan { prompts: out, at_work })
 }
 
 pub fn parse_orca_session_id(raw: &str) -> Result<String, String> {
@@ -2515,7 +2572,7 @@ pub fn build_app_state(force: bool) -> Value {
     );
     let diagnostics = crate::orca_control::check_agent_paths();
     let mut pending_prompts = if orca_running {
-        scan_all_pending_prompts()
+        scan_live_chats().unwrap_or_default().prompts
     } else {
         Vec::new()
     };
@@ -2543,6 +2600,17 @@ pub fn build_app_state(force: bool) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn commands_are_shown_without_their_shell() {
+        let powershell = r#""C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -Command "Get-ChildItem -Name""#;
+        assert_eq!(bare_command(powershell), "Get-ChildItem -Name");
+        assert_eq!(bare_command("/bin/bash -lc 'npm test'"), "npm test");
+        assert_eq!(bare_command("bash -c ls"), "ls");
+        assert_eq!(bare_command("npm run build"), "npm run build");
+        assert_eq!(bare_command("sh build.sh"), "sh build.sh");
+        assert_eq!(bare_command("src/shell -c x.rs"), "src/shell -c x.rs");
+    }
 
     #[test]
     fn a_chat_knows_the_ids_of_its_transcripts() {

@@ -159,6 +159,81 @@ fn live_team_room() {
     rooms::delete_room(&text(&made, "id")).unwrap();
 }
 
+/// The whole way: plan, its review, a question about it, approval, work, review, and one of the ideas.
+#[test]
+#[ignore]
+fn live_plan_review_and_ideas() {
+    let ws = workspace();
+    let made = rooms::create_room(
+        vec![spec("codex", "lead"), spec("claude", "advisor")],
+        Some(ws.clone()),
+        "عايز صفحة واحدة split.html من غير مكتبات تقسم فاتورة المطعم على الأصحاب: كل واحد طلب إيه بكام، \
+         والخدمة والضريبة بالنسبة، ويطلع كل واحد يدفع كام. حطوا خطة كويسة الأول. خلوا كل رد قصير."
+            .into(),
+        Some("team".into()),
+        None,
+    )
+    .unwrap();
+    let id = text(&made, "id");
+    let stages = |d: &Value| -> Vec<String> {
+        let all = d["items"].as_array().unwrap();
+        all.iter().filter(|i| i["type"] == json!("stage")).map(|i| text(i, "stage")).collect()
+    };
+    let d = run_room(&id, 600);
+    assert!(stages(&d).contains(&"plan_review".to_string()));
+    assert_eq!((&d["workflow"]["stage"], &d["workflow"]["openPlan"]), (&json!("awaiting_user"), &json!(true)));
+
+    rooms::send_room_message(&id, "سؤال بس: الفرق في التقريب هيتحسب على مين؟".into(), None).unwrap();
+    println!("--- a question about the plan");
+    let d = run_room(&id, 300);
+    assert_eq!((&d["workflow"]["stage"], &d["workflow"]["openPlan"]), (&json!("awaiting_user"), &json!(true)));
+
+    rooms::trigger_execute_lead(&id).unwrap();
+    println!("--- approved");
+    let d = run_room(&id, 1500);
+    assert_eq!(d["workflow"]["stage"], json!("done"));
+    assert!(std::path::Path::new(&ws).join("split.html").is_file());
+    println!("{}", serde_json::to_string_pretty(&d["items"]).unwrap());
+
+    let offers = d["items"].as_array().unwrap().iter().rev();
+    let Some(offer) = offers.into_iter().find(|i| i["ideas"].as_array().map_or(false, |x| !x.is_empty())) else {
+        println!("--- nobody had an idea");
+        return;
+    };
+    println!("--- doing the first idea");
+    rooms::do_ideas(&id, &text(offer, "id"), &[0]).unwrap();
+    let d = run_room(&id, 1200);
+    assert_eq!(d["workflow"]["stage"], json!("done"));
+    rooms::delete_room(&id).unwrap();
+}
+
+/// "Go ahead" in the chat starts the waiting plan, without another round of planning.
+#[test]
+#[ignore]
+fn live_plan_is_approved_in_words() {
+    let ws = workspace();
+    let made = rooms::create_room(
+        vec![spec("codex", "lead"), spec("claude", "advisor")],
+        Some(ws.clone()),
+        "عايز ملف tips.md فيه 3 نصايح قصيرة لتنظيم الوقت. ده شغل محتاج خطة: اتفقوا الأول على النصايح. كل رد أقل من 40 كلمة."
+            .into(),
+        Some("team".into()),
+        None,
+    )
+    .unwrap();
+    let id = text(&made, "id");
+    let d = run_room(&id, 400);
+    assert_eq!((&d["workflow"]["stage"], &d["workflow"]["openPlan"]), (&json!("awaiting_user"), &json!(true)));
+    assert_eq!((&d["chainEnabled"], &d["leaderChain"]), (&json!(true), &json!(["claude"])));
+    rooms::send_room_message(&id, "تمام موافق، نفذوا".into(), None).unwrap();
+    let d = run_room(&id, 600);
+    let all = d["items"].as_array().unwrap();
+    assert_eq!(all.iter().filter(|i| i["stage"] == json!("plan_review")).count(), 1, "planned once");
+    assert_eq!(d["workflow"]["stage"], json!("done"));
+    assert!(std::path::Path::new(&ws).join("tips.md").is_file());
+    rooms::delete_room(&id).unwrap();
+}
+
 #[test]
 #[ignore]
 fn live_stop_during_launch_and_mid_turn() {
@@ -457,6 +532,10 @@ fn ui_command(cmd: &str, a: &Value) -> Result<Value, String> {
             "room_discuss_round" => crate::room_discuss_round(s("roomId")).await,
             "room_execute_lead" => crate::room_execute_lead(s("roomId")).await,
             "room_review" => crate::room_review(s("roomId")).await,
+            "room_do_ideas" => {
+                let picks = serde_json::from_value(a["picks"].clone()).map_err(|e| e.to_string())?;
+                crate::room_do_ideas(s("roomId"), s("messageId"), picks).await
+            }
             "delete_room" => crate::delete_room(s("roomId")).await,
             "save_prefs" => Ok(a["next"].clone()),
             other => Err(format!("not in this test: {other}")),

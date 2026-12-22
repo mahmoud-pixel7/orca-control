@@ -48,6 +48,7 @@ function openChat(id) {
   S.detail = seenDetails.get(id) || null;
   S.detailMisses = 0;
   S.sel = { agent: '', model: '', effort: '', touched: false };
+  sawChat(id);
   $('#canvas').innerHTML =
     '<header class="chat-head" id="chatHead"></header><div class="members" id="members" data-sort></div>' +
     '<div class="stream"><div class="messages" id="messages"><div id="msgs"></div></div>' +
@@ -155,7 +156,7 @@ function renderMembers() {
 
 /* ---------- Transcript ---------- */
 const STAGE_TONE = {
-  approved: 'good', approved_partial: 'warn', completed: 'good', unreviewed: 'warn', unresolved: 'warn',
+  plan_agreed: 'good', approved: 'good', approved_partial: 'warn', completed: 'good', unreviewed: 'warn', unresolved: 'warn',
   interrupted: 'warn', files_touched: 'warn', vote_result: 'good', waiting_reset: 'warn', limit_hit: 'warn', limit_paused: 'bad', agent_failed: 'bad', stop_failed: 'bad', nobody_active: 'warn',
 };
 
@@ -165,7 +166,7 @@ function stageText(it) {
   if (it.stage === 'limit_hit') return t('stage_limit_hit', who, fmtReset(extra));
   if (it.stage === 'agent_failed') return t('stage_agent_failed', who, friendlyError(extra));
   if (it.stage === 'option_ignored') return t('stage_option_ignored', who, warningText(extra));
-  if (it.stage === 'vote_result' || it.stage === 'files_touched') return t('stage_' + it.stage, who, extra);
+  if (['vote_result', 'files_touched', 'plan_agreed'].includes(it.stage)) return t('stage_' + it.stage, who, extra);
   const label = t('stage_' + it.stage);
   if (label === 'stage_' + it.stage) return extra || who;
   const tail = extra || who;
@@ -184,13 +185,49 @@ function saidHtml(group, speaker) {
   const id = it.agent || speaker;
   const known = it.model && modelList(id).find((m) => m.id === it.model);
   const info = [known ? known.label || known.id : it.model, it.effort, fmtClock(it.at)].filter(Boolean).join(' · ');
-  const verdict = it.verdict ? `<span class="verdict ${it.verdict}">${esc(t('verdict_' + it.verdict))}</span>` : '';
+  const tag = (cls, key) => `<span class="verdict ${cls}">${esc(t(key))}</span>`;
+  const checked = group.map((x) => x.planVerdict).filter(Boolean).pop();
+  const verdict = it.verdict
+    ? tag(it.verdict, 'verdict_' + it.verdict)
+    : checked
+      ? tag(checked === 'ok' ? '' : 'changes', checked === 'ok' ? 'planOk' : 'planChange')
+      : it.plan
+        ? tag('plan', 'thePlan')
+        : '';
   const text = group.map((x) => `<div class="md">${window.MD.render(x.text, t('copy'))}</div>`).join('');
   return (
-    `<div class="said who" data-agent="${agentKey(id)}"><header>${mark(id, 's')}<b>${esc(it.agentName || agentName(id))}</b>${verdict}<small><bdi>${esc(info)}</bdi></small>` +
+    `<div class="said who${it.plan ? ' plan' : ''}" data-agent="${agentKey(id)}"><header>${mark(id, 's')}<b>${esc(it.agentName || agentName(id))}</b>${verdict}<small><bdi>${esc(info)}</bdi></small>` +
     `<button class="icon-btn" data-copy-msg title="${esc(t('copy'))}" aria-label="${esc(t('copy'))}" type="button">${svg('<rect x="8.5" y="8.5" width="11" height="11" rx="2"/><path d="M15.5 8.5v-2a2 2 0 0 0-2-2h-7a2 2 0 0 0-2 2v7a2 2 0 0 0 2 2h2"/>', 14)}</button></header>` +
     `${it.vote ? `<details class="vote"><summary>${esc(t('voteNotes'))}</summary>${text}</details>` : text}</div>`
   );
+}
+
+/** Improvements the reviewers noted, with what the lead thinks of each, for the person to pick from. */
+function ideasHtml(it) {
+  const left = it.ideas.some((x) => !x.taken);
+  const rows = it.ideas.map((x, i) => {
+    const lead = x.leadAgrees == null ? '' : `<b class="${x.leadAgrees ? 'for' : 'against'}">${esc(t(x.leadAgrees ? 'leadFor' : 'leadAgainst', it.agentName || ''))}</b>${x.leadSays ? `: <bdi>${esc(x.leadSays)}</bdi>` : ''}`;
+    return (
+      `<label class="choice idea${x.taken ? ' taken' : ''}"><input type="checkbox" value="${i}"${x.taken ? ' checked disabled' : ''}><span class="any">${esc(x.text)}</span>` +
+      `<small>${esc(x.taken ? t('ideaTaken') : t('ideaFrom', joinNames(x.by.map(agentName))))}</small>${lead ? `<small>${lead}</small>` : ''}</label>`
+    );
+  });
+  return (
+    `<section class="ideas" data-offer="${esc(it.id)}"><header><h3>${esc(t('ideasTitle'))}</h3>${left ? `<p>${esc(t('ideasHint'))}</p>` : ''}</header><div>${rows.join('')}</div>` +
+    `${left ? `<div class="row"><button class="btn sm primary" data-act="do-ideas" type="button">${esc(t('doIdeas'))}</button></div>` : ''}</section>`
+  );
+}
+
+async function doIdeas(button) {
+  const offer = button.closest('.ideas');
+  const picks = $$('input:checked:not(:disabled)', offer).map((x) => Number(x.value));
+  if (!picks.length) return toast(t('pickIdea'), true);
+  if (isWorking()) return toast(t('errRoomBusy'), true);
+  if (await attempt(() => invoke('room_do_ideas', { roomId: S.currentId, messageId: offer.dataset.offer, picks }), button)) {
+    await reloadDetail();
+    renderChat(true);
+    refreshSessions(false);
+  }
 }
 
 /** Puts the messages each member wrote between two events together, in the order members first spoke. */
@@ -204,7 +241,7 @@ function groupItems(items) {
       continue;
     }
     if (!String(it.text || '').trim()) continue;
-    const key = `${it.agent || ''}${it.vote ? ':vote' : ''}`;
+    const key = `${it.agent || ''}${it.vote ? ':vote' : it.plan ? ':plan' : ''}`;
     if (!open.has(key)) {
       open.set(key, []);
       out.push({ type: 'said', group: open.get(key) });
@@ -218,6 +255,8 @@ function itemHtml(it, speaker) {
   if (it.type === 'message') return `<div class="said me"><div class="md">${window.MD.render(it.text, t('copy'))}</div></div>`;
   if (it.type === 'said') return saidHtml(it.group, speaker);
   if (it.type === 'switch') return `<div class="event"><span>${esc(t('switched', agentName(it.from), agentName(it.to)))}</span></div>`;
+  // The Lead's opinions show in the offer itself
+  if (it.type === 'stage' && it.stage === 'ideas') return it.ideas && it.ideas.length ? ideasHtml(it) : '';
   if (it.type === 'stage') return `<div class="event ${STAGE_TONE[it.stage] || ''}"><span>${esc(stageText(it))}</span></div>`;
   if (it.type === 'divider') return `<div class="event"><span>${esc(it.hiddenCount ? t('hiddenMsgs', it.hiddenCount) : it.text || '…')}</span></div>`;
   if (it.type === 'note') {
@@ -374,6 +413,9 @@ function statusHtml() {
     return `<span class="dot warn"></span><p>${esc(t(w.stage === 'unresolved' ? 'notesOpen' : 'notReviewed'))}</p>${act('room-review', t('reviewAgain'), 'primary')}`;
   }
   if (isTogether() && (d.items || []).some((x) => x.role === 'assistant')) {
+    if (w.openPlan && isTeam()) {
+      return `<p>${esc(t('planOpen'))}</p>${act('room-discuss', t('reviewPlanAgain'), 'quiet')}${act('room-execute', t('approvePlan'), 'primary')}`;
+    }
     const lead = isTeam() ? d.participants.find((p) => p.role === 'lead') || d.participants[0] : d.participants.find((p) => p.agent === w.chosen);
     const go = act('room-execute', lead ? t('letExecute', lead.name) : t('chooseAndExecute'), w.awaitingUser ? 'primary' : 'quiet');
     return `<p>${w.awaitingUser ? esc(t(isTeam() ? 'planReady' : 'planChosen')) : ''}</p>${act('room-discuss', t('discussMore'), 'quiet')}${go}`;

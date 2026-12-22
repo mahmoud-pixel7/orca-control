@@ -1,8 +1,10 @@
 //! Rooms: several agents in one conversation, kept on disk.
 //!
 //! - **Team (`team`)**: everyone answers in parallel (read-only). When the message needs work done, the
-//!   Lead does it alone and the others review it blind, with up to two rounds of fixes. A message that
-//!   only needed an answer stops there, so nobody answers twice.
+//!   others review the Lead's plan and the Lead settles it with their points in; a small change skips
+//!   that. The Lead then does the work alone and the others review it blind, with up to two rounds of
+//!   fixes. Improvements they think of on the way are kept apart, with the Lead's opinion of each, for
+//!   the user to choose from. A message that only needed an answer stops there, so nobody answers twice.
 //! - **Equals (`equal`)**: the same, without a Lead. Everyone writes a plan without seeing the others',
 //!   then scores the other plans without names on them. The best-scored author alone edits files this
 //!   time; the next task is decided from scratch.
@@ -31,7 +33,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
-use tauri::{AppHandle, Emitter};
+use tauri::{AppHandle, Emitter, Manager};
 use tauri_plugin_notification::NotificationExt;
 use uuid::Uuid;
 
@@ -46,6 +48,8 @@ const LOST_MESSAGE_MS: i64 = 45_000;
 const IDLE_SYNC_MS: i64 = 6_000;
 const PEER_REPLY_CHARS: usize = 8_000;
 const TASK_CHARS: usize = 12_000;
+const PLAN_CHARS: usize = 24_000;
+const MAX_IDEAS: usize = 8;
 const PEER_CONTEXT_CHARS: usize = 60_000;
 pub const RATE_LIMIT: &str = "RATE_LIMIT";
 
@@ -193,6 +197,9 @@ pub struct RoomMessage {
     /// Members a user message was addressed to. Empty: everyone
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub to: Vec<String>,
+    /// Improvements offered to the user (stage "ideas")
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ideas: Vec<Idea>,
     pub text: String,
     pub at: i64,
 }
@@ -209,6 +216,7 @@ impl RoomMessage {
             source_item: None,
             told: Vec::new(),
             to: Vec::new(),
+            ideas: Vec::new(),
             text: text.to_string(),
             at: now_ms(),
         }
@@ -219,13 +227,30 @@ impl RoomMessage {
     }
 }
 
+/// An improvement beyond the task, noted by a reviewer.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Idea {
+    /// Who thought of it; several when they had the same one
+    pub by: Vec<String>,
+    pub text: String,
+    /// What the Lead thinks of it. `None`: it was not asked or did not say
+    #[serde(default)]
+    pub lead_agrees: Option<bool>,
+    #[serde(default)]
+    pub lead_says: String,
+    /// The user has sent it to be done
+    #[serde(default)]
+    pub taken: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TeamWorkflow {
     pub run_id: String,
     pub user_task: String,
-    /// "discussing" | "voting" | "answered" | "awaiting_user" | "executing" | "reviewing" | "fixing" | "waiting_reset"
-    /// | "done" | "cancelled" | "failed" | "interrupted" | "unreviewed" | "unresolved"
+    /// "discussing" | "plan_review" | "planning" | "voting" | "answered" | "awaiting_user" | "executing"
+    /// | "reviewing" | "fixing" | "ideas" | "waiting_reset" | "done" | "cancelled" | "failed" | "interrupted" | "unreviewed" | "unresolved"
     pub stage: String,
     #[serde(default)]
     pub round_num: u32,
@@ -263,6 +288,12 @@ pub struct TeamWorkflow {
     /// Between equals: members from the best-scored plan down. The first does the work
     #[serde(default)]
     pub ranking: Vec<String>,
+    /// With a lead: the plan being reviewed, then the one that was settled. Empty for small changes
+    #[serde(default)]
+    pub plan: String,
+    /// With a lead: improvements the reviewers noted while reviewing the work
+    #[serde(default)]
+    pub ideas: Vec<Idea>,
     #[serde(default)]
     pub execution_summary: String,
     #[serde(default)]
@@ -287,13 +318,20 @@ impl TeamWorkflow {
     pub fn is_running(&self) -> bool {
         matches!(
             self.stage.as_str(),
-            "discussing" | "voting" | "executing" | "reviewing" | "fixing"
+            "discussing" | "plan_review" | "planning" | "voting" | "executing" | "reviewing" | "fixing" | "ideas"
         )
     }
 
     /// A round in which nobody may change files
     pub fn is_read_only(&self) -> bool {
-        matches!(self.stage.as_str(), "discussing" | "voting" | "reviewing")
+        matches!(self.stage.as_str(), "discussing" | "plan_review" | "planning" | "voting" | "reviewing" | "ideas")
+    }
+
+    /// There is a plan nobody has started on yet
+    pub fn has_open_plan(&self) -> bool {
+        !self.plan.is_empty()
+            && self.resume_stage.is_none()
+            && matches!(self.stage.as_str(), "awaiting_user" | "cancelled" | "interrupted" | "failed")
     }
 
     /// The one member doing the work right now
@@ -362,6 +400,15 @@ impl Room {
     fn is_equal(&self) -> bool {
         self.mode == "equal"
     }
+}
+
+/// Everyone but the Lead, in the order the user keeps the agents in. Who takes over when the Lead runs
+/// out, unless the user changes it.
+fn default_deputies(participants: &[RoomParticipant], order: &[String]) -> Vec<String> {
+    let mut deputies: Vec<String> =
+        participants.iter().filter(|p| p.role != "lead").map(|p| p.agent.clone()).collect();
+    deputies.sort_by_key(|a| order.iter().position(|x| x == a).unwrap_or(usize::MAX));
+    deputies
 }
 
 fn known_mode(raw: &str) -> &'static str {
@@ -547,6 +594,8 @@ pub fn list_rooms_summary() -> Vec<Value> {
                 .map(|p| p.agent.clone())
                 .unwrap_or_else(|| "codex".into());
             let agents_used: Vec<String> = r.participants.iter().map(|p| p.agent.clone()).collect();
+            let at_work: Vec<&RoomParticipant> = r.participants.iter().filter(|p| p.working).collect();
+            let activity = at_work.iter().find_map(|p| sessions::known_activity(p.orca_session_id.as_deref()?));
             json!({
                 "id": r.id,
                 "source": "room",
@@ -559,6 +608,10 @@ pub fn list_rooms_summary() -> Vec<Value> {
                 "autoExecute": r.auto_execute,
                 "workflowStage": r.workflow.as_ref().filter(|w| w.is_running() || w.is_waiting_reset()).map(|w| w.stage.clone()),
                 "resumeAt": r.workflow.as_ref().filter(|w| w.is_waiting_reset()).and_then(|w| w.resume_at),
+                "awaitingGo": !working && r.workflow.as_ref().map_or(false, |w| w.stage == "awaiting_user"),
+                "openPlan": r.workflow.as_ref().map_or(false, |w| w.has_open_plan()),
+                "atWork": at_work.iter().map(|p| agent_display_name(&p.agent)).collect::<Vec<_>>(),
+                "activity": activity,
                 "live": true,
                 "readOnly": false,
                 "isRoom": true,
@@ -624,6 +677,7 @@ pub fn create_room(
         room_parts.push(RoomParticipant::new(spec.agent, spec.model, spec.effort, role));
     }
     ensure_single_lead(&mut room_parts);
+    let deputies = default_deputies(&room_parts, &prefs::get_prefs().agent_order);
 
     let mut room = Room {
         id: room_id.clone(),
@@ -632,8 +686,8 @@ pub fn create_room(
         workspace_path: ws_full,
         mode: room_mode,
         auto_execute: auto_execute.unwrap_or(false),
-        chain_enabled: false,
-        leader_chain: Vec::new(),
+        chain_enabled: true,
+        leader_chain: deputies,
         promoted_session: None,
         names_shown: true,
         created_at: now,
@@ -660,6 +714,10 @@ pub fn create_room(
 pub trait Host {
     fn room_changed(&self, room_id: &str);
     fn notify(&self, ar_title: &str, en_title: &str, ar_body: &str, en_body: &str);
+    /// The person has the app in front of them.
+    fn is_watched(&self) -> bool {
+        false
+    }
 }
 
 impl Host for AppHandle {
@@ -674,6 +732,10 @@ impl Host for AppHandle {
         }
         let (title, body) = if p.lang == "ar" { (ar_title, ar_body) } else { (en_title, en_body) };
         let _ = self.notification().builder().title(title).body(body).show();
+    }
+
+    fn is_watched(&self) -> bool {
+        self.get_webview_window("main").and_then(|w| w.is_focused().ok()).unwrap_or(false)
     }
 }
 
@@ -838,8 +900,53 @@ where
 
 /// Triggers another synchronized roundtable discussion round where ALL active agents see EVERY
 /// other agent's complete reply from the round that just finished and respond in parallel.
+///
+/// With a plan on the table, the plan is what they go over again.
 pub fn trigger_discuss_round(room_id: &str) -> Result<Value, String> {
-    act_when_idle(room_id, |room| Ok(open_discussion(room, "", true)))
+    act_when_idle(room_id, |room| {
+        if let Some(mut w) = room.workflow.clone().filter(|w| !room.is_equal() && w.has_open_plan()) {
+            w.run_id = Uuid::new_v4().to_string();
+            let sends = open_plan_review(room, &mut w);
+            if !sends.is_empty() {
+                room.workflow = Some(w);
+                return Ok(sends);
+            }
+        }
+        Ok(open_discussion(room, "", true))
+    })
+}
+
+/// Has the ideas the user picked from an offer carried out, as a piece of work of its own.
+pub fn do_ideas(room_id: &str, message_id: &str, picks: &[usize]) -> Result<Value, String> {
+    let arabic = prefs::get_prefs().lang == "ar";
+    act_when_idle(room_id, |room| start_ideas(room, message_id, picks, arabic))
+}
+
+fn start_ideas(room: &mut Room, message_id: &str, picks: &[usize], arabic: bool) -> Result<Vec<Outgoing>, String> {
+    let offer = room.messages.iter_mut().find(|m| m.id == message_id).ok_or("NOTHING_PICKED")?;
+    let mut picked = Vec::new();
+    for (i, idea) in offer.ideas.iter_mut().enumerate() {
+        if picks.contains(&i) && !idea.taken {
+            idea.taken = true;
+            picked.push(format!("{}. {}", picked.len() + 1, idea.text));
+        }
+    }
+    if picked.is_empty() {
+        return Err("NOTHING_PICKED".to_string());
+    }
+    let ask = match (arabic, picked.len()) {
+        (true, 1) => "نفّذوا الفكرة دي:",
+        (true, _) => "نفّذوا الأفكار دي:",
+        (false, 1) => "Carry out this idea:",
+        (false, _) => "Carry out these ideas:",
+    };
+    room.messages.push(RoomMessage::user(&format!("{ask}\n{}", picked.join("\n"))));
+    // A new piece of work: nothing of an earlier plan or an earlier stop belongs to it
+    if let Some(w) = room.workflow.as_mut() {
+        w.plan.clear();
+        w.resume_stage = None;
+    }
+    Ok(open_execution(room))
 }
 
 /// Starts (or picks up again) the work by one member alone, followed by the reviews.
@@ -966,6 +1073,23 @@ fn event_line(m: &RoomMessage) -> Option<String> {
         "unresolved" => "The fix rounds ended with review findings still open.".to_string(),
         "cancelled" => "The User stopped the round.".to_string(),
         "files_touched" => format!("Files changed in a round where nobody may edit: {}.", m.text),
+        "ideas" => {
+            let list = m
+                .ideas
+                .iter()
+                .map(|i| {
+                    let by = i.by.iter().map(|a| agent_display_name(a)).collect::<Vec<_>>().join(" and ");
+                    let lead = match i.lead_agrees {
+                        Some(true) => "; the Lead is for it",
+                        Some(false) => "; the Lead is against it",
+                        None => "",
+                    };
+                    format!("{} (from {by}{lead})", i.text)
+                })
+                .collect::<Vec<_>>()
+                .join(" · ");
+            format!("Ideas offered to the User for later, none of them decided: {list}")
+        }
         _ => return None,
     };
     Some(format!("<event>{what}</event>"))
@@ -996,7 +1120,12 @@ fn unseen_context(room: &Room, p: &RoomParticipant, current: &str) -> String {
                     (true, false) => format!("{} (you, earlier)", agent_display_name(a)),
                     (false, _) => agent_display_name(a),
                 };
-                let during = if voted { " during=\"scoring the plans\"" } else { "" };
+                let during = match m.stage.as_deref() {
+                    Some("voting") => " during=\"scoring the plans\"",
+                    Some("plan_review") => " during=\"reviewing the plan\"",
+                    Some("planning") => " during=\"settling the plan\"",
+                    _ => "",
+                };
                 framed(&format!("from=\"{from}\"{during}"), &said)
             }
             ("user", _) if m.told.contains(&p.agent) || (Some(idx) == last_user && m.text == current) => continue,
@@ -1020,6 +1149,13 @@ NEXT: NONE   (your reply already answers the user: a question, an opinion, a cho
 NEXT: WORK   (the user asked for something to be made or changed, and it still has to be done)\n\
 This line is hidden from the user. Do not mention it.";
 
+const TEAM_NEXT_MARKER: &str = "\
+End your reply on its own final line, in English, with exactly one of these:\n\
+NEXT: NONE   (your reply already answers the user: a question, an opinion, a choice, a chat)\n\
+NEXT: SMALL   (the user asked for a small, clear change: nothing in it needs planning or weighing)\n\
+NEXT: WORK   (the user asked for something to be made or changed, and it is worth settling a plan first)\n\
+This line is hidden from the user. Do not mention it.";
+
 fn build_roundtable_prompt(room: &Room, p: &RoomParticipant, user_text: &str, peer_reply_round: bool) -> String {
     let context = unseen_context(room, p, user_text);
     let mut out = brief(room, &p.agent);
@@ -1034,10 +1170,21 @@ If the user asks a question, just answer it. If the user asks for work, write yo
 Plans are scored before their authors are revealed, so leave your own name out of a plan.\n",
         );
     } else {
-        out.push_str(
-            "If the user asks a question, just answer it. If there is work to do, the Lead alone does it later and the others review it.\n\
-Say what you really think: agree or disagree on the merits, whoever said it.\n",
-        );
+        let lead = room.participants.iter().find(|m| m.role == "lead").map(|m| m.agent.as_str()).unwrap_or_default();
+        if lead == p.agent {
+            out.push_str(
+                "If the user asks a question, just answer it. If there is work to do, you do it later, alone. For now write your plan for it: the approach, the steps and the files they touch, the decisions that matter, the cases that are easy to get wrong, and how you will verify the result. The others review it before anything is done, and then you settle it.\n",
+            );
+        } else {
+            out.push_str(&format!(
+                "If the user asks a question, just answer it. If there is work to do, {} does it later, alone, and is writing the plan right now. Give your own best ideas for the result: what matters most, what is easy to get wrong, and what you would do differently from the obvious way. They are read before the plan is settled.\n",
+                agent_display_name(lead)
+            ));
+        }
+        if room.workflow.as_ref().map_or(false, |w| w.has_open_plan()) {
+            out.push_str("A plan is already waiting for the user's approval, and nothing of it has been done. Take the message below as being about it, unless it clearly is not. If the message only changes a part of that plan, say what changes and end with NEXT: SMALL. If the message approves that plan and asks for nothing else, reply in one short line and end with NEXT: GO instead.\n");
+        }
+        out.push_str("Say what you really think: agree or disagree on the merits, whoever said it.\n");
     }
     out.push_str("Do NOT modify, create, or delete any files. Look at no more than the message needs.\n");
     if !context.is_empty() {
@@ -1048,8 +1195,94 @@ Say what you really think: agree or disagree on the merits, whoever said it.\n",
     } else {
         out.push_str(&format!("\n[Answer this message]\n{}\n", user_message(&p.agent, &[], user_text)));
     }
-    out.push_str(&format!("\n[Last line]\n{NEXT_MARKER}"));
+    out.push_str(&format!("\n[Last line]\n{}", if room.is_equal() { NEXT_MARKER } else { TEAM_NEXT_MARKER }));
     out
+}
+
+/// The plan as it is shown to the members that check it or carry it out.
+fn plan_block(title: &str, plan: &str) -> String {
+    if plan.is_empty() {
+        String::new()
+    } else {
+        format!("\n[{title}]\n{}\n", clip_middle(plan, PLAN_CHARS))
+    }
+}
+
+/// Asks one member what it thinks of the Lead's plan, before anything is done.
+fn build_plan_review_prompt(room: &Room, w: &TeamWorkflow, reviewer: &RoomParticipant) -> String {
+    // The plan is given below in full: leave it out of what was said earlier
+    let mut said = room.clone();
+    for m in said.messages.iter_mut().skip(w.round_start_msg_idx) {
+        if m.role == "assistant" && m.agent.as_deref() == Some(&w.lead_agent) {
+            m.text.clear();
+        }
+    }
+    let context = unseen_context(&said, reviewer, "");
+    let lead = agent_display_name(&w.lead_agent);
+    let mut out = brief(room, &reviewer.agent);
+    out.push_str(&format!(
+        "[Your turn: review the plan. STRICTLY READ-ONLY, DO NOT EDIT ANY FILES]\n\
+{lead}, the Lead, wrote the plan below. Nothing has been done yet, and now is the cheapest time to change it. The other reviewers are answering at the same time as you.\n\
+Look at the project as far as you need to, and judge whether this plan gives the user the best result:\n\
+- Strong: what is right and should stay (one or two lines).\n\
+- Weak: what is wrong, missing, risky or too vague to act on. Name the file or the case.\n\
+- Better: a better way to do a part of it, and any good idea from the discussion, yours or another member's, that it leaves out.\n\
+Most important first, short and concrete. If the plan is good, say so plainly: do not make up objections.\n"
+    ));
+    if !context.is_empty() {
+        out.push_str(&format!("\n[Earlier in this room]\n{context}\n"));
+    }
+    out.push_str(&format!("\n[Task]\n{}\n", w.user_task));
+    out.push_str(&plan_block(&format!("{lead}'s plan"), &w.plan));
+    out.push_str(
+        "\n[Last line]\nEnd your reply on its own final line, in English, with exactly one of these:\n\
+PLAN: OK   (carry it out as it is)\n\
+PLAN: CHANGE   (something you wrote should change it first)\n\
+This line is hidden from the user. Do not mention it.",
+    );
+    out
+}
+
+/// Has the Lead turn its plan and the others' points into the one plan the user approves.
+fn build_final_plan_prompt(room: &Room, w: &TeamWorkflow, lead: &RoomParticipant) -> String {
+    let context = unseen_context(room, lead, "");
+    let mut out = brief(room, &lead.agent);
+    out.push_str(
+        "[Your turn: settle the plan. READ-ONLY, DO NOT EDIT ANY FILES]\n\
+The others gave their ideas and reviewed your plan. Nothing has been done yet.\n\
+Weigh every point on its merits, whoever made it. Take what makes the result better and leave what does not; do not take a point only to please.\n\
+Then write the final plan. It is the only one the user reads before approving, so it must stand on its own, in the user's language and in plain words:\n\
+1. The steps in order, with the files they touch.\n\
+2. The decisions that matter and the cases that need care.\n\
+3. How the result will be verified.\n\
+4. What is left out on purpose.\n\
+After it, in a few lines: which points you took and from whom, and which you left and why.\n\
+Do not start the work and do not ask whether to start: the app asks the user.\n",
+    );
+    if !context.is_empty() {
+        out.push_str(&format!("\n[Earlier in this room]\n{context}\n"));
+    }
+    out.push_str(&plan_block("Your plan so far", &w.plan));
+    out.push_str(&format!("\n[Task]\n{}", w.user_task));
+    out
+}
+
+/// Asks the Lead for its opinion of the improvements the reviewers noted. Authors are left out.
+fn build_ideas_prompt(room: &Room, w: &TeamWorkflow) -> String {
+    let list = w.ideas.iter().enumerate().map(|(i, idea)| format!("{}. {}", i + 1, idea.text)).collect::<Vec<_>>().join("\n");
+    format!(
+        "{}[Your turn: your opinion of the ideas. READ-ONLY, DO NOT EDIT ANY FILES]\n\
+Your work is approved. While reviewing it, the others noted these improvements beyond the task. The user will choose which ones to have done and wants the opinion of whoever knows the work best.\n\
+Judge each idea by what it would do for the user, not by who may have thought of it. Say NO when it costs more than it gives, adds clutter, or is wrong.\n\
+Answer with one line for each idea and nothing else. The first words are in English, the reason is one sentence in the user's language:\n\
+IDEA 1: YES - <why>\n\
+IDEA 2: NO - <why>\n\
+IDEA 3: SAME AS 1\n\n\
+[Task that was done]\n{}\n\n\
+[Ideas]\n{list}",
+        brief(room, &w.lead_agent),
+        clip_middle(&w.user_task, PEER_REPLY_CHARS)
+    )
 }
 
 const RESULT_MARKER: &str = "\
@@ -1090,7 +1323,7 @@ SCORES: {example}\n\n\
     )
 }
 
-fn build_execute_prompt(room: &Room, lead: &RoomParticipant, task: &str) -> String {
+fn build_execute_prompt(room: &Room, lead: &RoomParticipant, task: &str, plan: &str) -> String {
     let context = unseen_context(room, lead, task);
     let mut out = brief(room, &lead.agent);
     out.push_str(if room.is_equal() {
@@ -1100,16 +1333,25 @@ Carry out the task completely, verify your work, and summarize clearly what you 
     } else {
             "[Your turn: do the work (Lead only)]\n\
 You are the Lead Engineer and the ONLY member editing files in this workspace.\n\
-Review the team discussion below, make the final decision, implement the complete solution cleanly, verify your work, and summarize clearly what you changed and verified.\n"
+Implement the complete solution cleanly, taking what is right from the discussion below, verify your work, and summarize clearly what you changed and verified.\n"
     });
+    if !plan.is_empty() {
+        out.push_str("Carry out the settled plan below, all of it. If the code shows that a part of it is wrong, do the better thing and say so in your summary.\n");
+    }
     if !context.is_empty() {
         out.push_str(&format!("\n[Earlier in this room]\n{context}\n"));
     }
-    out.push_str(&format!("\n[Task]\n{task}\n\n[Last line]\n{RESULT_MARKER}"));
+    out.push_str(&format!("\n[Task]\n{task}\n{}\n[Last line]\n{RESULT_MARKER}", plan_block("The settled plan", plan)));
     out
 }
 
-fn build_review_prompt(room: &Room, reviewer: &str, author: &str, task: &str, summary: &str, round: u32) -> String {
+const IDEAS_NOTE: &str = "\
+Apart from the verdict: if you see an improvement beyond what was asked that would clearly make the result better for the user, note it on a line of its own just before the verdict, in the user's language, in one or two sentences that make sense without the rest of your reply:\n\
+IDEA: <what to improve, and what the user gains>\n\
+Three at most, and none is better than a weak one. They are offered to the user separately, so they never count against the work: a bug or a missed requirement belongs in the review, not here.\n";
+
+fn build_review_prompt(room: &Room, w: &TeamWorkflow, reviewer: &str) -> String {
+    let (author, task, summary, round) = (&w.lead_agent, &w.user_task, &w.execution_summary, w.fix_round);
     let round_tag = if round == 0 {
         "independent review".to_string()
     } else {
@@ -1121,18 +1363,25 @@ fn build_review_prompt(room: &Room, reviewer: &str, author: &str, task: &str, su
         clip_middle(summary, PEER_REPLY_CHARS)
     };
     let author = agent_display_name(author);
+    let ideas = match (room.is_equal(), round) {
+        (true, _) => String::new(),
+        (false, 0) => format!("\n{IDEAS_NOTE}"),
+        (false, _) => format!("\n{IDEAS_NOTE}Do not repeat ideas you already gave.\n"),
+    };
+    let missed = if w.plan.is_empty() { "" } else { " Check it against the settled plan too: a part that was skipped or done differently without a good reason counts." };
     format!(
         "{}[Your turn: {round_tag}. STRICTLY READ-ONLY, DO NOT EDIT ANY FILES]\n\
 You are performing a completely independent review of {author}'s work. Judge the work, not who did it. You have not seen any other reviewer's findings, and they will not see yours.\n\
 1. Inspect the actual workspace changes and run your own targeted verification (build, tests, browser or emulator check as appropriate) without modifying any project files. Stay inside the workspace and keep the check in proportion to the change.\n\
-2. Check for real bugs, regressions, edge cases, or missed requirements.\n\
+2. Check for real bugs, regressions, edge cases, or missed requirements.{missed}\n\
 3. End your reply on its own final line with EXACTLY one verdict, in English:\n\
 VERDICT: APPROVED\n\
 or\n\
-VERDICT: CHANGES_NEEDED\n\n\
-[Task]\n{task}\n\n\
+VERDICT: CHANGES_NEEDED\n{ideas}\n\
+[Task]\n{task}\n{}\n\
 [Summary of the work]\n{}",
         brief(room, reviewer),
+        plan_block("The settled plan", &w.plan),
         framed(&format!("from=\"{author}\""), &summary)
     )
 }
@@ -1140,7 +1389,7 @@ VERDICT: CHANGES_NEEDED\n\n\
 fn feedback_block(review_notes: &[(String, String)]) -> String {
     review_notes
         .iter()
-        .map(|(a, txt)| framed(&format!("from=\"{}\" during=\"review\"", agent_display_name(a)), &clip_middle(txt, PEER_REPLY_CHARS)))
+        .map(|(a, txt)| framed(&format!("from=\"{}\" during=\"review\"", agent_display_name(a)), &clip_middle(&without_ideas(txt), PEER_REPLY_CHARS)))
         .collect::<Vec<_>>()
         .join("\n\n")
 }
@@ -1198,6 +1447,7 @@ fn work_so_far(room: &Room, lead: &RoomParticipant, w: &TeamWorkflow) -> String 
     if !context.is_empty() {
         out.push_str(&format!("\n[Earlier in this room]\n{context}\n"));
     }
+    out.push_str(&plan_block("The settled plan", &w.plan));
     out.push_str(&format!("\n[Task]\n{}", w.user_task));
     out
 }
@@ -1261,10 +1511,103 @@ fn plain_words(line: &str) -> String {
 /// Whether a reply says that work remains. `None` when it does not say.
 fn wants_work(text: &str) -> Option<bool> {
     text.lines().rev().find_map(|line| match plain_words(line).as_str() {
-        l if l.starts_with("NEXT WORK") => Some(true),
+        l if ["NEXT WORK", "NEXT SMALL", "NEXT GO"].iter().any(|x| l.starts_with(x)) => Some(true),
         l if l.starts_with("NEXT NONE") => Some(false),
         _ => None,
     })
+}
+
+fn says_next(text: &str, what: &str) -> bool {
+    let line = text.lines().rev().map(plain_words).find(|l| l.starts_with("NEXT "));
+    line.map_or(false, |l| l.split(' ').nth(1) == Some(what))
+}
+
+/// Whether a reply calls the work a small change that needs no plan.
+fn says_small(text: &str) -> bool {
+    says_next(text, "SMALL")
+}
+
+/// Whether a reply takes the user's message as a yes to the plan that is waiting.
+fn says_go(text: &str) -> bool {
+    says_next(text, "GO")
+}
+
+/// Whether a reviewer would carry the plan out as it is. Anything unclear is not a yes.
+fn plan_is_fine(text: &str) -> bool {
+    text.lines().rev().map(plain_words).find(|l| l.starts_with("PLAN ")).map_or(false, |l| l.starts_with("PLAN OK"))
+}
+
+/// `IDEA: …` or `IDEA 2: …`, however it is decorated: the number, if any, and the words.
+fn idea_line(line: &str) -> Option<(Option<usize>, &str)> {
+    let bare = line.trim().trim_start_matches(|c: char| !c.is_alphanumeric());
+    let rest = bare.get(..4).filter(|w| w.eq_ignore_ascii_case("idea")).map(|_| &bare[4..])?;
+    let (number, said) = rest.split_once(|c| matches!(c, ':' | '：'))?;
+    let number = number.trim_matches(|c: char| !c.is_alphanumeric());
+    if !number.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let said = said.trim_matches(|c: char| c.is_whitespace() || matches!(c, '*' | '`' | '_'));
+    Some((number.parse().ok(), said))
+}
+
+fn without_ideas(text: &str) -> String {
+    text.lines().filter(|l| idea_line(l).is_none()).collect::<Vec<_>>().join("\n")
+}
+
+/// Adds the ideas in a review to the list, each once.
+fn collect_ideas(ideas: &mut Vec<Idea>, agent: &str, review: &str) {
+    for (_, said) in review.lines().filter_map(idea_line) {
+        // The wording of the instructions, sent back
+        if said.is_empty() || said.starts_with('<') {
+            continue;
+        }
+        if let Some(known) = ideas.iter_mut().find(|i| i.text == said) {
+            if !known.by.iter().any(|a| a == agent) {
+                known.by.push(agent.to_string());
+            }
+        } else if ideas.len() < MAX_IDEAS {
+            ideas.push(Idea { by: vec![agent.to_string()], text: said.to_string(), ..Idea::default() });
+        }
+    }
+}
+
+/// Reads the Lead's opinion of each idea and joins the ones it calls the same.
+fn weigh_ideas(ideas: &mut Vec<Idea>, said: &str) {
+    let mut same: Vec<(usize, usize)> = Vec::new();
+    for (number, opinion) in said.lines().filter_map(idea_line) {
+        let Some(at) = number.and_then(|n| n.checked_sub(1)).filter(|i| *i < ideas.len()) else { continue };
+        let words = plain_words(opinion);
+        if let Some(other) = words.strip_prefix("SAME AS ") {
+            let other = other.trim_start_matches("IDEA ").split(' ').next().and_then(|n| n.parse::<usize>().ok());
+            if let Some(first) = other.and_then(|n| n.checked_sub(1)).filter(|i| *i < at) {
+                same.push((at, first));
+            }
+            continue;
+        }
+        let (agrees, len) = match () {
+            _ if words == "YES" || words.starts_with("YES ") => (true, 3),
+            _ if words == "NO" || words.starts_with("NO ") => (false, 2),
+            _ => continue,
+        };
+        let start = opinion.find(|c: char| c.is_alphanumeric()).unwrap_or(0) + len;
+        let why = opinion.get(start..).unwrap_or("").trim_start_matches(|c: char| !c.is_alphanumeric() && !matches!(c, '«' | '"' | '('));
+        ideas[at].lead_agrees = Some(agrees);
+        ideas[at].lead_says = why.trim().to_string();
+    }
+    // Last first, so an idea that is the same as one that is the same as another reaches the first
+    same.sort_unstable_by(|a, b| b.cmp(a));
+    for (at, first) in &same {
+        for agent in ideas[*at].by.clone() {
+            if !ideas[*first].by.contains(&agent) {
+                ideas[*first].by.push(agent);
+            }
+        }
+    }
+    let mut at = 0;
+    ideas.retain(|_| {
+        at += 1;
+        !same.iter().any(|(i, _)| i + 1 == at)
+    });
 }
 
 fn changed_nothing(text: &str) -> bool {
@@ -1293,13 +1636,20 @@ fn parse_scores(text: &str) -> HashMap<char, f64> {
 
 /// A reply without the lines meant for this app.
 fn without_markers(text: &str) -> String {
-    let mut lines: Vec<&str> = text.trim_end().lines().collect();
+    // Ideas are shown on their own, but only the ones that were asked for: in a review, or as an
+    // opinion of each. Anywhere else such a line is just part of what was said.
+    let filled = || text.lines().filter(|l| !plain_words(l).is_empty());
+    let asked_for = parse_marked_verdict(text).is_some() || filled().all(|l| idea_line(l).is_some());
+    let mut lines: Vec<&str> =
+        text.trim_end().lines().filter(|l| !(asked_for && idea_line(l).is_some())).collect();
     while let Some(last) = lines.last() {
         let words = plain_words(last);
         let bare = last.trim_start_matches(|c: char| !c.is_alphanumeric()).to_uppercase();
         let ours = bare.starts_with("NEXT:")
             || bare.starts_with("NEXT：")
-            || ["NEXT WORK", "NEXT NONE", "RESULT NO CHANGES", "VERDICT APPROVED", "VERDICT CHANGES NEEDED"]
+            || words.starts_with("PLAN OK CARRY IT OUT")
+            || words.starts_with("PLAN CHANGE SOMETHING YOU WROTE")
+            || ["NEXT WORK", "NEXT SMALL", "NEXT NONE", "PLAN OK", "PLAN CHANGE", "RESULT NO CHANGES", "VERDICT APPROVED", "VERDICT CHANGES NEEDED"]
             .iter()
             .any(|m| words == *m)
             || (words.starts_with("SCORES") && !parse_scores(last).is_empty());
@@ -1586,6 +1936,7 @@ fn open_discussion(room: &mut Room, user_text: &str, peer_reply_round: bool) -> 
         }
 
         let prev_round = room.workflow.as_ref().map(|w| w.round_num).unwrap_or(0);
+        let open_plan = room.workflow.as_ref().filter(|w| w.has_open_plan()).map(|w| w.plan.clone()).unwrap_or_default();
         let round_num = if peer_reply_round { prev_round + 1 } else { 1 };
         let now = now_ms();
         // Prompts are built from one snapshot so everyone sees the same previous round
@@ -1621,6 +1972,8 @@ fn open_discussion(room: &mut Room, user_text: &str, peer_reply_round: bool) -> 
             fix_round: 0,
             max_fix_rounds: DEFAULT_MAX_FIX_ROUNDS,
             auto_execute: false,
+            plan: open_plan,
+            ideas: Vec::new(),
             execution_summary: String::new(),
             limit_recoveries: 0,
             resume_at: None,
@@ -1630,6 +1983,27 @@ fn open_discussion(room: &mut Room, user_text: &str, peer_reply_round: bool) -> 
             step_started_at: now,
         });
         sends
+}
+
+/// Has every other active member review the Lead's plan at once. Empty when nobody can.
+fn open_plan_review(room: &mut Room, w: &mut TeamWorkflow) -> Vec<Outgoing> {
+    unmute_recovered(room);
+    let snapshot = room.clone();
+    let reviewers: Vec<&RoomParticipant> =
+        snapshot.participants.iter().filter(|p| p.active && !p.working && p.agent != w.lead_agent).collect();
+    let sends: Vec<Outgoing> = reviewers
+        .iter()
+        .filter_map(|p| arm(room, &p.agent, build_plan_review_prompt(&snapshot, w, p)))
+        .collect();
+    if sends.is_empty() {
+        return sends;
+    }
+    push_stage_message(room, "plan_review", None, String::new());
+    w.stage = "plan_review".to_string();
+    w.waiting_agents = reviewers.iter().map(|p| p.agent.clone()).collect();
+    w.round_start_msg_idx = room.messages.len();
+    w.step_started_at = now_ms();
+    sends
 }
 
 /// Has every member score the others' plans, without names.
@@ -1733,9 +2107,15 @@ fn open_execution(room: &mut Room) -> Vec<Outgoing> {
             matches!(w.stage.as_str(), "failed" | "interrupted" | "cancelled")
                 && matches!(w.resume_stage.as_deref(), Some("executing" | "fixing"))
         });
+        // The plan of work that is already finished says nothing about the next piece
+        let plan = previous
+            .as_ref()
+            .filter(|w| unfinished.is_some() || w.has_open_plan())
+            .map(|w| w.plan.clone())
+            .unwrap_or_default();
         let prompt = match unfinished {
             Some(w) => build_continue_prompt(room, &lead, w),
-            None => build_execute_prompt(room, &lead, &task),
+            None => build_execute_prompt(room, &lead, &task, &plan),
         };
         if unfinished.is_none() {
             if let Some(p) = room.participants.iter_mut().find(|p| p.agent == lead.agent) {
@@ -1760,6 +2140,8 @@ fn open_execution(room: &mut Room) -> Vec<Outgoing> {
             fix_round: unfinished.map(|w| w.fix_round).unwrap_or(0),
             max_fix_rounds: DEFAULT_MAX_FIX_ROUNDS,
             auto_execute: false,
+            plan,
+            ideas: unfinished.map(|w| w.ideas.clone()).unwrap_or_default(),
             execution_summary: String::new(),
             limit_recoveries: 0,
             resume_at: None,
@@ -1790,14 +2172,7 @@ fn begin_review(room: &mut Room, w: &mut TeamWorkflow) -> Vec<Outgoing> {
 fn next_reviewer(room: &mut Room, w: &mut TeamWorkflow) -> Option<Outgoing> {
     while let Some(agent) = w.advisor_agents.get(w.review_idx).cloned() {
         if room.participants.iter().any(|p| p.agent == agent && p.active) {
-            let prompt = build_review_prompt(
-                room,
-                &agent,
-                &w.lead_agent,
-                &w.user_task,
-                &w.execution_summary,
-                w.fix_round,
-            );
+            let prompt = build_review_prompt(room, w, &agent);
             return enter_stage(room, w, "reviewing", &agent, agent_display_name(&agent), prompt);
         }
         w.review_idx += 1;
@@ -1889,7 +2264,12 @@ fn apply_replies(room: &mut Room, agent: &str, replies: &[AssistantItem]) -> boo
         return false;
     };
     let (model, effort) = (p.model.clone(), p.effort.clone());
-    let voting = p.working && room.workflow.as_ref().map_or(false, |w| w.stage == "voting");
+    let round = room
+        .workflow
+        .as_ref()
+        .filter(|w| p.working && w.waiting_agents.iter().any(|a| a == agent))
+        .map(|w| w.stage.clone())
+        .filter(|s| matches!(s.as_str(), "voting" | "plan_review" | "planning" | "ideas"));
     // Replies older than the room, or than transcripts saved before IDs were kept, are already shown
     let floor = room
         .messages
@@ -1932,7 +2312,7 @@ fn apply_replies(room: &mut Room, agent: &str, replies: &[AssistantItem]) -> boo
         msg.model = model.clone();
         msg.effort = effort.clone();
         msg.source_item = Some(reply.id.clone());
-        msg.stage = voting.then(|| "voting".to_string());
+        msg.stage = round.clone();
         msg.at = reply.at;
         room.updated_at = room.updated_at.max(reply.at);
         room.messages.push(msg);
@@ -2074,7 +2454,9 @@ fn sync_room_sessions(room_id: &str) -> Result<RoomSync, String> {
                 }
                 prompts.push(pr);
             }
-            activity.insert(agent.clone(), sessions::current_activity(&page));
+            let doing = sessions::current_activity(&page);
+            sessions::note_activity(&sid, &doing);
+            activity.insert(agent.clone(), doing);
 
             let replies: Vec<AssistantItem> = items
                 .iter()
@@ -2216,6 +2598,8 @@ struct Notice {
     en_title: String,
     ar_body: String,
     en_body: String,
+    /// Not worth interrupting a person who has the app in front of them
+    minor: bool,
 }
 
 impl Notice {
@@ -2225,7 +2609,20 @@ impl Notice {
             en_title: en_title.into(),
             ar_body: ar_body.into(),
             en_body: en_body.into(),
+            minor: false,
         })
+    }
+
+    /// The members have answered, and nothing more is going to happen.
+    fn answered(room: &Room) -> Option<Self> {
+        Self::new("ردّوا عليك في الغرفة", "Your room has answered", &room.title, &room.title)
+            .map(|n| Self { minor: true, ..n })
+    }
+
+    fn tell(&self, host: &dyn Host) {
+        if !(self.minor && host.is_watched()) {
+            host.notify(&self.ar_title, &self.en_title, &self.ar_body, &self.en_body);
+        }
     }
 }
 
@@ -2295,6 +2692,12 @@ fn advance(room: &mut Room, usage: &dyn Usage, now: i64) -> Step {
     step.changed = true;
     match w.stage.as_str() {
         "discussing" => finish_discussion(room, w, &waiting, &mut step),
+        "plan_review" => finish_plan_review(room, w, &waiting, &mut step),
+        "planning" => finish_planning(room, w, waiting.first(), &mut step),
+        "ideas" => {
+            finish_ideas(room, &mut w, &mut step);
+            room.workflow = Some(w);
+        }
         "voting" => finish_voting(room, w, &waiting, &mut step),
         "reviewing" => {
             finish_review(room, &mut w, waiting.first(), &mut step);
@@ -2333,8 +2736,10 @@ fn finish_discussion(room: &mut Room, mut w: TeamWorkflow, waiting: &[RoomPartic
         return;
     }
     if !work_remains(room, &w, waiting) {
-        w.halt("answered");
+        // A question about the plan leaves it waiting for the user
+        w.halt(if w.plan.is_empty() { "answered" } else { "awaiting_user" });
         room.workflow = Some(w);
+        step.notice = Notice::answered(room);
         return;
     }
     if room.is_equal() {
@@ -2343,12 +2748,118 @@ fn finish_discussion(room: &mut Room, mut w: TeamWorkflow, waiting: &[RoomPartic
         step.sends = open_voting(room, w, &authors);
         return;
     }
+    let answers: Vec<String> = waiting
+        .iter()
+        .filter(|p| p.turn_state == TurnState::Done)
+        .map(|p| agent_round_reply(room, &p.agent, w.round_start_msg_idx))
+        .collect();
+    let small = answers.iter().any(|a| says_small(a)) && answers.iter().all(|a| says_small(a) || wants_work(a) != Some(true));
+    let lead_done = waiting.iter().any(|p| p.agent == w.lead_agent && p.turn_state == TurnState::Done);
+    let lead_said = agent_round_reply(room, &w.lead_agent, w.round_start_msg_idx);
+    if lead_done && says_go(&lead_said) && !w.plan.is_empty() {
+        // Approved in words. When a member read it otherwise, the button is still there
+        if answers.iter().all(|a| says_go(a)) {
+            w.halt("awaiting_user");
+            room.workflow = Some(w);
+            step.sends = open_execution(room);
+        } else {
+            settle_plan(room, w, false, step);
+        }
+        return;
+    }
+    let draft = without_markers(&lead_said);
+    if lead_done && !draft.is_empty() {
+        if !small {
+            w.plan = draft;
+            w.user_task = current_task(room);
+            step.sends = open_plan_review(room, &mut w);
+            if !step.sends.is_empty() {
+                room.workflow = Some(w);
+                return;
+            }
+        } else if !w.plan.is_empty() {
+            w.plan.push_str(&format!("\n\n[Changed after the user's last message]\n{draft}"));
+        }
+    }
+    settle_plan(room, w, lead_ok, step);
+}
+
+/// The plan is as good as it gets: starts on it, or asks the user first.
+fn settle_plan(room: &mut Room, mut w: TeamWorkflow, lead_ok: bool, step: &mut Step) {
     let go = room.auto_execute && lead_ok;
+    let planned = !w.plan.is_empty();
     w.halt("awaiting_user");
     room.workflow = Some(w);
     if go {
         step.sends = open_execution(room);
+    } else {
+        step.notice = waiting_for_go(room, planned);
     }
+}
+
+fn waiting_for_go(room: &Room, planned: bool) -> Option<Notice> {
+    let (ar, en) = if planned {
+        ("الخطة جاهزة ومستنية موافقتك", "The plan is ready for your approval")
+    } else {
+        ("مستنيين موافقتك عشان يبدأوا", "Waiting for your go-ahead")
+    };
+    Notice::new(ar, en, &room.title, &room.title)
+}
+
+fn finish_plan_review(room: &mut Room, mut w: TeamWorkflow, waiting: &[RoomParticipant], step: &mut Step) {
+    if !waiting.is_empty() && waiting.iter().all(|p| p.turn_state == TurnState::Interrupted) {
+        w.halt("interrupted");
+        push_stage_message(room, "interrupted", None, String::new());
+        room.workflow = Some(w);
+        return;
+    }
+    let reviews: Vec<String> = waiting
+        .iter()
+        .filter(|p| p.turn_state == TurnState::Done)
+        .map(|p| agent_round_reply(room, &p.agent, w.round_start_msg_idx))
+        .filter(|said| !said.is_empty())
+        .collect();
+    if reviews.is_empty() {
+        return settle_plan(room, w, true, step);
+    }
+    if reviews.iter().all(|said| plan_is_fine(said)) {
+        // The first draft is the final plan: show it as such
+        let draft = room.messages.iter_mut().rev().find(|m| {
+            m.role == "assistant" && m.agent.as_deref() == Some(&w.lead_agent) && !without_markers(&m.text).is_empty()
+        });
+        if let Some(m) = draft {
+            m.stage = Some("planning".to_string());
+        }
+        push_stage_message(room, "plan_agreed", Some(&w.lead_agent), String::new());
+        return settle_plan(room, w, true, step);
+    }
+    let lead = room.participants.iter().find(|p| p.agent == w.lead_agent).cloned();
+    if let Some(lead) = lead.filter(|p| !p.is_limited(now_ms())) {
+        let prompt = build_final_plan_prompt(room, &w, &lead);
+        if let Some(send) = enter_stage(room, &mut w, "planning", &lead.agent, agent_display_name(&lead.agent), prompt) {
+            step.sends.push(send);
+            room.workflow = Some(w);
+            return;
+        }
+    }
+    settle_plan(room, w, true, step);
+}
+
+fn finish_planning(room: &mut Room, mut w: TeamWorkflow, lead: Option<&RoomParticipant>, step: &mut Step) {
+    let state = lead.map_or(TurnState::Interrupted, |p| p.turn_state);
+    if state == TurnState::Interrupted {
+        w.halt("interrupted");
+        let agent = w.lead_agent.clone();
+        push_stage_message(room, "interrupted", Some(&agent), String::new());
+        room.workflow = Some(w);
+        return;
+    }
+    let settled = without_markers(&agent_round_reply(room, &w.lead_agent, w.round_start_msg_idx));
+    if state == TurnState::Done && !settled.is_empty() {
+        w.plan = settled;
+    }
+    // Out of quota, the first plan stands: the work itself hands over or waits for the reset
+    settle_plan(room, w, matches!(state, TurnState::Done | TurnState::Limit), step);
 }
 
 /// Whether the round leaves something to be done, by what the members said: the Lead decides in a
@@ -2377,6 +2888,9 @@ fn finish_voting(room: &mut Room, mut w: TeamWorkflow, waiting: &[RoomParticipan
     let voters: Vec<String> =
         waiting.iter().filter(|p| p.turn_state == TurnState::Done).map(|p| p.agent.clone()).collect();
     step.sends = settle_vote(room, w, &voters);
+    if room.workflow.as_ref().map_or(false, |w| w.stage == "awaiting_user") {
+        step.notice = waiting_for_go(room, true);
+    }
 }
 
 fn finish_lead_turn(room: &mut Room, w: &mut TeamWorkflow, usage: &dyn Usage, now: i64, step: &mut Step) {
@@ -2453,6 +2967,9 @@ fn finish_review(room: &mut Room, w: &mut TeamWorkflow, reviewer: Option<&RoomPa
             w.missing_reviews.push(r.agent.clone());
         }
         if finished && !said.is_empty() {
+            if !room.is_equal() {
+                collect_ideas(&mut w.ideas, &r.agent, &said);
+            }
             w.review_notes.push((r.agent.clone(), said));
         }
     }
@@ -2476,6 +2993,7 @@ fn finish_review(room: &mut Room, w: &mut TeamWorkflow, reviewer: Option<&RoomPa
         w.stage = "unresolved".to_string();
         w.waiting_agents.clear();
         push_stage_message(room, "unresolved", None, String::new());
+        offer_ideas(room, w);
         step.notice = Notice::new(
             "لسه فيه ملاحظات مفتوحة",
             "Open review findings remain",
@@ -2489,16 +3007,63 @@ fn finish_review(room: &mut Room, w: &mut TeamWorkflow, reviewer: Option<&RoomPa
         return;
     }
 
-    w.stage = "done".to_string();
-    w.waiting_agents.clear();
     let partial = !missing.is_empty();
     push_stage_message(room, if partial { "approved_partial" } else { "approved" }, None, missing.clone());
-    step.notice = if partial {
+    let lead = room.participants.iter().find(|p| p.agent == w.lead_agent && p.active && !p.is_limited(now_ms()));
+    if let Some(lead) = lead.map(|p| p.agent.clone()).filter(|_| !w.ideas.is_empty()) {
+        let prompt = build_ideas_prompt(room, w);
+        if let Some(send) = enter_stage(room, w, "ideas", &lead, agent_display_name(&lead), prompt) {
+            step.sends.push(send);
+            return;
+        }
+    }
+    conclude_approved(room, w, step);
+}
+
+/// The Lead has said what it thinks of the ideas, or could not: offers them to the user either way.
+fn finish_ideas(room: &mut Room, w: &mut TeamWorkflow, step: &mut Step) {
+    let said = agent_round_reply(room, &w.lead_agent, w.round_start_msg_idx);
+    weigh_ideas(&mut w.ideas, &said);
+    conclude_approved(room, w, step);
+}
+
+/// Puts the ideas into the transcript, where the user picks from them now or any time later.
+fn offer_ideas(room: &mut Room, w: &mut TeamWorkflow) {
+    let mut ideas = std::mem::take(&mut w.ideas);
+    if ideas.is_empty() {
+        return;
+    }
+    // Those the Lead is for come first
+    ideas.sort_by_key(|i| match i.lead_agrees {
+        Some(true) => 0,
+        None => 1,
+        Some(false) => 2,
+    });
+    push_stage_message(room, "ideas", Some(&w.lead_agent), String::new());
+    if let Some(m) = room.messages.last_mut() {
+        m.ideas = ideas;
+    }
+}
+
+fn conclude_approved(room: &mut Room, w: &mut TeamWorkflow, step: &mut Step) {
+    w.stage = "done".to_string();
+    w.waiting_agents.clear();
+    let missing = w.missing_reviews.iter().map(|a| agent_display_name(a)).collect::<Vec<_>>().join(", ");
+    let ideas = w.ideas.len();
+    offer_ideas(room, w);
+    step.notice = if !missing.is_empty() {
         Notice::new(
             "الشغل خلص ومراجعته ناقصة",
             "Finished with a partial review",
             &format!("المراجعين اللي ردوا وافقوا. من غير رأي: {missing}."),
             &format!("The reviewers who answered approved. No verdict from: {missing}."),
+        )
+    } else if ideas > 0 {
+        Notice::new(
+            "اكتملت مهمة الفريق",
+            "Team task completed",
+            "المراجعين وافقوا، وعندهم أفكار تحسين تختار منها.",
+            "Every reviewer approved, and there are ideas to choose from.",
         )
     } else {
         Notice::new(
@@ -2574,6 +3139,10 @@ fn lead_out_of_quota(room: &mut Room, w: &mut TeamWorkflow, usage: &dyn Usage, n
         make_lead(room, &next);
         if let Some(old) = room.participants.iter_mut().find(|p| p.agent == current) {
             old.active = false;
+        }
+        // It can take over again later
+        if !equal && !room.leader_chain.contains(&current) {
+            room.leader_chain.push(current.clone());
         }
         push_stage_message(room, "leader_handoff", Some(&next), format!("{current_name} → {next_name}"));
         w.lead_agent = next.clone();
@@ -2711,33 +3280,52 @@ pub fn step_room(room_id: &str, host: &dyn Host) {
     };
     send_round(room_id, &ws, read_only, step.sends);
     if let Some(n) = step.notice {
-        host.notify(&n.ar_title, &n.en_title, &n.ar_body, &n.en_body);
+        n.tell(host);
     }
     if step.changed {
         host.room_changed(room_id);
     }
 }
 
+/// The latest message got an answer, rather than being stopped or failing.
+fn was_answered(room: &Room) -> bool {
+    room.messages.iter().rev().find(|m| m.role != "note").map_or(false, |m| m.role == "assistant")
+}
+
 /// Background driver advancing team rounds and limit waits, one thread per room so
 /// a slow one never holds up the others.
 pub fn spawn_team_watcher(app: AppHandle) {
-    std::thread::spawn(move || loop {
-        std::thread::sleep(Duration::from_millis(1500));
-        if !paths::orca_runtime_json().is_file() {
-            continue;
-        }
-        let busy: Vec<String> = store()
-            .lock()
-            .iter()
-            .filter(|r| room_is_busy(r))
-            .map(|r| r.id.clone())
-            .collect();
-        std::thread::scope(|scope| {
-            for id in &busy {
-                let app = &app;
-                scope.spawn(move || step_room(id, app));
+    std::thread::spawn(move || {
+        let mut answering: HashSet<String> = HashSet::new();
+        loop {
+            std::thread::sleep(Duration::from_millis(1500));
+            if !paths::orca_runtime_json().is_file() {
+                continue;
             }
-        });
+            let (busy, answered) = {
+                let rooms = store().lock();
+                let busy: Vec<String> = rooms.iter().filter(|r| room_is_busy(r)).map(|r| r.id.clone()).collect();
+                let answered: Vec<_> = rooms
+                    .iter()
+                    .filter(|r| answering.contains(&r.id) && !busy.contains(&r.id) && was_answered(r))
+                    .filter_map(Notice::answered)
+                    .collect();
+                // Rounds announce their own ending; plain answers do not
+                answering = rooms
+                    .iter()
+                    .filter(|r| busy.contains(&r.id) && !r.workflow.as_ref().map_or(false, |w| w.is_busy()))
+                    .map(|r| r.id.clone())
+                    .collect();
+                (busy, answered)
+            };
+            answered.iter().for_each(|n| n.tell(&app));
+            std::thread::scope(|scope| {
+                for id in &busy {
+                    let app = &app;
+                    scope.spawn(move || step_room(id, app));
+                }
+            });
+        }
     });
 }
 
@@ -2775,10 +3363,17 @@ pub fn get_room_detail(room_id: &str) -> Result<Value, String> {
                 "agent": m.agent,
                 "agentName": m.agent.as_deref().map(agent_display_name),
                 "text": m.text,
+                "ideas": m.ideas,
                 "at": m.at,
             }),
             _ => json!({
                 "type": "message",
+                "plan": m.role == "assistant" && m.stage.as_deref() == Some("planning"),
+                "planVerdict": match m.stage.as_deref() {
+                    Some("plan_review") if m.text.lines().any(|l| plain_words(l).starts_with("PLAN ")) =>
+                        json!(if plan_is_fine(&m.text) { "ok" } else { "change" }),
+                    _ => Value::Null,
+                },
                 "vote": m.stage.as_deref() == Some("voting")
                     && (!parse_scores(&m.text).is_empty()
                         || room.participants.iter().any(|p| p.working && Some(&p.agent) == m.agent.as_ref())),
@@ -2840,6 +3435,7 @@ pub fn get_room_detail(room_id: &str) -> Result<Value, String> {
             "active": w.is_running(),
             "waitingReset": w.is_waiting_reset(),
             "awaitingUser": w.stage == "awaiting_user",
+            "openPlan": w.has_open_plan(),
             "chosen": w.ranking.first(),
             "canContinue": can_continue,
             "canReview": matches!(w.stage.as_str(), "unreviewed" | "unresolved")
@@ -2917,6 +3513,12 @@ pub fn set_room_mode(room_id: &str, mode: Option<&str>, auto_execute: Option<boo
     Ok(out)
 }
 
+/// The Lead is never its own deputy.
+fn chain_follows_lead(room: &mut Room) {
+    let lead = room.participants.iter().find(|p| p.role == "lead").map(|p| p.agent.clone());
+    room.leader_chain.retain(|a| Some(a) != lead.as_ref());
+}
+
 pub fn update_room_participants(
     room_id: &str,
     action: &str,
@@ -2944,10 +3546,12 @@ pub fn update_room_participants(
                 let role = if role.as_deref() == Some("lead") && !team_busy { "lead" } else { "advisor" };
                 room.participants
                     .push(RoomParticipant::new(agent.to_string(), model, effort, "advisor"));
+                room.leader_chain.push(agent.to_string());
                 if role == "lead" {
                     make_lead(room, agent);
                 }
                 ensure_single_lead(&mut room.participants);
+                chain_follows_lead(room);
             }
             "add" => {}
             "remove" => {
@@ -2968,6 +3572,7 @@ pub fn update_room_participants(
                     w.waiting_agents.retain(|x| x != agent);
                 }
                 ensure_single_lead(&mut room.participants);
+                chain_follows_lead(room);
             }
             "set_lead" | "update" => {
                 let is_team = room.mode == "team";
@@ -2989,8 +3594,13 @@ pub fn update_room_participants(
                     }
                 }
                 if wants_lead && is_member {
+                    let before = room.participants.iter().find(|p| p.role == "lead").map(|p| p.agent.clone());
                     make_lead(room, agent);
-                    room.leader_chain.retain(|x| x != agent);
+                    // Whoever led until now is the first to take over
+                    if let Some(old) = before.filter(|old| old != agent && !room.leader_chain.contains(old)) {
+                        room.leader_chain.insert(0, old);
+                    }
+                    chain_follows_lead(room);
                     // Between equals this is the user giving this piece of work to someone
                     if room.mode == "equal" {
                         if let Some(w) = room.workflow.as_mut() {
@@ -3053,6 +3663,13 @@ pub fn cancel_room(room_id: &str) -> Result<Value, String> {
 /// Forgetting the pending message IDs is what makes a hand-over still in flight stop itself.
 fn mark_stopped(room: &mut Room) -> Vec<(String, String)> {
     let was_busy = room_is_busy(room);
+    // The work is approved by then: only the Lead's opinion is given up
+    if let Some(mut w) = room.workflow.take_if(|w| w.stage == "ideas") {
+        w.stage = "done".to_string();
+        w.waiting_agents.clear();
+        offer_ideas(room, &mut w);
+        room.workflow = Some(w);
+    }
     if let Some(w) = room.workflow.as_mut().filter(|w| w.is_busy()) {
         let resume = w.resume_stage.clone().filter(|_| w.is_waiting_reset());
         w.halt("cancelled");
@@ -3157,8 +3774,8 @@ pub fn promote_session_to_room(orca_id: &str, new_agent: ParticipantSpec) -> Res
             .unwrap_or_else(|| paths::home_dir().to_string_lossy().to_string()),
         mode: "team".to_string(),
         auto_execute: false,
-        chain_enabled: false,
-        leader_chain: Vec::new(),
+        chain_enabled: true,
+        leader_chain: default_deputies(&participants, &[]),
         promoted_session: Some(sid.clone()),
         names_shown: true,
         created_at: now,
@@ -3261,7 +3878,7 @@ mod tests {
         let mut r = room(agents, true);
         open_user_turn(&mut r, "ابني الصفحة", &[]);
         for a in agents {
-            end(&mut r, a, TurnState::Done, "plan");
+            end(&mut r, a, TurnState::Done, "plan\nNEXT: SMALL");
         }
         assert_eq!(sent_to(&step(&mut r)), [agents[0]]);
         assert_eq!(stage(&r), "executing");
@@ -3292,6 +3909,160 @@ mod tests {
         assert_eq!(stage(&r), "done");
         assert_eq!(r.messages.last().unwrap().stage.as_deref(), Some("approved"));
         assert!(s.notice.is_some() && s.sends.is_empty());
+    }
+
+    #[test]
+    fn the_leads_plan_is_reviewed_and_settled_before_the_user_is_asked() {
+        let mut r = room(&["codex", "claude", "antigravity"], false);
+        let sends = open_user_turn(&mut r, "ابني الصفحة", &[]);
+        let to = |sends: &[Outgoing], a: &str| sends.iter().find(|s| s.agent == a).unwrap().prompt.clone();
+        assert!(to(&sends, "codex").contains("write your plan"));
+        assert!(to(&sends, "claude").contains("Codex does it later") && to(&sends, "claude").contains("NEXT: SMALL"));
+        end(&mut r, "codex", TurnState::Done, "draft plan\nNEXT: WORK");
+        end(&mut r, "claude", TurnState::Done, "mind the dates\nNEXT: WORK");
+        end(&mut r, "antigravity", TurnState::Done, "keep it simple\nNEXT: SMALL");
+
+        let s = step(&mut r);
+        assert_eq!((stage(&r), sent_to(&s)), ("plan_review", vec!["claude", "antigravity"]));
+        let asked = to(&s.sends, "antigravity");
+        assert_eq!(asked.matches("draft plan").count(), 1, "the plan is given once");
+        assert!(asked.contains("mind the dates") && asked.contains("PLAN: CHANGE") && !asked.contains("NEXT: WORK"));
+
+        end(&mut r, "claude", TurnState::Done, "no dates in it\nPLAN: CHANGE");
+        end(&mut r, "antigravity", TurnState::Done, "good\nPLAN: OK");
+        let s = step(&mut r);
+        assert_eq!((stage(&r), sent_to(&s)), ("planning", vec!["codex"]));
+        let asked = &s.sends[0].prompt;
+        for x in ["mind the dates", "during=\"reviewing the plan\"", "no dates in it", "draft plan"] {
+            assert!(asked.contains(x), "missing {x}");
+        }
+
+        end(&mut r, "codex", TurnState::Done, "final plan");
+        let s = step(&mut r);
+        assert_eq!(stage(&r), "awaiting_user");
+        assert!(s.sends.is_empty() && s.notice.unwrap().en_title.contains("ready for your approval"));
+        assert_eq!(r.workflow.as_ref().unwrap().plan, "final plan");
+
+        let go = open_execution(&mut r);
+        assert_eq!(go[0].agent, "codex");
+        assert!(go[0].prompt.contains("[The settled plan]\nfinal plan"));
+        end(&mut r, "codex", TurnState::Done, "built it");
+        let s = step(&mut r);
+        assert!(s.sends[0].prompt.contains("[The settled plan]\nfinal plan"));
+    }
+
+    #[test]
+    fn a_plan_everyone_agrees_with_is_not_rewritten() {
+        let mut r = room(&["codex", "claude"], true);
+        open_user_turn(&mut r, "ابني الصفحة", &[]);
+        end(&mut r, "codex", TurnState::Done, "draft plan\nNEXT: WORK");
+        end(&mut r, "claude", TurnState::Done, "idea\nNEXT: WORK");
+        step(&mut r);
+        end(&mut r, "claude", TurnState::Done, "good\nPLAN: OK");
+        let s = step(&mut r);
+        assert_eq!((stage(&r), sent_to(&s)), ("executing", vec!["codex"]));
+        assert!(s.sends[0].prompt.contains("[The settled plan]\ndraft plan"));
+        assert!(r.messages.iter().any(|m| m.stage.as_deref() == Some("plan_agreed")));
+        let shown = r.messages.iter().find(|m| m.role == "assistant" && m.stage.as_deref() == Some("planning")).unwrap();
+        assert!(shown.text.starts_with("draft plan"));
+    }
+
+    #[test]
+    fn a_waiting_plan_survives_questions_small_changes_and_failures() {
+        let mut r = room(&["codex", "claude"], false);
+        open_user_turn(&mut r, "ابني الصفحة", &[]);
+        end(&mut r, "codex", TurnState::Done, "draft plan\nNEXT: WORK");
+        end(&mut r, "claude", TurnState::Done, "x\nNEXT: WORK");
+        step(&mut r);
+        end(&mut r, "claude", TurnState::Done, "y\nPLAN: CHANGE");
+        step(&mut r);
+        // The Lead could not settle it: the first plan stands
+        end(&mut r, "codex", TurnState::Failed, "");
+        step(&mut r);
+        assert_eq!((stage(&r), r.workflow.as_ref().unwrap().plan.as_str()), ("awaiting_user", "draft plan"));
+
+        let s = open_user_turn(&mut r, "ليه كده؟", &[]);
+        assert!(s[0].prompt.contains("A plan is already waiting"));
+        end(&mut r, "codex", TurnState::Done, "because\nNEXT: NONE");
+        end(&mut r, "claude", TurnState::Done, "yes\nNEXT: NONE");
+        step(&mut r);
+        assert_eq!((stage(&r), r.workflow.as_ref().unwrap().plan.as_str()), ("awaiting_user", "draft plan"));
+
+        open_user_turn(&mut r, "خليها زرقا", &[]);
+        end(&mut r, "codex", TurnState::Done, "blue it is\nNEXT: SMALL");
+        end(&mut r, "claude", TurnState::Done, "fine\nNEXT: SMALL");
+        step(&mut r);
+        let w = r.workflow.clone().unwrap();
+        assert_eq!(w.stage, "awaiting_user");
+        assert!(w.plan.starts_with("draft plan") && w.plan.ends_with("blue it is"));
+
+        // Approving in words works like the button, unless a member read it otherwise
+        open_user_turn(&mut r, "تمام", &[]);
+        end(&mut r, "codex", TurnState::Done, "ماشي\nNEXT: GO");
+        end(&mut r, "claude", TurnState::Done, "؟\nNEXT: NONE");
+        assert!(step(&mut r).sends.is_empty());
+        assert_eq!((stage(&r), &r.workflow.as_ref().unwrap().plan), ("awaiting_user", &w.plan));
+        open_user_turn(&mut r, "موافق، نفّذ", &[]);
+        end(&mut r, "codex", TurnState::Done, "هبدأ\nNEXT: GO");
+        end(&mut r, "claude", TurnState::Done, "تمام\n**NEXT: GO**");
+        let s = step(&mut r);
+        assert_eq!((stage(&r), sent_to(&s)), ("executing", vec!["codex"]));
+        assert!(s.sends[0].prompt.contains("blue it is"));
+    }
+
+    #[test]
+    fn improvements_are_offered_apart_with_the_leads_opinion() {
+        let mut r = executing(&["codex", "claude", "antigravity"]);
+        end(&mut r, "codex", TurnState::Done, "built it");
+        let s = step(&mut r);
+        assert!(s.sends[0].prompt.contains("IDEA: <"));
+        end(&mut r, "claude", TurnState::Done, "كله تمام\n- **IDEA:** نسخة احتياطية\nIDEA: وضع ليلي\nVERDICT: APPROVED");
+        step(&mut r);
+        end(&mut r, "antigravity", TurnState::Done, "ok\nIDEA: حفظ نسخة\nVERDICT: APPROVED");
+        let s = step(&mut r);
+        assert_eq!((stage(&r), sent_to(&s)), ("ideas", vec!["codex"]));
+        assert!(s.sends[0].prompt.contains("3. حفظ نسخة"));
+        end(&mut r, "codex", TurnState::Done, "IDEA 1: YES - البيانات مهمة\n**IDEA 2: NO** — زحمة\nIDEA 3: SAME AS 1");
+        let s = step(&mut r);
+        assert_eq!(stage(&r), "done");
+        assert!(s.notice.unwrap().en_body.contains("ideas"));
+
+        let offer = r.messages.last().unwrap().clone();
+        assert_eq!(offer.stage.as_deref(), Some("ideas"));
+        assert_eq!(offer.ideas.len(), 2);
+        assert_eq!(offer.ideas[0].by, ["claude", "antigravity"]);
+        assert_eq!((offer.ideas[0].lead_agrees, offer.ideas[0].lead_says.as_str()), (Some(true), "البيانات مهمة"));
+        assert_eq!((offer.ideas[1].lead_agrees, offer.ideas[1].lead_says.as_str()), (Some(false), "زحمة"));
+
+        let sends = start_ideas(&mut r, &offer.id, &[0], true).unwrap();
+        assert_eq!((stage(&r), sends[0].agent.as_str()), ("executing", "codex"));
+        assert!(sends[0].prompt.contains("نسخة احتياطية") && !sends[0].prompt.contains("[Task]\nابني"));
+        let ideas = &r.messages.iter().find(|m| m.id == offer.id).unwrap().ideas;
+        assert!(ideas[0].taken && !ideas[1].taken);
+    }
+
+    #[test]
+    fn stopping_the_leads_opinion_still_offers_the_ideas() {
+        let mut r = executing(&["codex", "claude"]);
+        end(&mut r, "codex", TurnState::Done, "built it");
+        step(&mut r);
+        end(&mut r, "claude", TurnState::Done, "IDEA: بحث\nVERDICT: APPROVED");
+        step(&mut r);
+        assert_eq!(stage(&r), "ideas");
+        mark_stopped(&mut r);
+        assert_eq!(stage(&r), "done");
+        assert!(r.messages.iter().any(|m| m.ideas.len() == 1));
+    }
+
+    #[test]
+    fn deputies_follow_the_users_order_and_the_lead() {
+        let mut r = room(&["codex", "opencode", "antigravity", "claude"], false);
+        let order: Vec<String> = ["claude", "codex", "antigravity"].map(String::from).to_vec();
+        r.leader_chain = default_deputies(&r.participants, &order);
+        assert_eq!(r.leader_chain, ["claude", "antigravity", "opencode"]);
+        make_lead(&mut r, "claude");
+        chain_follows_lead(&mut r);
+        assert_eq!(r.leader_chain, ["antigravity", "opencode"]);
     }
 
     #[test]
@@ -3411,11 +4182,13 @@ mod tests {
     fn limited_advisor_is_set_aside_and_rejoins_after_the_reset() {
         let mut r = room(&["codex", "claude"], false);
         open_user_turn(&mut r, "hi", &[]);
-        member(&mut r, "claude").limit_resets_at = Some(now_ms() - 1);
+        member(&mut r, "claude").limit_resets_at = Some(now_ms() + 60_000);
         end(&mut r, "claude", TurnState::Limit, "");
         end(&mut r, "codex", TurnState::Done, "ok");
         step(&mut r);
+        assert_eq!(stage(&r), "awaiting_user", "nobody is left to review the plan");
         assert!(!member(&mut r, "claude").active);
+        member(&mut r, "claude").limit_resets_at = Some(now_ms() - 1);
         let sends = open_user_turn(&mut r, "next", &[]);
         assert_eq!(sends.len(), 2, "claude is back once its limit reset");
     }
@@ -3587,7 +4360,7 @@ mod tests {
         assert!(!room_is_busy(&r));
         // The Lead's word decides when they differ
         open_user_turn(&mut r, "ابني الصفحة", &[]);
-        end(&mut r, "codex", TurnState::Done, "الخطة\nNEXT: WORK");
+        end(&mut r, "codex", TurnState::Done, "الخطة\nNEXT: SMALL");
         end(&mut r, "claude", TurnState::Done, "تمام\nNEXT: NONE");
         assert_eq!(sent_to(&step(&mut r)), ["codex"]);
         // Work that changed nothing has nothing to review
@@ -3710,6 +4483,12 @@ mod tests {
         assert_eq!(without_markers("تمام\n**VERDICT: APPROVED**"), "تمام");
         assert_eq!(without_markers("Next steps are clear"), "Next steps are clear");
         assert_eq!(without_markers("x\nSCORES: A=8"), "x");
+        assert_eq!(without_markers("x\nPLAN: OK"), "x");
+        assert_eq!(without_markers("Plan: change the header"), "Plan: change the header");
+        assert_eq!(without_markers("تمام\nIDEA: بحث\nVERDICT: APPROVED"), "تمام");
+        assert_eq!(without_markers("IDEA 1: YES - x\nIDEA 2: NO - y"), "");
+        assert_eq!(without_markers("Idea: use a map\nNEXT: WORK"), "Idea: use a map");
+        assert_eq!((wants_work("x\nNEXT: SMALL"), says_small("x\nNEXT: SMALL"), says_small("x\nNEXT: WORK")), (Some(true), true, false));
     }
 
     #[test]
