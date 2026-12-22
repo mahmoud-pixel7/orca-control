@@ -93,7 +93,11 @@ async fn launch_session(
         )?;
         if let Some(sid) = res.get("sessionId").and_then(|v| v.as_str()) {
             let title = orca_rpc::truncate_clean(prompt.trim(), 70);
-            notifications::watch_started_chat(sid.to_string(), agent.clone(), title);
+            let msg_id = res
+                .get("messageId")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            notifications::watch_started_chat(sid.to_string(), agent.clone(), title, msg_id);
         }
         Ok(res)
     })
@@ -128,7 +132,11 @@ async fn send_message(
                 .unwrap_or("agent")
                 .to_string();
             let title = orca_rpc::truncate_clean(text.trim(), 70);
-            notifications::watch_started_chat(sid.to_string(), ag, title);
+            let msg_id = res
+                .get("messageId")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            notifications::watch_started_chat(sid.to_string(), ag, title, msg_id);
         }
         Ok(res)
     })
@@ -540,23 +548,66 @@ async fn test_notification() -> Result<Value, String> {
 // Background Watcher: Approvals and Finished Chats (Native Windows Notifications)
 // ---------------------------------------------------------------------------
 
-/// How a single chat's turn ended, in words, plus its turn signature for deduplication.
-fn ending_of(session_id: &str, chat: &sessions::AtWork, arabic: bool) -> Option<(String, String)> {
-    let page = orca_rpc::history_page(session_id, 20, 5_000).ok()?;
-    if page["working"] == json!(true) {
-        return None;
-    }
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ChatOutcome {
+    StillWorking,
+    Notify { title: String, sig: String },
+    DoneSilent,
+}
+
+const UNSEEN_MESSAGE_TIMEOUT_MS: i64 = 120_000;
+
+/// Inspects a history page to determine whether a watched single-chat turn has finished.
+/// When `chat.message_id` is set, correlates strictly with that message so an earlier completed
+/// turn can never trigger a false notification or drop a newly sent fast turn.
+fn inspect_chat_ending(
+    page: &Value,
+    chat: &notifications::WatchedChat,
+    armed: bool,
+    arabic: bool,
+    now: i64,
+) -> ChatOutcome {
+    let report = match chat.message_id.as_deref() {
+        Some(mid) => {
+            let r = turns::report_for_message(page, mid);
+            if matches!(
+                r.phase,
+                turns::TurnPhase::Pending | turns::TurnPhase::Queued | turns::TurnPhase::Running
+            ) {
+                return ChatOutcome::StillWorking;
+            }
+            if r.phase == turns::TurnPhase::Unknown {
+                return if now.saturating_sub(chat.started_at) > UNSEEN_MESSAGE_TIMEOUT_MS {
+                    ChatOutcome::DoneSilent
+                } else {
+                    ChatOutcome::StillWorking
+                };
+            }
+            r
+        }
+        None => {
+            if page["working"] == json!(true) {
+                return ChatOutcome::StillWorking;
+            }
+            turns::latest_report(page)
+        }
+    };
+
     let name = limits::agent_display_name(&chat.agent);
-    let report = turns::latest_report(&page);
     let sig = report.turn_item_id.unwrap_or_else(|| {
-        page.pointer("/liveCursor/sequence")
-            .map(|v| v.to_string())
-            .unwrap_or_default()
+        chat.message_id
+            .as_ref()
+            .map(|m| format!("msg:{m}"))
+            .unwrap_or_else(|| {
+                page.pointer("/liveCursor/sequence")
+                    .map(|v| v.to_string())
+                    .unwrap_or_default()
+            })
     });
     let title = match report.phase {
         turns::TurnPhase::Done if arabic => Some(format!("{name} خلّص")),
         turns::TurnPhase::Done => Some(format!("{name} is done")),
-        turns::TurnPhase::Failed if auto_continue::is_armed(session_id) => None,
+        turns::TurnPhase::Failed if armed => None,
         turns::TurnPhase::Failed => Some(match (report.limit.is_some(), arabic) {
             (true, true) => format!("حد {name} خلص قبل ما يكمّل"),
             (true, false) => format!("{name} hit its limit before finishing"),
@@ -564,28 +615,72 @@ fn ending_of(session_id: &str, chat: &sessions::AtWork, arabic: bool) -> Option<
             (false, false) => format!("{name} stopped before finishing"),
         }),
         _ => None,
-    }?;
-    Some((title, sig))
+    };
+    match title {
+        Some(title) => ChatOutcome::Notify { title, sig },
+        None => ChatOutcome::DoneSilent,
+    }
+}
+
+/// Attempts to deliver a finished-turn notification, recording `sig` ONLY after delivery succeeds
+/// (or when the user is already watching the chat). Returns `true` if the watcher should keep
+/// `chat` queued for a bounded retry on the next tick.
+fn deliver_chat_notification<F>(
+    sid: &str,
+    chat: &mut notifications::WatchedChat,
+    title: &str,
+    sig: &str,
+    watching: bool,
+    notified_turns: &mut HashMap<String, String>,
+    send_fn: F,
+) -> bool
+where
+    F: FnOnce(&str, &str) -> Result<(), String>,
+{
+    if watching {
+        notifications::record_notified_turn(notified_turns, sid, sig);
+        return false;
+    }
+    if notifications::already_notified(notified_turns, sid, sig) {
+        return false;
+    }
+    match send_fn(title, &chat.title) {
+        Ok(()) => {
+            notifications::record_notified_turn(notified_turns, sid, sig);
+            false
+        }
+        Err(_) => {
+            if chat.retries < notifications::MAX_SEND_RETRIES {
+                chat.retries += 1;
+                true
+            } else {
+                false
+            }
+        }
+    }
 }
 
 fn spawn_chat_watcher(app: AppHandle) {
     std::thread::spawn(move || {
         let mut notified: HashSet<String> = HashSet::new();
+        let mut prompt_retries: HashMap<String, u8> = HashMap::new();
         let mut notified_turns: HashMap<String, String> = HashMap::new();
-        let mut at_work: HashMap<String, sessions::AtWork> = HashMap::new();
+        let mut at_work: HashMap<String, notifications::WatchedChat> = HashMap::new();
         loop {
             std::thread::sleep(Duration::from_secs(3));
             let p = prefs::get_prefs();
             if !p.notifications {
                 at_work.clear();
+                prompt_retries.clear();
                 let _ = notifications::take_watched_chats();
                 continue;
             }
             if !paths::orca_runtime_json().is_file() {
                 continue;
             }
+            // Freshly started turns overwrite any older watcher entry so the new message_id wins.
             for (sid, started) in notifications::take_watched_chats() {
-                at_work.entry(sid).or_insert(started);
+                at_work.insert(sid, started);
             }
             let Some(scan) = sessions::scan_live_chats() else {
                 continue;
@@ -600,16 +695,71 @@ fn spawn_chat_watcher(app: AppHandle) {
                 })
                 .collect();
             notified.retain(|k| active_keys.contains(k));
+            prompt_retries.retain(|k, _| active_keys.contains(k));
 
             // Rooms speak for their own members
             let in_rooms = rooms::all_room_orca_session_ids();
-            for (sid, chat) in std::mem::replace(&mut at_work, scan.at_work) {
-                if at_work.contains_key(&sid) || in_rooms.contains(&sid) || notifications::is_watching(&app, &sid) {
+            let now = orca_rpc::now_ms();
+            let prev_work = std::mem::take(&mut at_work);
+            for (sid, live) in scan.at_work {
+                if let Some(mut existing) = prev_work.get(&sid).cloned() {
+                    if !live.title.trim().is_empty() {
+                        existing.title = live.title;
+                    }
+                    if !live.agent.trim().is_empty() {
+                        existing.agent = live.agent;
+                    }
+                    at_work.insert(sid, existing);
+                } else {
+                    at_work.insert(
+                        sid,
+                        notifications::WatchedChat {
+                            agent: live.agent,
+                            title: live.title,
+                            message_id: None,
+                            started_at: now,
+                            retries: 0,
+                        },
+                    );
+                }
+            }
+
+            for (sid, mut chat) in prev_work {
+                if at_work.contains_key(&sid) || in_rooms.contains(&sid) {
                     continue;
                 }
-                if let Some((title, sig)) = ending_of(&sid, &chat, p.lang == "ar") {
-                    if notifications::record_notified_turn(&mut notified_turns, &sid, &sig) {
-                        let _ = notifications::send(&title, &chat.title);
+                let Ok(page) = orca_rpc::history_page(&sid, 20, 5_000) else {
+                    if chat.retries < notifications::MAX_SEND_RETRIES {
+                        chat.retries += 1;
+                        at_work.insert(sid, chat);
+                    }
+                    continue;
+                };
+                match inspect_chat_ending(
+                    &page,
+                    &chat,
+                    auto_continue::is_armed(&sid),
+                    p.lang == "ar",
+                    now,
+                ) {
+                    ChatOutcome::StillWorking => {
+                        at_work.insert(sid, chat);
+                    }
+                    ChatOutcome::DoneSilent => {}
+                    ChatOutcome::Notify { title, sig } => {
+                        let watching = notifications::is_watching(&app, &sid);
+                        let retry = deliver_chat_notification(
+                            &sid,
+                            &mut chat,
+                            &title,
+                            &sig,
+                            watching,
+                            &mut notified_turns,
+                            notifications::send,
+                        );
+                        if retry {
+                            at_work.insert(sid, chat);
+                        }
                     }
                 }
             }
@@ -622,27 +772,34 @@ fn spawn_chat_watcher(app: AppHandle) {
                     continue;
                 };
                 let key = format!("{sid}:{iid}");
-                if notified.insert(key) && !notifications::is_watching(&app, sid) {
-                    let agent = pr
-                        .get("agentName")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("Agent");
-                    let title_txt = pr
-                        .get("title")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("Action needed");
-                    let (n_title, n_body) = if p.lang == "ar" {
-                        (
-                            format!("{agent} مستني ردك"),
-                            title_txt.to_string(),
-                        )
-                    } else {
-                        (
-                            format!("{agent} is waiting for you"),
-                            title_txt.to_string(),
-                        )
-                    };
-                    let _ = notifications::send(&n_title, &n_body);
+                if notified.contains(&key) {
+                    continue;
+                }
+                if notifications::is_watching(&app, sid) {
+                    notified.insert(key);
+                    continue;
+                }
+                let agent = pr
+                    .get("agentName")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("Agent");
+                let title_txt = pr
+                    .get("title")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("Action needed");
+                let (n_title, n_body) = if p.lang == "ar" {
+                    (format!("{agent} مستني ردك"), title_txt.to_string())
+                } else {
+                    (format!("{agent} is waiting for you"), title_txt.to_string())
+                };
+                if notifications::send(&n_title, &n_body).is_ok() {
+                    notified.insert(key);
+                } else {
+                    let count = prompt_retries.entry(key.clone()).or_insert(0);
+                    *count += 1;
+                    if *count >= notifications::MAX_SEND_RETRIES {
+                        notified.insert(key);
+                    }
                 }
             }
         }
@@ -853,4 +1010,109 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running Orca Control");
+}
+
+#[cfg(test)]
+mod watcher_tests {
+    use super::*;
+
+    fn watched(mid: Option<&str>, started_at: i64) -> notifications::WatchedChat {
+        notifications::WatchedChat {
+            agent: "codex".into(),
+            title: "Test task".into(),
+            message_id: mid.map(str::to_string),
+            started_at,
+            retries: 0,
+        }
+    }
+
+    #[test]
+    fn message_bound_watch_ignores_previous_completed_turn_and_catches_fast_new_turn() {
+        let now = 1_800_000_000_000_i64;
+        let chat = watched(Some("msg-2"), now - 2_000);
+
+        // Before Turn 2 appears on the page, Turn 1 is still the latestTurn (completed).
+        // Must stay StillWorking instead of falsely notifying for Turn 1!
+        let old_page = json!({
+            "working": false,
+            "submissions": [{ "clientMessageId": "msg-2", "dispatchState": "accepted" }],
+            "latestTurn": {
+                "itemId": "turn-1",
+                "turn": { "state": "completed", "userItemId": "orca:msg-1" }
+            },
+            "items": []
+        });
+        assert_eq!(
+            inspect_chat_ending(&old_page, &chat, false, false, now),
+            ChatOutcome::StillWorking
+        );
+
+        // Fast Turn 2 completes before scan_live_chats ever saw it working:
+        let done_page = json!({
+            "working": false,
+            "submissions": [{ "clientMessageId": "msg-2", "dispatchState": "accepted" }],
+            "latestTurn": {
+                "itemId": "turn-2",
+                "turn": { "state": "completed", "userItemId": "orca:msg-2" }
+            },
+            "items": []
+        });
+        assert_eq!(
+            inspect_chat_ending(&done_page, &chat, false, false, now),
+            ChatOutcome::Notify {
+                title: "Codex is done".into(),
+                sig: "turn-2".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn failed_notification_does_not_mark_notified_and_retries_until_success() {
+        let mut chat = watched(Some("msg-2"), 1000);
+        let mut seen = HashMap::new();
+
+        // First attempt fails -> NOT marked notified, queued for retry (retries = 1)
+        let retry1 = deliver_chat_notification(
+            "s1",
+            &mut chat,
+            "Codex is done",
+            "turn-2",
+            false,
+            &mut seen,
+            |_, _| Err("transient".into()),
+        );
+        assert!(retry1);
+        assert_eq!(chat.retries, 1);
+        assert!(!notifications::already_notified(&seen, "s1", "turn-2"));
+
+        // Second attempt succeeds -> marked notified, no more retry
+        let retry2 = deliver_chat_notification(
+            "s1",
+            &mut chat,
+            "Codex is done",
+            "turn-2",
+            false,
+            &mut seen,
+            |_, _| Ok(()),
+        );
+        assert!(!retry2);
+        assert!(notifications::already_notified(&seen, "s1", "turn-2"));
+
+        // Duplicate call for same turn is skipped without calling send
+        let mut called = false;
+        let retry3 = deliver_chat_notification(
+            "s1",
+            &mut chat,
+            "Codex is done",
+            "turn-2",
+            false,
+            &mut seen,
+            |_, _| {
+                called = true;
+                Ok(())
+            },
+        );
+        assert!(!retry3);
+        assert!(!called);
+    }
 }

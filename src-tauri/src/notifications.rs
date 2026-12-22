@@ -7,10 +7,9 @@
 //! Windows notification readiness, tracks the currently open chat so notifications are only
 //! suppressed for the exact chat being viewed, and deduplicates finished-turn alerts.
 
-use crate::orca_rpc::CREATE_NO_WINDOW;
+use crate::orca_rpc::{now_ms, CREATE_NO_WINDOW};
 use crate::paths;
 use crate::prefs;
-use crate::sessions::AtWork;
 use parking_lot::Mutex;
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -35,15 +34,28 @@ pub const APP_ID: &str = "io.github.mahmoudpixel7.orcacontrol";
 pub const DISPLAY_NAME: &str = "Orca Control";
 const BUNDLED_ICON: &[u8] = include_bytes!("../icons/icon.ico");
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WatchedChat {
+    pub agent: String,
+    pub title: String,
+    /// Client message ID of the turn we started, so the watcher binds strictly to that turn
+    /// rather than an earlier completed reply.
+    pub message_id: Option<String>,
+    pub started_at: i64,
+    pub retries: u8,
+}
+
+pub const MAX_SEND_RETRIES: u8 = 3;
+
 static REGISTERED: OnceLock<()> = OnceLock::new();
 static ACTIVE_CHAT: OnceLock<Mutex<Option<String>>> = OnceLock::new();
-static PENDING_WATCHED: OnceLock<Mutex<HashMap<String, AtWork>>> = OnceLock::new();
+static PENDING_WATCHED: OnceLock<Mutex<HashMap<String, WatchedChat>>> = OnceLock::new();
 
 fn active_chat_store() -> &'static Mutex<Option<String>> {
     ACTIVE_CHAT.get_or_init(|| Mutex::new(None))
 }
 
-fn pending_watched_store() -> &'static Mutex<HashMap<String, AtWork>> {
+fn pending_watched_store() -> &'static Mutex<HashMap<String, WatchedChat>> {
     PENDING_WATCHED.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -84,23 +96,40 @@ pub fn is_watching(app: &AppHandle, target_id: &str) -> bool {
     should_suppress_for_chat(win_focused, active.as_deref(), target_id)
 }
 
-/// Marks a newly started single-chat turn so fast turns that finish before the next watcher poll
-/// are still noticed and announced.
-pub fn watch_started_chat(session_id: String, agent: String, title: String) {
+/// Marks a newly started single-chat turn (bound to its `message_id`) so fast turns that finish
+/// before the next watcher poll are still noticed and never confused with an older turn.
+pub fn watch_started_chat(
+    session_id: String,
+    agent: String,
+    title: String,
+    message_id: Option<String>,
+) {
     let sid = normalize_chat_id(&session_id).to_string();
     if sid.is_empty() {
         return;
     }
-    pending_watched_store()
-        .lock()
-        .insert(sid, AtWork { agent, title });
+    pending_watched_store().lock().insert(
+        sid,
+        WatchedChat {
+            agent,
+            title,
+            message_id: message_id.filter(|s| !s.trim().is_empty()),
+            started_at: now_ms(),
+            retries: 0,
+        },
+    );
 }
 
-pub fn take_watched_chats() -> HashMap<String, AtWork> {
+pub fn take_watched_chats() -> HashMap<String, WatchedChat> {
     std::mem::take(&mut *pending_watched_store().lock())
 }
 
-/// Records a finished turn signature for `session_id`; returns `false` if already notified.
+pub fn already_notified(seen: &HashMap<String, String>, session_id: &str, sig: &str) -> bool {
+    !sig.is_empty() && seen.get(session_id).map(|s| s.as_str()) == Some(sig)
+}
+
+/// Records a finished turn signature for `session_id` after notification delivery succeeds
+/// (or when the user is already viewing the chat). Returns `false` if already recorded.
 pub fn record_notified_turn(seen: &mut HashMap<String, String>, session_id: &str, sig: &str) -> bool {
     if sig.is_empty() {
         return true;
@@ -113,6 +142,12 @@ pub fn record_notified_turn(seen: &mut HashMap<String, String>, session_id: &str
     }
     seen.insert(session_id.to_string(), sig.to_string());
     true
+}
+
+/// Returns `true` only when Windows has no saved `ShowInActionCenter` choice yet, so an explicit
+/// user opt-out (`Some(0)`) is never overwritten on startup.
+fn should_initialize_action_center(existing: Option<u32>) -> bool {
+    existing.is_none()
 }
 
 // ---------------------------------------------------------------------------
@@ -223,10 +258,12 @@ pub fn register_windows_registry() {
     let _ = reg_set_sz(&aumid_key, "IconBackgroundColor", "0");
     let _ = reg_set_dword(&aumid_key, "ShowInSettings", 1);
 
-    // Register in Windows Notification Settings so banners and Action Center work cleanly,
-    // without overriding an explicit user opt-out (Enabled == 0).
+    // Initialize Action Center visibility only if Windows does not have a user preference yet,
+    // never overwriting an explicit user choice (`ShowInActionCenter == 0` or `Enabled == 0`).
     let settings_key = format!(r"Software\Microsoft\Windows\CurrentVersion\Notifications\Settings\{APP_ID}");
-    let _ = reg_set_dword(&settings_key, "ShowInActionCenter", 1);
+    if should_initialize_action_center(reg_get_dword(&settings_key, "ShowInActionCenter")) {
+        let _ = reg_set_dword(&settings_key, "ShowInActionCenter", 1);
+    }
 }
 
 /// Updates the Start Menu shortcut's `System.AppUserModel.ID` so Windows Notification Settings
@@ -416,17 +453,27 @@ pub fn send(title: &str, body: &str) -> Result<(), String> {
 }
 
 /// Sends a localized notification only when notifications are enabled in app preferences.
+/// Retries briefly in the background if a transient Windows delivery error occurs.
 pub fn notify_if_enabled(ar_title: &str, en_title: &str, ar_body: &str, en_body: &str) {
     let p = prefs::get_prefs();
     if !p.notifications {
         return;
     }
     let (title, body) = if p.lang == "ar" {
-        (ar_title, ar_body)
+        (ar_title.to_string(), ar_body.to_string())
     } else {
-        (en_title, en_body)
+        (en_title.to_string(), en_body.to_string())
     };
-    let _ = send(title, body);
+    if send(&title, &body).is_err() && !cfg!(test) {
+        std::thread::spawn(move || {
+            for delay_ms in [1000u64, 3000u64] {
+                std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+                if !prefs::get_prefs().notifications || send(&title, &body).is_ok() {
+                    break;
+                }
+            }
+        });
+    }
 }
 
 /// Sends a test notification on demand and reports any Windows or app-level blocker.
@@ -474,19 +521,34 @@ mod tests {
 
     #[test]
     fn fast_started_chat_is_recorded_and_drained_once() {
-        watch_started_chat("orca:fast1".into(), "codex".into(), "Quick check".into());
+        watch_started_chat(
+            "orca:fast1".into(),
+            "codex".into(),
+            "Quick check".into(),
+            Some("msg-fast-1".into()),
+        );
         let batch = take_watched_chats();
         assert!(batch.contains_key("fast1"));
         assert_eq!(batch["fast1"].agent, "codex");
+        assert_eq!(batch["fast1"].message_id.as_deref(), Some("msg-fast-1"));
         assert!(take_watched_chats().is_empty());
     }
 
     #[test]
     fn duplicate_turn_signatures_never_notify_twice() {
         let mut seen = HashMap::new();
+        assert!(!already_notified(&seen, "s1", "turn-1"));
         assert!(record_notified_turn(&mut seen, "s1", "turn-1"));
+        assert!(already_notified(&seen, "s1", "turn-1"));
         assert!(!record_notified_turn(&mut seen, "s1", "turn-1"));
         assert!(record_notified_turn(&mut seen, "s1", "turn-2"));
         assert!(record_notified_turn(&mut seen, "s2", "turn-1"));
+    }
+
+    #[test]
+    fn respects_existing_action_center_preference() {
+        assert!(should_initialize_action_center(None));
+        assert!(!should_initialize_action_center(Some(0)));
+        assert!(!should_initialize_action_center(Some(1)));
     }
 }
