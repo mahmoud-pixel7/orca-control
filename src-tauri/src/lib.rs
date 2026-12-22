@@ -556,10 +556,37 @@ enum ChatOutcome {
 }
 
 const UNSEEN_MESSAGE_TIMEOUT_MS: i64 = 120_000;
+const LOST_JOINED_MESSAGE_MS: i64 = 45_000;
 
-/// Inspects a history page to determine whether a watched single-chat turn has finished.
-/// When `chat.message_id` is set, correlates strictly with that message so an earlier completed
-/// turn can never trigger a false notification or drop a newly sent fast turn.
+/// Returns `true` when `message_id` was accepted into an already-running turn that finished
+/// after `message_id` was submitted (answered mid-turn without opening a separate turn).
+fn answered_inside_latest_turn(page: &Value, message_id: &str) -> bool {
+    if page.get("working").and_then(|v| v.as_bool()).unwrap_or(false) {
+        return false;
+    }
+    if turns::still_to_answer(page, message_id, false) {
+        return false;
+    }
+    let submitted_at = page
+        .get("submissions")
+        .and_then(|v| v.as_array())
+        .and_then(|a| {
+            a.iter().rev().find(|s| {
+                s.get("clientMessageId").and_then(|v| v.as_str()) == Some(message_id)
+                    || s.get("queuedMessageId").and_then(|v| v.as_str()) == Some(message_id)
+            })
+        })
+        .filter(|s| s.get("dispatchState").and_then(|v| v.as_str()) == Some("accepted"))
+        .and_then(|s| s.get("submittedAt"))
+        .and_then(|v| v.as_i64());
+    let completed_at = turns::latest_turn(page)
+        .and_then(|t| t.get("completedAt").or_else(|| t.get("endedAt")))
+        .and_then(|v| v.as_i64());
+    matches!((submitted_at, completed_at), (Some(sub), Some(done)) if done >= sub)
+}
+
+/// Inspects a history page to determine whether a watched single-chat turn (including any
+/// follow-up messages sent mid-turn) has completely finished.
 fn inspect_chat_ending(
     page: &Value,
     chat: &notifications::WatchedChat,
@@ -567,48 +594,71 @@ fn inspect_chat_ending(
     arabic: bool,
     now: i64,
 ) -> ChatOutcome {
-    let report = match chat.message_id.as_deref() {
+    let mut final_report = match chat.message_id.as_deref() {
         Some(mid) => {
             let r = turns::report_for_message(page, mid);
-            if matches!(
+            if r.phase == turns::TurnPhase::Pending && answered_inside_latest_turn(page, mid) {
+                turns::latest_report(page)
+            } else if matches!(
                 r.phase,
                 turns::TurnPhase::Pending | turns::TurnPhase::Queued | turns::TurnPhase::Running
             ) {
                 return ChatOutcome::StillWorking;
-            }
-            if r.phase == turns::TurnPhase::Unknown {
+            } else if r.phase == turns::TurnPhase::Unknown {
                 return if now.saturating_sub(chat.started_at) > UNSEEN_MESSAGE_TIMEOUT_MS {
                     ChatOutcome::DoneSilent
                 } else {
                     ChatOutcome::StillWorking
                 };
+            } else {
+                r
             }
-            r
         }
         None => {
             if page["working"] == json!(true) {
                 return ChatOutcome::StillWorking;
             }
-            turns::latest_report(page)
+            let r = turns::latest_report(page);
+            if !r.phase.is_settled() {
+                return ChatOutcome::StillWorking;
+            }
+            r
         }
     };
 
+    // Check any follow-up messages sent while this chat was working:
+    // - If answered mid-turn inside the primary turn, `still_to_answer` becomes false once done.
+    // - If queued into a separate follow-up turn, wait until that follow-up turn settles too.
+    for (jid, jat) in &chat.joined_messages {
+        let jr = turns::report_for_message(page, jid);
+        let opened_own_turn = jr.turn_item_id.is_some() && jr.turn_item_id != final_report.turn_item_id;
+        if opened_own_turn {
+            if !jr.phase.is_settled() {
+                return ChatOutcome::StillWorking;
+            }
+            final_report = jr;
+        } else if turns::still_to_answer(page, jid, now.saturating_sub(*jat) < LOST_JOINED_MESSAGE_MS) {
+            return ChatOutcome::StillWorking;
+        }
+    }
+
     let name = limits::agent_display_name(&chat.agent);
-    let sig = report.turn_item_id.unwrap_or_else(|| {
-        chat.message_id
-            .as_ref()
-            .map(|m| format!("msg:{m}"))
+    let sig = final_report.turn_item_id.unwrap_or_else(|| {
+        chat.joined_messages
+            .last()
+            .map(|(m, _)| format!("msg:{m}"))
+            .or_else(|| chat.message_id.as_ref().map(|m| format!("msg:{m}")))
             .unwrap_or_else(|| {
                 page.pointer("/liveCursor/sequence")
                     .map(|v| v.to_string())
                     .unwrap_or_default()
             })
     });
-    let title = match report.phase {
+    let title = match final_report.phase {
         turns::TurnPhase::Done if arabic => Some(format!("{name} خلّص")),
         turns::TurnPhase::Done => Some(format!("{name} is done")),
         turns::TurnPhase::Failed if armed => None,
-        turns::TurnPhase::Failed => Some(match (report.limit.is_some(), arabic) {
+        turns::TurnPhase::Failed => Some(match (final_report.limit.is_some(), arabic) {
             (true, true) => format!("حد {name} خلص قبل ما يكمّل"),
             (true, false) => format!("{name} hit its limit before finishing"),
             (false, true) => format!("{name} وقف قبل ما يخلّص"),
@@ -678,9 +728,9 @@ fn spawn_chat_watcher(app: AppHandle) {
             if !paths::orca_runtime_json().is_file() {
                 continue;
             }
-            // Freshly started turns overwrite any older watcher entry so the new message_id wins.
+            // Attach follow-up messages sent while a chat is already working, or start watching new ones.
             for (sid, started) in notifications::take_watched_chats() {
-                at_work.insert(sid, started);
+                notifications::merge_watched_chat(&mut at_work, sid, started);
             }
             let Some(scan) = sessions::scan_live_chats() else {
                 continue;
@@ -717,6 +767,7 @@ fn spawn_chat_watcher(app: AppHandle) {
                             agent: live.agent,
                             title: live.title,
                             message_id: None,
+                            joined_messages: Vec::new(),
                             started_at: now,
                             retries: 0,
                         },
@@ -1021,6 +1072,7 @@ mod watcher_tests {
             agent: "codex".into(),
             title: "Test task".into(),
             message_id: mid.map(str::to_string),
+            joined_messages: Vec::new(),
             started_at,
             retries: 0,
         }
@@ -1114,5 +1166,123 @@ mod watcher_tests {
         );
         assert!(!retry3);
         assert!(!called);
+    }
+
+    #[test]
+    fn mid_turn_followup_answered_in_same_turn_notifies_once_on_completion() {
+        let now = 1_800_000_000_000_i64;
+        let mut active = HashMap::new();
+        notifications::merge_watched_chat(&mut active, "s1".into(), watched(Some("msg-1"), now - 10_000));
+        // User sends a follow-up message while Turn 1 is still working
+        notifications::merge_watched_chat(&mut active, "s1".into(), watched(Some("msg-2"), now - 5_000));
+        let mut chat = active.remove("s1").unwrap();
+        assert_eq!(chat.message_id.as_deref(), Some("msg-1"));
+        assert_eq!(chat.joined_messages.len(), 1);
+        assert_eq!(chat.joined_messages[0].0, "msg-2");
+
+        // While Turn 1 is still running -> StillWorking
+        let running = json!({
+            "working": true,
+            "submissions": [
+                { "clientMessageId": "msg-1", "dispatchState": "accepted", "submittedAt": now - 10_000 },
+                { "clientMessageId": "msg-2", "dispatchState": "accepted", "submittedAt": now - 5_000 }
+            ],
+            "latestTurn": {
+                "itemId": "turn-1",
+                "turn": { "state": "running", "userItemId": "orca:msg-1", "startedAt": now - 10_000 }
+            },
+            "items": []
+        });
+        assert_eq!(inspect_chat_ending(&running, &chat, false, false, now), ChatOutcome::StillWorking);
+
+        // Turn 1 finishes having answered BOTH msg-1 and msg-2 inside Turn 1 -> notifies ONCE!
+        let completed = json!({
+            "working": false,
+            "submissions": [
+                { "clientMessageId": "msg-1", "dispatchState": "accepted", "submittedAt": now - 10_000 },
+                { "clientMessageId": "msg-2", "dispatchState": "accepted", "submittedAt": now - 5_000 }
+            ],
+            "latestTurn": {
+                "itemId": "turn-1",
+                "turn": { "state": "completed", "userItemId": "orca:msg-1", "startedAt": now - 10_000, "completedAt": now - 1_000 }
+            },
+            "items": []
+        });
+        assert_eq!(
+            inspect_chat_ending(&completed, &chat, false, false, now),
+            ChatOutcome::Notify {
+                title: "Codex is done".into(),
+                sig: "turn-1".into(),
+            }
+        );
+
+        // Even if the watcher hadn't seen Turn 1 before msg-2 was sent, completedAt >= submittedAt still notifies!
+        let mid_only = watched(Some("msg-2"), now - 5_000);
+        assert_eq!(
+            inspect_chat_ending(&completed, &mid_only, false, false, now),
+            ChatOutcome::Notify {
+                title: "Codex is done".into(),
+                sig: "turn-1".into(),
+            }
+        );
+
+        // Delivery deduplication guarantees exactly ONE notification for turn-1
+        let mut seen = HashMap::new();
+        let mut count = 0;
+        let _ = deliver_chat_notification("s1", &mut chat, "Codex is done", "turn-1", false, &mut seen, |_, _| {
+            count += 1;
+            Ok(())
+        });
+        let _ = deliver_chat_notification("s1", &mut chat, "Codex is done", "turn-1", false, &mut seen, |_, _| {
+            count += 1;
+            Ok(())
+        });
+        assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn mid_turn_followup_queued_for_separate_turn_waits_for_second_turn() {
+        let now = 1_800_000_000_000_i64;
+        let mut active = HashMap::new();
+        notifications::merge_watched_chat(&mut active, "s1".into(), watched(Some("msg-1"), now - 10_000));
+        notifications::merge_watched_chat(&mut active, "s1".into(), watched(Some("msg-2"), now - 5_000));
+        let chat = active.remove("s1").unwrap();
+
+        // Turn 1 finished, but msg-2 is still queued -> must keep waiting (StillWorking)
+        let queued_page = json!({
+            "working": false,
+            "queuedMessages": [{ "messageId": "msg-2", "state": "waiting" }],
+            "submissions": [{ "clientMessageId": "msg-1", "dispatchState": "accepted" }],
+            "latestTurn": {
+                "itemId": "turn-1",
+                "turn": { "state": "completed", "userItemId": "orca:msg-1" }
+            },
+            "items": []
+        });
+        assert_eq!(inspect_chat_ending(&queued_page, &chat, false, false, now), ChatOutcome::StillWorking);
+
+        // Turn 2 opens and completes for msg-2 -> notifies once for turn-2
+        let done_turn2 = json!({
+            "working": false,
+            "queuedMessages": [],
+            "submissions": [
+                { "clientMessageId": "msg-1", "dispatchState": "accepted" },
+                { "clientMessageId": "msg-2", "dispatchState": "accepted" }
+            ],
+            "latestTurn": {
+                "itemId": "turn-2",
+                "turn": { "state": "completed", "userItemId": "orca:msg-2" }
+            },
+            "items": [
+                { "itemId": "turn-1", "body": { "kind": "turn", "state": "completed", "userItemId": "orca:msg-1" } }
+            ]
+        });
+        assert_eq!(
+            inspect_chat_ending(&done_turn2, &chat, false, false, now),
+            ChatOutcome::Notify {
+                title: "Codex is done".into(),
+                sig: "turn-2".into(),
+            }
+        );
     }
 }

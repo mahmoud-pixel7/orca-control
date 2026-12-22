@@ -38,9 +38,11 @@ const BUNDLED_ICON: &[u8] = include_bytes!("../icons/icon.ico");
 pub struct WatchedChat {
     pub agent: String,
     pub title: String,
-    /// Client message ID of the turn we started, so the watcher binds strictly to that turn
+    /// Client message ID of the primary turn we started, so the watcher binds strictly to that turn
     /// rather than an earlier completed reply.
     pub message_id: Option<String>,
+    /// Follow-up `(message_id, sent_at_ms)` sent while this chat was already working.
+    pub joined_messages: Vec<(String, i64)>,
     pub started_at: i64,
     pub retries: u8,
 }
@@ -98,6 +100,8 @@ pub fn is_watching(app: &AppHandle, target_id: &str) -> bool {
 
 /// Marks a newly started single-chat turn (bound to its `message_id`) so fast turns that finish
 /// before the next watcher poll are still noticed and never confused with an older turn.
+/// If another message was already queued for `session_id` before the watcher drained it,
+/// appends this message as a joined follow-up instead of overwriting the primary turn.
 pub fn watch_started_chat(
     session_id: String,
     agent: String,
@@ -108,16 +112,44 @@ pub fn watch_started_chat(
     if sid.is_empty() {
         return;
     }
-    pending_watched_store().lock().insert(
+    let clean_mid = message_id.filter(|s| !s.trim().is_empty());
+    let now = now_ms();
+    let mut store = pending_watched_store().lock();
+    if let Some(existing) = store.get_mut(&sid) {
+        if let Some(mid) = clean_mid {
+            existing.joined_messages.push((mid, now));
+        }
+        return;
+    }
+    store.insert(
         sid,
         WatchedChat {
             agent,
             title,
-            message_id: message_id.filter(|s| !s.trim().is_empty()),
-            started_at: now_ms(),
+            message_id: clean_mid,
+            joined_messages: Vec::new(),
+            started_at: now,
             retries: 0,
         },
     );
+}
+
+/// Merges a newly sent message into the watcher's active map. If `sid` is already working,
+/// attaches the follow-up message to `joined_messages` instead of replacing the running turn.
+pub fn merge_watched_chat(
+    at_work: &mut HashMap<String, WatchedChat>,
+    sid: String,
+    started: WatchedChat,
+) {
+    if let Some(existing) = at_work.get_mut(&sid) {
+        if let Some(mid) = started.message_id {
+            existing.joined_messages.push((mid, started.started_at));
+        }
+        existing.joined_messages.extend(started.joined_messages);
+        existing.retries = 0;
+    } else {
+        at_work.insert(sid, started);
+    }
 }
 
 pub fn take_watched_chats() -> HashMap<String, WatchedChat> {
@@ -527,10 +559,18 @@ mod tests {
             "Quick check".into(),
             Some("msg-fast-1".into()),
         );
+        watch_started_chat(
+            "orca:fast1".into(),
+            "codex".into(),
+            "Follow-up".into(),
+            Some("msg-fast-2".into()),
+        );
         let batch = take_watched_chats();
         assert!(batch.contains_key("fast1"));
         assert_eq!(batch["fast1"].agent, "codex");
         assert_eq!(batch["fast1"].message_id.as_deref(), Some("msg-fast-1"));
+        assert_eq!(batch["fast1"].joined_messages.len(), 1);
+        assert_eq!(batch["fast1"].joined_messages[0].0, "msg-fast-2");
         assert!(take_watched_chats().is_empty());
     }
 
