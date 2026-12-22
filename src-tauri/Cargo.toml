@@ -1,6 +1,6 @@
 [package]
 name = "orca-control"
-version = "1.0.0"
+version = "1.1.0"
 description = "Minimal, local native desktop control center for Orca AI agents"
 authors = ["Mahmoud Khater"]
 license = "MIT"

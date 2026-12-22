@@ -9,6 +9,14 @@ function renderChrome() {
   document.documentElement.dir = S.lang === 'ar' ? 'rtl' : 'ltr';
   document.documentElement.dataset.theme = S.theme;
   $('#brandName').textContent = t('brand');
+  const info = (S.state && S.state.appInfo) || {};
+  const ver = info.version || (S.state && S.state.version) || '';
+  const built = info.builtAt ? fmtDate(info.builtAt, { dateStyle: 'medium', timeStyle: 'short' }) : '';
+  const verEl = $('#appVersion');
+  if (verEl) {
+    verEl.textContent = ver;
+    verEl.title = ver ? (built ? `${t('appVersion')}: ${ver} · ${built}` : `${t('appVersion')}: ${ver}`) : '';
+  }
   $('#searchIcon').innerHTML = IC.search;
   $('#searchInput').placeholder = t('search');
   $('#searchInput').setAttribute('aria-label', t('search'));

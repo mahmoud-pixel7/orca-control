@@ -2540,6 +2540,40 @@ pub fn build_archive_detail(raw_id: &str) -> Result<Value, String> {
 }
 
 /// Builds consolidated app state (Orca status + installed agents + dynamic limits + pending prompts + health/RAM diagnostics).
+/// Formats the user-facing app version (e.g., `v1.1.27`, or `v1.1.27+` for uncommitted builds).
+/// Falls back cleanly to `v<pkg_version>` when built outside a Git repository.
+pub fn format_app_version(pkg_version: &str, commit_count: &str, dirty: bool) -> String {
+    let base = pkg_version.trim();
+    let suffix = if dirty { "+" } else { "" };
+    if let Ok(n) = commit_count.trim().parse::<u64>() {
+        if n > 0 {
+            let mut parts = base.split('.');
+            let major = parts.next().unwrap_or("1");
+            let minor = parts.next().unwrap_or("0");
+            return format!("v{major}.{minor}.{n}{suffix}");
+        }
+    }
+    let clean = base.trim_start_matches('v');
+    format!("v{}{suffix}", if clean.is_empty() { "1.0.0" } else { clean })
+}
+
+pub fn app_build_info() -> Value {
+    let dirty = option_env!("ORCA_CONTROL_DIRTY") == Some("1");
+    let count = option_env!("ORCA_CONTROL_COMMIT_COUNT").unwrap_or("");
+    let commit = option_env!("ORCA_CONTROL_COMMIT_HASH")
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let built_at = option_env!("ORCA_CONTROL_BUILD_TS_MS")
+        .and_then(|s| s.trim().parse::<i64>().ok())
+        .filter(|&t| t > 0);
+    json!({
+        "version": format_app_version(env!("CARGO_PKG_VERSION"), count, dirty),
+        "commit": commit,
+        "builtAt": built_at,
+        "dirty": dirty,
+    })
+}
+
 pub fn build_app_state(force: bool) -> Value {
     let prefs = crate::prefs::get_prefs();
     let status = get_status(force);
@@ -2589,9 +2623,11 @@ pub fn build_app_state(force: bool) -> Value {
         }
     }
 
+    let app_info = app_build_info();
     json!({
         "generatedAt": now_ms(),
-        "version": env!("CARGO_PKG_VERSION"),
+        "version": app_info["version"],
+        "appInfo": app_info,
         "orca": status,
         "agents": agents_out,
         "limits": limits,
@@ -2698,6 +2734,20 @@ mod tests {
         ];
         let state = OpenCodeDesktopState::default();
         assert_eq!(filter_opencode_models(&models, &state).len(), 2);
+    }
+
+    #[test]
+    fn app_version_formatting_and_fallback() {
+        assert_eq!(format_app_version("1.1.0", "27", false), "v1.1.27");
+        assert_eq!(format_app_version("1.1.0", "27", true), "v1.1.27+");
+        // Built outside Git -> falls back cleanly to package version
+        assert_eq!(format_app_version("1.1.0", "", false), "v1.1.0");
+        assert_eq!(format_app_version("1.1.0", "not-a-number", true), "v1.1.0+");
+
+        let info = app_build_info();
+        let ver = info["version"].as_str().unwrap_or("");
+        assert!(ver.starts_with("v1.1."), "unexpected version: {ver}");
+        assert!(info["builtAt"].as_i64().unwrap_or(0) > 0);
     }
 
     #[test]

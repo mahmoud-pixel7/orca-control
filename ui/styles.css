@@ -179,9 +179,12 @@ em.full, b.full { color: var(--bad) !important; }
 /* ---------- Side ---------- */
 .side { display: flex; flex-direction: column; min-height: 0; background: var(--side); border-inline-end: 1px solid var(--line); }
 .side-head { display: flex; align-items: center; gap: 9px; padding: 14px 14px 10px; }
-.side-head img { width: 26px; height: 26px; }
-.side-head strong { flex: 1; font-size: 16px; }
-.side-head .icon-btn { margin-inline-start: -6px; }
+.side-head img { width: 26px; height: 26px; flex-shrink: 0; }
+.brand-wrap { display: flex; flex-direction: column; align-items: flex-start; gap: 1px; flex: 1; min-width: 0; line-height: 1.2; }
+.brand-wrap strong { max-width: 100%; font-size: 15.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.app-ver { font-size: 11px; font-weight: 500; color: var(--text-3); line-height: 1.25; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.app-ver:empty { display: none; }
+.side-head .icon-btn { margin-inline-start: -6px; flex-shrink: 0; }
 .new-chat { margin: 0 14px 10px; background: var(--card); border-color: var(--line); }
 .search { position: relative; margin: 0 14px; }
 .search span { position: absolute; inset-inline-start: 10px; top: 9px; color: var(--text-3); }

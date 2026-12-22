@@ -113,13 +113,21 @@ const PANELS = {
   settings() {
     const prefs = S.prefs || {};
     const providers = (S.state && S.state.limits && S.state.limits.providers) || [];
+    const info = (S.state && S.state.appInfo) || {};
+    const ver = info.version || (S.state && S.state.version) || '';
+    const built = info.builtAt ? fmtDate(info.builtAt, { dateStyle: 'medium', timeStyle: 'short' }) : '';
+    const verBlock = ver
+      ? `<div><div class="pop-line"><span>${esc(t('appVersion'))}</span><bdi dir="ltr">${esc(ver)}</bdi></div>` +
+        (built ? `<div class="pop-line"><span>${esc(t('buildDate'))}</span><bdi>${esc(built)}</bdi></div>` : '') +
+        '</div><hr>'
+      : '';
     return (
       `<h2>${esc(t('settingsTitle'))}</h2><div>` +
       toggle('keepInTray', t('keepInTray'), !!prefs.keepInTray) +
       toggle('notifications', t('notifications'), prefs.notifications !== false) +
       `<button class="btn sm quiet" data-act="test-notification" data-focus="test-notification" type="button">${esc(t('testNotification'))}</button>` +
       `</div>${installedAgents().length ? `<hr><h3>${esc(t('shownAgents'))}</h3><div>${agentToggles()}</div>` : ''}${providers.length ? `<hr><h3>${esc(t('shownLimits'))}</h3><div>${inOrder(providers, (x) => x.id).map((x) => toggle('provider', x.name, x.visible, `data-arg="${esc(x.id)}"`)).join('')}</div>` : ''}<hr>` +
-      `<button class="btn sm quiet" data-act="refresh-all" type="button">${IC.refresh} ${esc(t('refreshAll'))}</button>`
+      `${verBlock}<button class="btn sm quiet" data-act="refresh-all" type="button">${IC.refresh} ${esc(t('refreshAll'))}</button>`
     );
   },
 
