@@ -1,4 +1,5 @@
 mod auto_continue;
+mod guard;
 mod hex_dictation;
 mod limits;
 #[cfg(test)]
@@ -218,11 +219,16 @@ async fn cancel_queued_message(id: String, msg_id: String) -> Result<Value, Stri
     .map_err(|e| e.to_string())?
 }
 
+/// Delivers a waiting message at once, cutting off what the agent is doing.
 #[tauri::command]
-async fn cancel_queued_room_message(room_id: String, msg_id: String) -> Result<Value, String> {
-    tokio::task::spawn_blocking(move || rooms::cancel_queued_message(&room_id, &msg_id))
-        .await
-        .map_err(|e| e.to_string())?
+async fn send_queued_now(id: String, msg_id: String) -> Result<Value, String> {
+    tokio::task::spawn_blocking(move || {
+        let sid = sessions::parse_orca_session_id(&id)?;
+        orca_rpc::send_queued_now(&sid, &msg_id)?;
+        Ok(json!({ "ok": true }))
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -742,7 +748,7 @@ pub fn run() {
             room_execute_lead,
             room_review,
             cancel_queued_message,
-            cancel_queued_room_message,
+            send_queued_now,
             promote_to_room,
             cancel_chat,
             rename_chat,

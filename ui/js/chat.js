@@ -31,6 +31,8 @@ function settlePending(id, detail) {
 const pendingHere = () => S.pending[S.currentId] || [];
 const isWorking = () => !!S.detail && S.detail.live && (S.detail.working || pendingHere().length > 0);
 const isTeam = () => !!S.detail && S.detail.isRoom && S.detail.roomMode === 'team';
+/** A room that discusses, does the work and reviews it, with a lead or without one. */
+const isTogether = () => !!S.detail && S.detail.isRoom && S.detail.roomMode !== 'parallel';
 const autoRule = () => {
   const d = S.detail;
   const rule = d && !d.isRoom && (d.autoContinue || (S.state && S.state.autoContinue && S.state.autoContinue[d.sessionId]));
@@ -145,7 +147,7 @@ function renderMembers() {
             (p) =>
               `<button class="member${p.active ? '' : ' off'}" data-pop="member" data-arg="${esc(p.agent)}" data-focus="member-${esc(p.agent)}" type="button">` +
               `${mark(p.agent, 's')}<span>${esc(p.name)}</span>${isTeam() && p.role === 'lead' ? `<small class="lead">${esc(t('roleLead'))}</small>` : ''}` +
-              `${p.working ? '<span class="dot busy"></span>' : ''}${memberNote(p)}</button>`
+              `${p.working ? '<span class="spin s live"></span>' : ''}${p.readsLater ? `<small>${esc(t('readsLater'))}</small>` : p.editing ? `<small class="edits">${esc(t('editing'))}</small>` : memberNote(p)}</button>`
           )
           .join('')
   );
@@ -154,7 +156,7 @@ function renderMembers() {
 /* ---------- Transcript ---------- */
 const STAGE_TONE = {
   approved: 'good', approved_partial: 'warn', completed: 'good', unreviewed: 'warn', unresolved: 'warn',
-  interrupted: 'warn', waiting_reset: 'warn', limit_hit: 'warn', limit_paused: 'bad', agent_failed: 'bad', stop_failed: 'bad', nobody_active: 'warn',
+  interrupted: 'warn', files_touched: 'warn', vote_result: 'good', waiting_reset: 'warn', limit_hit: 'warn', limit_paused: 'bad', agent_failed: 'bad', stop_failed: 'bad', nobody_active: 'warn',
 };
 
 function stageText(it) {
@@ -163,6 +165,7 @@ function stageText(it) {
   if (it.stage === 'limit_hit') return t('stage_limit_hit', who, fmtReset(extra));
   if (it.stage === 'agent_failed') return t('stage_agent_failed', who, friendlyError(extra));
   if (it.stage === 'option_ignored') return t('stage_option_ignored', who, warningText(extra));
+  if (it.stage === 'vote_result' || it.stage === 'files_touched') return t('stage_' + it.stage, who, extra);
   const label = t('stage_' + it.stage);
   if (label === 'stage_' + it.stage) return extra || who;
   const tail = extra || who;
@@ -175,20 +178,45 @@ function showWarnings(res) {
   for (const w of res.warnings || []) toast(warningText(String(w)), true);
 }
 
+/** One member's words: one message, or several it wrote in a row, under a single header. */
+function saidHtml(group, speaker) {
+  const it = group[group.length - 1];
+  const id = it.agent || speaker;
+  const known = it.model && modelList(id).find((m) => m.id === it.model);
+  const info = [known ? known.label || known.id : it.model, it.effort, fmtClock(it.at)].filter(Boolean).join(' · ');
+  const verdict = it.verdict ? `<span class="verdict ${it.verdict}">${esc(t('verdict_' + it.verdict))}</span>` : '';
+  const text = group.map((x) => `<div class="md">${window.MD.render(x.text, t('copy'))}</div>`).join('');
+  return (
+    `<div class="said who" data-agent="${agentKey(id)}"><header>${mark(id, 's')}<b>${esc(it.agentName || agentName(id))}</b>${verdict}<small><bdi>${esc(info)}</bdi></small>` +
+    `<button class="icon-btn" data-copy-msg title="${esc(t('copy'))}" aria-label="${esc(t('copy'))}" type="button">${svg('<rect x="8.5" y="8.5" width="11" height="11" rx="2"/><path d="M15.5 8.5v-2a2 2 0 0 0-2-2h-7a2 2 0 0 0-2 2v7a2 2 0 0 0 2 2h2"/>', 14)}</button></header>` +
+    `${it.vote ? `<details class="vote"><summary>${esc(t('voteNotes'))}</summary>${text}</details>` : text}</div>`
+  );
+}
+
+/** Puts the messages each member wrote between two events together, in the order members first spoke. */
+function groupItems(items) {
+  const out = [];
+  let open = new Map();
+  for (const it of items) {
+    if (it.type !== 'message' || it.role === 'user') {
+      open = new Map();
+      out.push(it);
+      continue;
+    }
+    if (!String(it.text || '').trim()) continue;
+    const key = `${it.agent || ''}${it.vote ? ':vote' : ''}`;
+    if (!open.has(key)) {
+      open.set(key, []);
+      out.push({ type: 'said', group: open.get(key) });
+    }
+    open.get(key).push(it);
+  }
+  return out;
+}
+
 function itemHtml(it, speaker) {
-  if (it.type === 'message' && it.role === 'user') {
-    return `<div class="said me"><div class="md">${window.MD.render(it.text, t('copy'))}</div></div>`;
-  }
-  if (it.type === 'message') {
-    const id = it.agent || speaker;
-    const known = it.model && modelList(id).find((m) => m.id === it.model);
-    const info = [known ? known.label || known.id : it.model, it.effort, fmtClock(it.at)].filter(Boolean).join(' · ');
-    return (
-      `<div class="said who" data-agent="${agentKey(id)}"><header>${mark(id, 's')}<b>${esc(it.agentName || agentName(id))}</b><small><bdi>${esc(info)}</bdi></small>` +
-      `<button class="icon-btn" data-copy-msg title="${esc(t('copy'))}" aria-label="${esc(t('copy'))}" type="button">${svg('<rect x="8.5" y="8.5" width="11" height="11" rx="2"/><path d="M15.5 8.5v-2a2 2 0 0 0-2-2h-7a2 2 0 0 0-2 2v7a2 2 0 0 0 2 2h2"/>', 14)}</button></header>` +
-      `<div class="md">${window.MD.render(it.text, t('copy'))}</div></div>`
-    );
-  }
+  if (it.type === 'message') return `<div class="said me"><div class="md">${window.MD.render(it.text, t('copy'))}</div></div>`;
+  if (it.type === 'said') return saidHtml(it.group, speaker);
   if (it.type === 'switch') return `<div class="event"><span>${esc(t('switched', agentName(it.from), agentName(it.to)))}</span></div>`;
   if (it.type === 'stage') return `<div class="event ${STAGE_TONE[it.stage] || ''}"><span>${esc(stageText(it))}</span></div>`;
   if (it.type === 'divider') return `<div class="event"><span>${esc(it.hiddenCount ? t('hiddenMsgs', it.hiddenCount) : it.text || '…')}</span></div>`;
@@ -293,7 +321,7 @@ function renderMessages(toEnd) {
   const blocks = [];
   if (d.hasOlder) blocks.push(`<div class="event"><span>${esc(t('olderInOrca'))}</span></div>`);
   let speaker = (d.agentsUsed && d.agentsUsed[0]) || d.agent;
-  for (const it of d.items || []) {
+  for (const it of groupItems(d.items || [])) {
     if (it.type === 'switch' && it.to) speaker = it.to;
     const html = itemHtml(it, speaker);
     if (html) blocks.push(html);
@@ -328,13 +356,13 @@ function statusHtml() {
   if (isWorking()) {
     if (!d.isRoom) {
       const name = agentName(d.working ? d.agent : S.sel.agent || d.agent);
-      return `<span class="dot busy"></span><p>${esc(d.working ? t('agentWorking', name) : t('sendingTo', name))} ${toolLine(d.activity)}</p>`;
+      return `<span class="spin s live"></span><p>${esc(d.working ? t('agentWorking', name) : t('sendingTo', name))} ${toolLine(d.activity)}</p>`;
     }
     const busy = d.participants.filter((p) => p.working);
-    const stage = isTeam() && w.active ? `${t('stage_' + w.stage)}: ` : '';
+    const stage = isTogether() && w.active ? `${t('stage_' + w.stage)}: ` : '';
     const started = w.stepStartedAt || Math.min(...busy.map((p) => p.turnStartedAt || Infinity));
     const who = joinNames(busy.map((p) => `<bdi>${esc(p.name)} ${toolLine(p.activity)}</bdi>`));
-    return `<span class="dot busy"></span><p>${esc(stage)}${who || esc(t('sending'))}</p>${since(Number.isFinite(started) ? started : 0)}`;
+    return `<span class="spin s live"></span><p>${esc(stage)}${who || esc(t('sending'))}</p>${since(Number.isFinite(started) ? started : 0)}`;
   }
   if (w.waitingReset) {
     return `<span class="dot warn"></span><p>${esc(t('waitingReset', w.resumeAgentName || '', fmtReset(w.resumeAt)))}</p>${act('stop', t('dontWait'))}`;
@@ -345,10 +373,10 @@ function statusHtml() {
   if (d.isRoom && w.canReview) {
     return `<span class="dot warn"></span><p>${esc(t(w.stage === 'unresolved' ? 'notesOpen' : 'notReviewed'))}</p>${act('room-review', t('reviewAgain'), 'primary')}`;
   }
-  if (isTeam() && (d.items || []).some((x) => x.role === 'assistant')) {
-    const lead = d.participants.find((p) => p.role === 'lead') || d.participants[0];
-    const go = act('room-execute', t('letExecute', lead.name), w.awaitingUser ? 'primary' : '');
-    return `<p>${w.awaitingUser ? esc(t('planReady')) : ''}</p>${act('room-discuss', t('discussMore'), 'quiet')}${go}`;
+  if (isTogether() && (d.items || []).some((x) => x.role === 'assistant')) {
+    const lead = isTeam() ? d.participants.find((p) => p.role === 'lead') || d.participants[0] : d.participants.find((p) => p.agent === w.chosen);
+    const go = act('room-execute', lead ? t('letExecute', lead.name) : t('chooseAndExecute'), w.awaitingUser ? 'primary' : 'quiet');
+    return `<p>${w.awaitingUser ? esc(t(isTeam() ? 'planReady' : 'planChosen')) : ''}</p>${act('room-discuss', t('discussMore'), 'quiet')}${go}`;
   }
   const rule = autoRule();
   if (rule && rule.status === 'waiting_reset') {
@@ -392,6 +420,7 @@ function renderComposer() {
       .map(
         (q) =>
           `<div><small>${esc(t('queued'))}</small><span class="any" title="${esc(q.text)}">${esc(q.text)}</span>` +
+          `<button class="btn sm quiet" data-send-queued="${esc(q.id)}" title="${esc(t('sendQueuedHint'))}" type="button">${esc(t('sendQueued'))}</button>` +
           `<button class="icon-btn" data-unqueue="${esc(q.id)}" title="${esc(t('removeQueued'))}" aria-label="${esc(t('removeQueued'))}" type="button">${IC.x}</button></div>`
       )
       .join('')
@@ -404,12 +433,14 @@ function renderTools() {
   const d = S.detail;
   if (!d || !d.live || !$('#tools')) return;
   if (d.isRoom) {
-    const to = d.participants.filter((p) => p.active).length;
-    paint($('#tools'), `<span class="hint">${esc(t(isTeam() ? 'toTeam' : 'toMembers', to))}</span>`);
+    const named = mentionedIn($('#field') ? $('#field').value : '', d.participants);
+    const everyone = d.participants.filter((p) => p.active).length;
+    const to = named.length ? t('toNamed', joinNames(named.map((p) => p.name))) : t(isTogether() ? 'toTeam' : 'toMembers', everyone);
+    paint($('#tools'), `<button class="to" data-act="mention" type="button" title="${esc(t('mentionHint'))}">@</button><span class="hint">${esc(to)}</span>`);
     return;
   }
   if (!S.sel.touched) S.sel = { agent: d.agent, model: d.model || '', effort: d.effort || '', touched: false };
-  const agents = installedAgents().map(
+  const agents = shownAgents(S.sel.agent).map(
     (a) => `<option value="${esc(a.id)}"${a.id === S.sel.agent ? ' selected' : ''}${a.available ? '' : ' disabled'}>${esc(a.name)}</option>`
   );
   if (!agents.length) agents.push(option(d.agent, agentName(d.agent), true));
@@ -423,14 +454,16 @@ function renderTools() {
 function syncSend() {
   const field = $('#field');
   if (!field) return;
-  const empty = !field.value.trim();
+  const mic = micHere();
+  const empty = !field.value.trim() && !mic;
   const working = S.mode === 'chat' && isWorking();
   const off = empty || S.starting || (S.state && !orcaUp());
   const stop = working && !S.stopping.has(S.currentId) ? act('stop', t('stop'), 'danger') : '';
-  const label = t(S.mode === 'new' ? 'start' : working ? 'queueIt' : 'send');
+  const label = t(mic ? 'sendVoice' : S.mode === 'new' ? 'start' : working ? 'sendWhileWorking' : 'send');
+  const spin = S.starting || (mic && S.hex.sendAfter);
   paint(
     $('#sendSlot'),
-    `${stop}<button class="send" data-act="send" data-focus="send" title="${esc(label)}" aria-label="${esc(label)}"${off ? ' disabled' : ''} type="button">${S.starting ? '<span class="spin s"></span>' : IC.up}</button>`
+    `${stop}<button class="send" data-act="send" data-focus="send" title="${esc(label)}" aria-label="${esc(label)}"${off || spin ? ' disabled' : ''} type="button">${spin ? '<span class="spin s"></span>' : IC.up}</button>`
   );
 }
 
@@ -456,6 +489,8 @@ async function sendMessage() {
   clearTimeout(saveDraft.timer);
   const entry = addPending(id, text, countOf(d.items, text) + pendingHere().filter((p) => sameText(p.text, text)).length);
   entry.sending = true;
+  const other = !d.working && busyInFolder(d.workspacePath, id);
+  if (other) toast(t('folderBusyBody', other.title || ''), true);
   const sel = S.sel;
   renderChat(true);
   try {
@@ -464,7 +499,6 @@ async function sendMessage() {
       : await invoke('send_message', { id, text, agent: sel.agent || d.agent, model: sel.model || null, effort: sel.effort || null });
     entry.sending = false;
     entry.at = Date.now();
-    if (res && res.queued) dropPending(id, entry);
     showWarnings(res || {});
     if (sel === S.sel) S.sel.touched = false;
     Memo.set('drafts', S.drafts);

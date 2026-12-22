@@ -51,19 +51,40 @@ const toggle = (id, label, on, extra) => `<label class="pop-line"><span>${esc(la
 const agentSelect = (agents, current) =>
   `<select class="sel" data-draft-agent data-focus="draft-agent" aria-label="${esc(t('agent'))}">${agents.map((a) => option(a.id, a.name, a.id === current)).join('')}</select>`;
 
+/** Some providers split their limits by model family: "Gemini Models · Weekly". */
+function bucketName(b) {
+  const minutes = (b.window && b.window.windowMinutes) || 0;
+  const family = String(b.name).split(' · ')[0].replace(/\s+models$/i, '');
+  return minutes ? `${family} · ${t(minutes < 1440 ? 'session5h' : 'weekly')}` : b.name;
+}
+
+const agentToggles = () =>
+  installedAgents()
+    .map((a) => {
+      const on = shownAgents().some((x) => x.id === a.id);
+      const last = on && shownAgents().length === 1;
+      return `<label class="pop-line"><span class="row">${mark(a.id, 's')} ${esc(a.name)}</span><input type="checkbox" data-toggle="agentShown" data-arg="${esc(a.id)}" data-focus="shown-${esc(a.id)}"${on ? ' checked' : ''}${last ? ' disabled' : ''}></label>`;
+    })
+    .join('');
+
 const PANELS = {
+  agents() {
+    return `<h2>${esc(t('shownAgents'))}</h2><p>${esc(t('shownAgentsHint'))}</p><div>${agentToggles()}</div>`;
+  },
+
   limit(p) {
     const pr = S.state.limits.providers.find((x) => x.id === p.arg);
     if (!pr) return '';
     const bar = (label, win) => {
       if (!win || win.usedPercent == null) return '';
-      const left = Math.max(0, Math.round(100 - win.usedPercent));
-      return `<div class="lim"><div><span>${esc(label)}</span><b>${esc(t('leftOf', left))}</b></div><span class="meter ${levelOf(left)}"><i style="width:${left}%"></i></span>${win.resetsAt ? `<small>${esc(t('resets', fmtReset(win.resetsAt)))}</small>` : ''}</div>`;
+      const used = usedOf(win, pr.stale);
+      if (used == null) return '';
+      return `<div class="lim"><div><span>${esc(label)}</span><b class="${levelOf(used)}">${esc(t('usedOf', used))}</b></div>${meter(used)}${win.resetsAt > Date.now() ? `<small>${esc(t('resets', fmtReset(win.resetsAt)))}</small>` : ''}</div>`;
     };
-    const bars = pr.buckets && pr.buckets.length ? pr.buckets.map((b) => bar(b.name, b.window)).join('') : bar(t('session5h'), pr.session) + bar(t('weekly'), pr.weekly);
+    const bars = pr.buckets && pr.buckets.length ? pr.buckets.map((b) => bar(bucketName(b), b.window)).join('') : bar(t('session5h'), pr.session) + bar(t('weekly'), pr.weekly);
     return (
       `<div class="pop-line"><h2>${esc(pr.name)}${pr.plan ? ` · ${esc(pr.plan)}` : ''}</h2><span class="hint">${esc(limitStatus(pr.status))}</span></div>` +
-      `${bars}<button class="btn sm quiet" data-act="hide-provider" data-arg="${esc(pr.id)}" type="button">${esc(t('hideLimit'))}</button>`
+      `${bars}${pr.stale ? `<p class="hint">${esc(t('staleHint', pr.name))}</p>` : ''}<button class="btn sm quiet" data-act="hide-provider" data-arg="${esc(pr.id)}" type="button">${esc(t('hideLimit'))}</button>`
     );
   },
 
@@ -91,7 +112,7 @@ const PANELS = {
       `<h2>${esc(t('settingsTitle'))}</h2><div>` +
       toggle('keepInTray', t('keepInTray'), !!prefs.keepInTray) +
       toggle('notifications', t('notifications'), prefs.notifications !== false) +
-      `</div>${providers.length ? `<hr><h3>${esc(t('shownLimits'))}</h3><div>${providers.map((x) => toggle('provider', x.name, x.visible, `data-arg="${esc(x.id)}"`)).join('')}</div>` : ''}<hr>` +
+      `</div>${installedAgents().length ? `<hr><h3>${esc(t('shownAgents'))}</h3><div>${agentToggles()}</div>` : ''}${providers.length ? `<hr><h3>${esc(t('shownLimits'))}</h3><div>${providers.map((x) => toggle('provider', x.name, x.visible, `data-arg="${esc(x.id)}"`)).join('')}</div>` : ''}<hr>` +
       `<button class="btn sm quiet" data-act="refresh-all" type="button">${IC.refresh} ${esc(t('refreshAll'))}</button>`
     );
   },
@@ -118,6 +139,7 @@ const PANELS = {
     const d = S.detail;
     if (!p.draft) p.draft = { chainEnabled: d.chainEnabled, deputies: (d.leaderChain || []).slice() };
     const team = d.roomMode === 'team';
+    const together = d.roomMode !== 'parallel';
     const lead = d.participants.find((x) => x.role === 'lead') || d.participants[0];
     const others = d.participants.filter((x) => x.agent !== lead.agent);
     const chosen = p.draft.deputies.filter((id) => others.some((x) => x.agent === id));
@@ -133,8 +155,8 @@ const PANELS = {
       })
       .join('');
     return (
-      `<h2>${esc(t('roomSettings'))}</h2>${tabs('mode', ['team', 'parallel'], d.roomMode, (m) => t('mode_' + m))}<p>${esc(t(team ? 'teamHint' : 'directHint'))}</p>` +
-      (team ? toggle('autoExecute', t('autoRun'), d.autoExecute) : '') +
+      `<h2>${esc(t('roomSettings'))}</h2>${tabs('mode', ROOM_MODES, d.roomMode, (m) => t('mode_' + m))}<p>${esc(t(MODE_HINT[d.roomMode] || 'directHint'))}</p>` +
+      (together ? toggle('autoExecute', t('autoRun'), d.autoExecute) : '') +
       (team && others.length ? toggle('chain', t('chainEnable'), p.draft.chainEnabled) + (p.draft.chainEnabled ? `<h3>${esc(t('chainOrder', lead.name))}</h3><div>${rows}</div>` : '') : '')
     );
   },
@@ -147,11 +169,14 @@ const PANELS = {
     modelsForPanel(p, m.agent);
     const changed = p.draft.model !== (m.model || '') || p.draft.effort !== (m.effort || '');
     const lead = isTeam() && m.role === 'lead';
+    // Between equals the person can still overrule the vote before the work starts
+    const w = d.workflow || {};
+    const canGive = isTeam() ? !lead : isTogether() && w.awaitingUser && w.chosen && w.chosen !== m.agent;
     return (
       `<div class="row">${mark(m.agent, 's')}<h2>${esc(m.name)}</h2></div>${modelPickers(p.draft, 'draft')}` +
       `<button class="btn sm primary" data-act="member-save" type="button"${changed ? '' : ' disabled'}>${esc(t('save'))}</button>` +
       (lead ? '' : `<hr>${toggle('memberActive', t('takesPart'), m.active)}`) +
-      `<div class="menu">${isTeam() && !lead ? `<button data-act="member-lead" type="button">${esc(t('makeLead'))}</button>` : ''}` +
+      `<div class="menu">${canGive ? `<button data-act="member-lead" type="button">${esc(t(isTeam() ? 'makeLead' : 'giveWork'))}</button>` : ''}` +
       (d.participants.length > 1 ? `<button class="danger" data-act="member-remove" type="button">${IC.trash} ${esc(t('removeMember'))}</button>` : '') +
       '</div>'
     );
@@ -160,7 +185,7 @@ const PANELS = {
   'add-agent'(p) {
     const d = S.detail;
     const inside = d.isRoom ? d.participants.map((x) => x.agent) : [d.agent];
-    const free = installedAgents().filter((a) => a.available && !inside.includes(a.id));
+    const free = shownAgents().filter((a) => a.available && !inside.includes(a.id));
     if (!free.length) return `<p>${esc(t('noneToAdd'))}</p>`;
     if (!p.draft) p.draft = { agent: free[0].id, model: '', effort: '' };
     modelsForPanel(p, p.draft.agent);
@@ -174,7 +199,8 @@ const PANELS = {
     const d = S.detail;
     if (!d || d.isRoom) return '';
     const rule = autoRule();
-    const others = installedAgents().filter((a) => a.available && a.id !== d.agent);
+    const known0 = autoRule() && autoRule().backupAgent;
+    const others = shownAgents(known0).filter((a) => a.available && a.id !== d.agent);
     if (!p.draft) {
       const known = rule && others.some((a) => a.id === rule.backupAgent);
       p.draft = {
@@ -237,6 +263,12 @@ async function panelChange(el) {
     return saveChain(p);
   } else if (d.toggle === 'provider') {
     await setProvider(d.arg, el.checked);
+  } else if (d.toggle === 'agentShown') {
+    const hidden = new Set((S.prefs && S.prefs.hiddenAgents) || []);
+    hidden[el.checked ? 'delete' : 'add'](d.arg);
+    await savePrefs({ hiddenAgents: [...hidden] });
+    renderHome();
+    if (S.mode === 'chat') renderTools();
   } else if (d.toggle === 'keepInTray' || d.toggle === 'notifications') {
     return savePrefs({ [d.toggle]: el.checked });
   } else if (d.toggle === 'awake') {

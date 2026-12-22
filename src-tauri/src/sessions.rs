@@ -1642,7 +1642,7 @@ pub fn launch_orca_session(
             }
         }
     }
-    orca_rpc::send_text(&sid, message_id, prompt_clean)?;
+    orca_rpc::send_text(&sid, agent, message_id, prompt_clean)?;
 
     crate::prefs::remember_workspace(&ws_path.to_string_lossy());
     Ok(json!({
@@ -1726,7 +1726,7 @@ pub fn send_orca_message(
         }
     }
 
-    orca_rpc::send_text(&sid, message_id, text_clean)?;
+    orca_rpc::send_text(&sid, &current_agent, message_id, text_clean)?;
 
     Ok(json!({
         "ok": true,
@@ -2508,7 +2508,9 @@ pub fn build_app_state(force: bool) -> Value {
         }));
     }
 
-    let limits = crate::limits::build_dynamic_limits(&accounts, &installed_rows, orca_running, &prefs);
+    let limits = crate::limits::with_saved_readings(
+        crate::limits::build_dynamic_limits(&accounts, &installed_rows, orca_running, &prefs),
+    );
     let diagnostics = crate::orca_control::check_agent_paths();
     let mut pending_prompts = if orca_running {
         scan_all_pending_prompts()

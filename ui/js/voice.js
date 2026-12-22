@@ -20,9 +20,21 @@ function renderMic() {
   }
 }
 
+/** Recording, or being written down, for the chat on screen. */
+const micHere = () => S.hex.state !== 'idle' && S.hex.key === chatKey();
+
+/** Send pressed while recording: stop, write it down, then send it. */
+function sendRecording() {
+  if (S.hex.sendAfter) return;
+  S.hex.sendAfter = true;
+  syncSend();
+  if (S.hex.state === 'recording') toggleMic();
+}
+
 function setMic(state, key) {
-  S.hex = { state, key: key || null, startedAt: Date.now() };
+  S.hex = { state, key: key || null, startedAt: Date.now(), sendAfter: state === 'transcribing' && !!S.hex.sendAfter };
   renderMic();
+  syncSend();
 }
 
 async function toggleMic() {
@@ -31,11 +43,15 @@ async function toggleMic() {
   if (h.state === 'recording') {
     setMic('transcribing', h.key);
     const res = await attempt(() => invoke('hex_stop'));
+    const send = S.hex.sendAfter;
     setMic('idle');
     if (!res) return;
     const text = String(res.transcript || '').trim();
-    if (text) putInBox(h.key, text, true);
-    else toast(t('errHexNoSpeech'), true);
+    if (!text) return toast(t('errHexNoSpeech'), true);
+    putInBox(h.key, text, true);
+    if (!send) return;
+    if (chatKey() === h.key) sendNow();
+    else toast(t('voiceKept'), true);
     return;
   }
   setMic('recording', chatKey());

@@ -468,9 +468,16 @@ pub fn set_session_option(session_id: &str, key: &str, value: Value) -> Result<V
     )
 }
 
+/// Agents that read a new message in the middle of a turn and carry on. For any other, Orca would cut
+/// the turn off to deliver it.
+pub fn reads_messages_mid_turn(agent: &str) -> bool {
+    matches!(agent, "codex" | "claude" | "antigravity" | "pi" | "omp")
+}
+
 /// Sends a message under an ID chosen by the caller. Sending the same ID again never posts twice, so
-/// a lost answer is safe to retry, and the ID is what `turns` follows afterwards.
-pub fn send_text(session_id: &str, message_id: &str, text: &str) -> Result<(), String> {
+/// a lost answer is safe to retry, and the ID is what `turns` follows afterwards. If the chat is at
+/// work the message joins its turn, or waits for its end when `agent` cannot take it without stopping.
+pub fn send_text(session_id: &str, agent: &str, message_id: &str, text: &str) -> Result<(), String> {
     let body = json!({
         "kind": "message",
         "role": "user",
@@ -478,13 +485,13 @@ pub fn send_text(session_id: &str, message_id: &str, text: &str) -> Result<(), S
     });
     let mut last = String::new();
     for attempt in 0..3 {
-        let envelope = operation_envelope_with_id(
-            session_id,
-            "agentSession.send",
-            json!({ "body": body }),
-            message_id,
-        );
-        let params = json!({ "envelope": envelope, "body": body });
+        let mut fields = json!({ "body": body });
+        if !reads_messages_mid_turn(agent) {
+            fields["delivery"] = json!("queue-if-active");
+        }
+        let envelope = operation_envelope_with_id(session_id, "agentSession.send", fields.clone(), message_id);
+        let mut params = fields;
+        params["envelope"] = envelope;
         match runtime_action("agentSession.send", params, 25_000) {
             Ok(_) => return Ok(()),
             Err(e) if e == "ORCA_TIMEOUT" || e.starts_with("Orca runtime unreachable") => last = e,
@@ -499,6 +506,13 @@ pub fn delete_queued_message(session_id: &str, message_id: &str) -> Result<Value
     let method = "agentSession.queuedMessageDelete";
     let envelope = operation_envelope(session_id, method, json!({ "messageId": message_id }));
     runtime_action(method, json!({ "envelope": envelope, "messageId": message_id }), 8_000)
+}
+
+/// Hands a waiting message over now, even if that cuts the running turn off.
+pub fn send_queued_now(session_id: &str, message_id: &str) -> Result<Value, String> {
+    let method = "agentSession.queuedMessageSend";
+    let envelope = operation_envelope(session_id, method, json!({ "messageId": message_id }));
+    runtime_action(method, json!({ "envelope": envelope, "messageId": message_id }), 15_000)
 }
 
 pub const HISTORY_PAGE_MAX: usize = 200;

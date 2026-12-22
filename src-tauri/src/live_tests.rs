@@ -65,7 +65,7 @@ fn run_room(id: &str, secs: u64) -> Value {
     wait_for("room at rest", secs, || {
         rooms::step_room(id, &Log);
         detail = rooms::get_room_detail(id).unwrap();
-        detail["working"] == json!(false) && detail["queuedMessages"] == json!([])
+        detail["working"] == json!(false)
     });
     for it in detail["items"].as_array().unwrap() {
         let who = if text(it, "type") == "stage" { text(it, "stage") } else { text(it, "role") };
@@ -126,9 +126,8 @@ fn live_direct_room() {
     )
     .unwrap();
     let id = text(&made, "id");
-    // Sent while both are busy: must wait, then reach only the one named
-    let q = rooms::send_room_message(&id, "@antigravity reply with only the capital of France".into(), None).unwrap();
-    assert_eq!(q["queued"], json!(true));
+    // Sent while both are busy: must reach the one named, and only it
+    rooms::send_room_message(&id, "@antigravity reply with only the capital of France".into(), None).unwrap();
     let d = run_room(&id, 150);
     let said = |agent: &str| {
         let all = d["items"].as_array().unwrap();
@@ -184,12 +183,11 @@ fn live_stop_during_launch_and_mid_turn() {
 
     rooms::send_room_message(&id, long.into(), None).unwrap();
     std::thread::sleep(Duration::from_secs(12));
-    rooms::send_room_message(&id, "waiting text".into(), None).unwrap();
+    rooms::send_room_message(&id, "Also say hello.".into(), None).unwrap();
     let start = Instant::now();
     let stopped = rooms::cancel_room(&id).unwrap();
     println!("  stop mid-turn took {:.1}s: {stopped}", start.elapsed().as_secs_f32());
     assert_eq!(stopped["ok"], json!(true));
-    assert_eq!(stopped["dropped"], json!(["waiting text"]));
     rooms::send_room_message(&id, "Reply with only: back".into(), None).unwrap();
     let d = run_room(&id, 120);
     assert_eq!(d["state"], json!("done"));
@@ -209,6 +207,117 @@ fn live_claude_starts_after_an_update() {
     for i in d["items"].as_array().unwrap().iter().filter(|i| i["type"] == json!("note")) {
         println!("  note {} {}", text(i, "tone"), text(i, "text"));
     }
+}
+
+/// A message sent to each member in the middle of its turn: when does the answer come, and does the
+/// turn still end properly?
+#[test]
+#[ignore]
+fn live_message_reaches_members_mid_turn() {
+    let agents = std::env::var("ORCA_LIVE_AGENTS").unwrap_or("codex,claude,antigravity".into());
+    let agents: Vec<&str> = agents.split(',').collect();
+    let made = rooms::create_room(
+        agents.iter().map(|a| spec(a, "advisor")).collect(),
+        Some(workspace()),
+        "Run the shell command `ping -n 25 127.0.0.1` in the foreground and wait for it to end. Then reply with only: finished".into(),
+        Some("parallel".into()),
+        None,
+    )
+    .unwrap();
+    let id = text(&made, "id");
+    wait_for("everyone at work", 90, || {
+        rooms::step_room(&id, &Log);
+        let d = rooms::get_room_detail(&id).unwrap();
+        d["participants"].as_array().unwrap().iter().all(|p| p["turnState"] == json!("running"))
+    });
+    std::thread::sleep(Duration::from_secs(9));
+    let start = Instant::now();
+    rooms::send_room_message(&id, "@all Also: what is 6 times 7? Say the number.".into(), None).unwrap();
+    println!("  handed over in {:.1}s", start.elapsed().as_secs_f32());
+    let mut answered = std::collections::BTreeMap::new();
+    wait_for("room at rest", 180, || {
+        rooms::step_room(&id, &Log);
+        let d = rooms::get_room_detail(&id).unwrap();
+        for m in d["items"].as_array().unwrap() {
+            if m["role"] == json!("assistant") && text(m, "text").contains("42") {
+                answered.entry(text(m, "agent")).or_insert_with(|| start.elapsed().as_secs_f32());
+            }
+        }
+        d["working"] == json!(false)
+    });
+    let d = run_room(&id, 5);
+    println!("  answered after {answered:?}");
+    for p in d["participants"].as_array().unwrap() {
+        println!("  {} {} {}", text(p, "agent"), p["turnState"], p["lastError"]);
+        assert_eq!(p["turnState"], json!("done"));
+    }
+    assert_eq!(answered.len(), agents.len());
+    rooms::delete_room(&id).unwrap();
+}
+
+/// An agent that cannot read messages mid-turn: its work is not cut off, unless the user says so.
+#[test]
+#[ignore]
+fn live_waiting_message_can_be_sent_now() {
+    let id_of = orca_rpc::new_operation_id;
+    let ping = "Run the shell command `ping -n 40 127.0.0.1` in the foreground and wait for it to end. Then reply with only: finished";
+    let chat = sessions::launch_orca_session("opencode2", Some(&workspace()), ping, None, None, &id_of()).unwrap();
+    let id = text(&chat, "id");
+    std::thread::sleep(Duration::from_secs(12));
+    sessions::send_orca_message(&id, "What is 6 times 7? Say only the number.", None, None, None, &id_of()).unwrap();
+    std::thread::sleep(Duration::from_secs(4));
+    let sid = id.trim_start_matches("orca:");
+    let d = sessions::build_orca_detail(sid).unwrap();
+    println!("  working {} waiting {}", d["working"], d["queuedMessages"]);
+    assert_eq!(d["working"], json!(true));
+    let waiting = text(&d["queuedMessages"][0], "id");
+    let start = Instant::now();
+    orca_rpc::send_queued_now(sid, &waiting).unwrap();
+    let d = wait_chat(&id, 60);
+    println!("  answered in {:.1}s: {} state {}", start.elapsed().as_secs_f32(), last_reply(&d), d["state"]);
+    assert!(last_reply(&d).contains("42") && start.elapsed() < Duration::from_secs(20));
+}
+
+#[test]
+#[ignore]
+fn live_question_is_answered_once() {
+    for mode in ["team", "equal"] {
+        let made = rooms::create_room(
+            vec![spec("codex", "lead"), spec("antigravity", "advisor")],
+            Some(workspace()),
+            "إيه عاصمة فرنسا؟ رد بكلمة واحدة.".into(),
+            Some(mode.into()),
+            Some(true),
+        )
+        .unwrap();
+        let d = run_room(&text(&made, "id"), 150);
+        println!("  {mode}: {}", d["workflow"]["stage"]);
+        assert_eq!(d["workflow"]["stage"], json!("answered"));
+        let replies = d["items"].as_array().unwrap().iter().filter(|i| i["role"] == json!("assistant")).count();
+        assert_eq!(replies, 2);
+        assert!(!d["items"].to_string().contains("NEXT:"));
+        rooms::delete_room(&text(&made, "id")).unwrap();
+    }
+}
+
+#[test]
+#[ignore]
+fn live_equal_room() {
+    let ws = workspace();
+    let _ = std::process::Command::new("git").args(["-C", &ws, "init", "-q"]).status();
+    let made = rooms::create_room(
+        vec![spec("codex", "lead"), spec("claude", "advisor"), spec("antigravity", "advisor")],
+        Some(ws.clone()),
+        "Create equal.txt containing exactly the word done. Keep every reply under 40 words.".into(),
+        Some("equal".into()),
+        Some(true),
+    )
+    .unwrap();
+    let d = run_room(&text(&made, "id"), 480);
+    println!("  final stage {}", d["workflow"]["stage"]);
+    assert_eq!(d["workflow"]["stage"], json!("done"));
+    assert_eq!(std::fs::read_to_string(format!("{ws}/equal.txt")).unwrap().trim(), "done");
+    rooms::delete_room(&text(&made, "id")).unwrap();
 }
 
 /// Closes Orca in the middle of a turn. Start it again by hand (or with the app) while this runs.
@@ -294,7 +403,6 @@ fn ui_command(cmd: &str, a: &Value) -> Result<Value, String> {
             "send_room_message" => crate::send_room_message(s("roomId"), s("text"), None).await,
             "cancel_chat" => crate::cancel_chat(s("id")).await,
             "cancel_queued_message" => crate::cancel_queued_message(s("id"), s("msgId")).await,
-            "cancel_queued_room_message" => crate::cancel_queued_room_message(s("roomId"), s("msgId")).await,
             "room_discuss_round" => crate::room_discuss_round(s("roomId")).await,
             "room_execute_lead" => crate::room_execute_lead(s("roomId")).await,
             "room_review" => crate::room_review(s("roomId")).await,

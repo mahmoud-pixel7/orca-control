@@ -279,6 +279,15 @@ fn model_matches_bucket(model: &str, bucket_name: &str) -> bool {
     false
 }
 
+/// Percent used and reset time of one limit. A limit whose reset time has passed is fresh again,
+/// even when the saved reading still says it was full.
+fn window_use(w: &Value, now: i64) -> (f64, Option<i64>) {
+    match w.get("resetsAt").and_then(|v| v.as_i64()) {
+        Some(t) if t <= now => (0.0, None),
+        resets => (w.get("usedPercent").and_then(|v| v.as_f64()).unwrap_or(0.0), resets),
+    }
+}
+
 pub fn inspect_provider_telemetry(
     agent_id: &str,
     model: Option<&str>,
@@ -321,9 +330,7 @@ pub fn inspect_provider_telemetry(
             let bname = b.get("name").and_then(|v| v.as_str()).unwrap_or("");
             if model_matches_bucket(m, bname) {
                 if let Some(w) = b.get("window") {
-                    let used = w.get("usedPercent").and_then(|v| v.as_f64()).unwrap_or(0.0);
-                    let resets = w.get("resetsAt").and_then(|v| v.as_i64()).filter(|&t| t > now);
-                    windows.push((used, resets));
+                    windows.push(window_use(w, now));
                     matched_bucket = true;
                 }
             }
@@ -334,9 +341,7 @@ pub fn inspect_provider_telemetry(
         for key in ["session", "weekly"] {
             if let Some(w) = p.get(key) {
                 if !w.is_null() {
-                    let used = w.get("usedPercent").and_then(|v| v.as_f64()).unwrap_or(0.0);
-                    let resets = w.get("resetsAt").and_then(|v| v.as_i64()).filter(|&t| t > now);
-                    windows.push((used, resets));
+                    windows.push(window_use(w, now));
                 }
             }
         }
@@ -344,12 +349,7 @@ pub fn inspect_provider_telemetry(
             if let Some(buckets) = p.get("buckets").and_then(|v| v.as_array()) {
                 for b in buckets {
                     if let Some(w) = b.get("window") {
-                        let used = w.get("usedPercent").and_then(|v| v.as_f64()).unwrap_or(0.0);
-                        let resets = w
-                            .get("resetsAt")
-                            .and_then(|v| v.as_i64())
-                            .filter(|&t| t > now);
-                        windows.push((used, resets));
+                        windows.push(window_use(w, now));
                     }
                 }
             }
@@ -1015,6 +1015,16 @@ mod tests {
             Some(15 * 60 * 1000)
         );
         assert_eq!(parse_retry_delay_ms("No duration here"), None);
+    }
+
+    #[test]
+    fn a_full_limit_whose_reset_has_passed_is_not_exhausted() {
+        let limits = |resets: i64| {
+            json!({ "providers": [{ "id": "claude", "available": true, "stale": true, "session": null,
+                "weekly": { "usedPercent": 100.0, "resetsAt": resets } }] })
+        };
+        assert!(inspect_provider_telemetry("claude", None, &limits(now_ms() + 60_000)).exhausted);
+        assert!(!inspect_provider_telemetry("claude", None, &limits(now_ms() - 60_000)).exhausted);
     }
 
     #[test]

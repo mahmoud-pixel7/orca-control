@@ -259,6 +259,10 @@ pub fn report_for_message(page: &Value, message_id: &str) -> TurnReport {
     let Some((turn, turn_id)) = own else {
         return submission_report(page, sent_as);
     };
+    // Cut off by a newer message on purpose: the work goes on in the turn that answers that one
+    if turn.get("steered").and_then(|v| v.as_bool()) == Some(true) && str_at(turn, &["outcome"]) == Some("cancellation") {
+        return latest_report(page);
+    }
     let mut report = settle(page, turn, turn_id.map(str::to_string));
     // An agent can finish its reply, then keep going when its background task returns
     if working && report.phase.is_settled() {
@@ -272,6 +276,26 @@ pub fn report_for_message(page: &Value, message_id: &str) -> TurnReport {
         }
     }
     report
+}
+
+/// Whether a message that joined a running turn is still waiting for its answer. Agents that take
+/// messages mid-turn answer it inside that turn; the others get it right after.
+pub fn still_to_answer(page: &Value, message_id: &str, recent: bool) -> bool {
+    if page.get("working").and_then(|v| v.as_bool()).unwrap_or(false) {
+        return true;
+    }
+    let rows = |key: &str| page.get(key).and_then(|v| v.as_array()).map(|v| v.as_slice()).unwrap_or(&[]);
+    let queued = rows("queuedMessages")
+        .iter()
+        .any(|q| str_at(q, &["messageId"]) == Some(message_id) && str_at(q, &["state"]) != Some("returned"));
+    let submission = rows("submissions").iter().rev().find(|s| {
+        str_at(s, &["clientMessageId"]) == Some(message_id) || str_at(s, &["queuedMessageId"]) == Some(message_id)
+    });
+    match submission.and_then(|s| str_at(s, &["dispatchState"])) {
+        Some("accepted" | "rejected") => false,
+        // Not handed over yet. An idle chat that stays like this has lost it
+        _ => queued || recent,
+    }
 }
 
 /// Exact usage-limit stop of the newest turn: `(turn item ID, reset time)`, needed to call off
@@ -389,6 +413,34 @@ pub mod tests {
         assert!(r.error.unwrap().contains("didn't start"));
         assert!(r.limit.is_none());
         assert_eq!(latest_report(&p).phase, TurnPhase::Failed);
+    }
+
+    #[test]
+    fn a_joined_message_keeps_the_turn_open_until_it_is_answered() {
+        let mut p = page("running", None, vec![]);
+        assert!(still_to_answer(&p, "m2", false), "the turn it joined is still going");
+        p["working"] = json!(false);
+        assert!(still_to_answer(&p, "m2", true), "just sent, not on the page yet");
+        assert!(!still_to_answer(&p, "m2", false), "lost: must not hold the room forever");
+        p["queuedMessages"] = json!([{ "messageId": "m2", "state": "waiting" }]);
+        assert!(still_to_answer(&p, "m2", false));
+        p["queuedMessages"] = json!([]);
+        p["submissions"].as_array_mut().unwrap().push(json!({ "clientMessageId": "m2", "dispatchState": "accepted" }));
+        assert!(!still_to_answer(&p, "m2", true));
+    }
+
+    #[test]
+    fn a_turn_replaced_by_a_newer_message_is_not_a_stop() {
+        let mut p = page("completed", Some("success"), vec![]);
+        p["latestTurn"]["turn"]["userItemId"] = json!("orca:m2");
+        p["items"].as_array_mut().unwrap().push(json!({
+            "itemId": "turn-0", "observedAt": 100,
+            "body": { "kind": "turn", "turnId": "t0", "state": "interrupted", "outcome": "cancellation",
+                "steered": true, "userItemId": "orca:m1" }
+        }));
+        assert_eq!(report_for_message(&p, "m1").phase, TurnPhase::Done);
+        p["items"][1]["body"]["steered"] = json!(false);
+        assert_eq!(report_for_message(&p, "m1").phase, TurnPhase::Cancelled);
     }
 
     #[test]

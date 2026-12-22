@@ -1,21 +1,18 @@
-//! Persistent Multi-Agent Rooms with Synchronized Group-Chat Roundtable, Safe Lead Execution,
-//! Parallel Review, Live In-Place Message Streaming, and Turn Queueing.
+//! Rooms: several agents in one conversation, kept on disk.
 //!
-//! - **Team mode (`mode == "team"`)**:
-//!   - Every discussion round broadcasts in parallel to ALL active participants with full shared
-//!     context from previous rounds (strictly read-only — no file edits during discussion).
-//!   - Nobody starts a new round until EVERY active participant finishes their full reply.
-//!   - After a discussion round finishes:
-//!     - Interactive (default, `auto_execute == false`): pauses cleanly for the user to reply,
-//!       trigger another synchronized discussion round (`discuss_round`), or start execution
-//!       (`execute_lead`).
-//!     - Auto-execute (`auto_execute == true`): automatically hands off to the Lead to implement
-//!       alone, then runs ALL active advisors in parallel as read-only reviewers, looping back to
-//!       the Lead for fixes up to `max_fix_rounds` (2) if concrete issues are found.
-//! - **Direct mode (`mode == "parallel"`)**: Sends directly to whichever participants are toggled
-//!   active, sharing full completed peer replies across turns.
+//! - **Team (`team`)**: everyone answers in parallel (read-only). When the message needs work done, the
+//!   Lead does it alone and the others review it blind, with up to two rounds of fixes. A message that
+//!   only needed an answer stops there, so nobody answers twice.
+//! - **Equals (`equal`)**: the same, without a Lead. Everyone writes a plan without seeing the others',
+//!   then scores the other plans without names on them. The best-scored author alone edits files this
+//!   time; the next task is decided from scratch.
+//! - **Direct (`parallel`)**: the message goes to whoever it is addressed to, and each answers alone.
+//!
+//! In every mode one member at most may edit files. A message sent while members are working reaches
+//! them at once: it joins the turn they are in instead of waiting for the room.
 
 use crate::auto_continue;
+use crate::guard;
 use crate::limits::{agent_display_name, agent_monogram, build_dynamic_limits};
 use crate::orca_control::{get_accounts, get_installed_agents};
 use crate::orca_rpc::{self, clip_middle, now_ms, truncate_clean};
@@ -82,6 +79,25 @@ pub struct RoomParticipant {
     pub turn_started_at: i64,
     #[serde(default)]
     pub limit_resets_at: Option<i64>,
+    /// Messages that joined the turn it is in. The turn is over once these are answered too
+    #[serde(default)]
+    pub asides: Vec<Aside>,
+    /// Its current turn may change files
+    #[serde(default)]
+    pub may_edit: bool,
+    /// How many pieces of work it has done in this room; settles a tie between equals
+    #[serde(default)]
+    pub works_done: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Aside {
+    pub id: String,
+    pub text: String,
+    pub at: i64,
+    #[serde(default)]
+    pub sent: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -116,13 +132,23 @@ impl RoomParticipant {
             turn_state: TurnState::Idle,
             turn_started_at: 0,
             limit_resets_at: None,
+            asides: Vec::new(),
+            may_edit: false,
+            works_done: 0,
         }
+    }
+
+    /// Out of quota, as far as is known
+    fn is_limited(&self, now: i64) -> bool {
+        self.turn_state == TurnState::Limit && self.limit_resets_at.map_or(true, |t| now < t)
     }
 
     fn settle(&mut self, state: TurnState, error: Option<String>) {
         self.turn_state = state;
         self.working = false;
         self.pending_message_id = None;
+        self.asides.clear();
+        self.may_edit = false;
         self.last_error = error;
         if matches!(state, TurnState::Failed | TurnState::Limit) {
             self.last_seen_room_msg_idx = self.seen_before_turn;
@@ -158,6 +184,9 @@ pub struct RoomMessage {
     /// repeated or overwritten however long the chat grows.
     #[serde(default)]
     pub source_item: Option<String>,
+    /// Members this message reached in the middle of their turn, so it is not repeated to them later
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub told: Vec<String>,
     pub text: String,
     pub at: i64,
 }
@@ -172,6 +201,7 @@ impl RoomMessage {
             effort: None,
             stage: None,
             source_item: None,
+            told: Vec::new(),
             text: text.to_string(),
             at: now_ms(),
         }
@@ -184,21 +214,10 @@ impl RoomMessage {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct QueuedRoomMessage {
-    pub id: String,
-    pub text: String,
-    /// Members the message was addressed to (`@name`); everyone when empty
-    #[serde(default)]
-    pub targets: Vec<String>,
-    pub at: i64,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub struct TeamWorkflow {
     pub run_id: String,
     pub user_task: String,
-    /// "discussing" | "awaiting_user" | "executing" | "reviewing" | "fixing" | "waiting_reset"
+    /// "discussing" | "voting" | "answered" | "awaiting_user" | "executing" | "reviewing" | "fixing" | "waiting_reset"
     /// | "done" | "cancelled" | "failed" | "interrupted" | "unreviewed" | "unresolved"
     pub stage: String,
     #[serde(default)]
@@ -228,8 +247,18 @@ pub struct TeamWorkflow {
     pub fix_round: u32,
     #[serde(default = "default_max_fix")]
     pub max_fix_rounds: u32,
+    /// The user already asked for the work itself, so a vote is followed by it at once
     #[serde(default)]
     pub auto_execute: bool,
+    /// Between equals: the plans being scored, in the order of their letters (A, B, ...)
+    #[serde(default)]
+    pub plans: Vec<(String, String)>,
+    /// Between equals: members from the best-scored plan down. The first does the work
+    #[serde(default)]
+    pub ranking: Vec<String>,
+    /// Between equals: what the others said about the plans
+    #[serde(default)]
+    pub plan_notes: Vec<String>,
     #[serde(default)]
     pub execution_summary: String,
     #[serde(default)]
@@ -254,8 +283,18 @@ impl TeamWorkflow {
     pub fn is_running(&self) -> bool {
         matches!(
             self.stage.as_str(),
-            "discussing" | "executing" | "reviewing" | "fixing"
+            "discussing" | "voting" | "executing" | "reviewing" | "fixing"
         )
+    }
+
+    /// A round in which nobody may change files
+    pub fn is_read_only(&self) -> bool {
+        matches!(self.stage.as_str(), "discussing" | "voting" | "reviewing")
+    }
+
+    /// The one member doing the work right now
+    pub fn editor(&self) -> Option<&str> {
+        matches!(self.stage.as_str(), "executing" | "fixing").then_some(self.lead_agent.as_str())
     }
 
     pub fn is_waiting_reset(&self) -> bool {
@@ -289,7 +328,7 @@ pub struct Room {
     pub title: String,
     pub workspace: String,
     pub workspace_path: String,
-    /// "team" | "parallel"
+    /// "team" | "equal" | "parallel"
     #[serde(default = "default_room_mode")]
     pub mode: String,
     /// When true in Team mode, automatically executes & reviews after the discussion round.
@@ -309,9 +348,21 @@ pub struct Room {
     pub participants: Vec<RoomParticipant>,
     pub messages: Vec<RoomMessage>,
     #[serde(default)]
-    pub queued_messages: Vec<QueuedRoomMessage>,
-    #[serde(default)]
     pub workflow: Option<TeamWorkflow>,
+}
+
+impl Room {
+    fn is_equal(&self) -> bool {
+        self.mode == "equal"
+    }
+}
+
+fn known_mode(raw: &str) -> &'static str {
+    match raw.trim() {
+        "team" => "team",
+        "equal" => "equal",
+        _ => "parallel",
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -537,17 +588,12 @@ pub fn create_room(
     let ws_label = paths::path_label(&ws_full);
     crate::prefs::remember_workspace(&ws_full);
 
-    let room_mode = match mode.as_deref().map(|s| s.trim()) {
-        Some("parallel") => "parallel".to_string(),
-        Some("team") => "team".to_string(),
-        _ => {
-            if participants.len() >= 2 {
-                "team".to_string()
-            } else {
-                "parallel".to_string()
-            }
-        }
-    };
+    let room_mode = match mode.as_deref() {
+        Some(m) => known_mode(m),
+        None if participants.len() >= 2 => "team",
+        None => "parallel",
+    }
+    .to_string();
 
     let now = now_ms();
     let room_id = format!("room:{}", Uuid::new_v4());
@@ -578,19 +624,18 @@ pub fn create_room(
         updated_at: now,
         participants: room_parts,
         messages: Vec::new(),
-        queued_messages: Vec::new(),
         workflow: None,
     };
 
     let targets = mentioned_agents(&prompt_clean, &room.participants);
     let sends = open_user_turn(&mut room, &prompt_clean, &targets);
+    let (ws, read_only) = (room.workspace_path.clone(), opens_read_only_round(&room));
     {
         let mut guard = store().lock();
         guard.insert(0, room);
         persist(&guard);
     }
-    send_all(&room_id, sends);
-
+    send_round(&room_id, &ws, read_only, sends);
 
     Ok(json!({ "ok": true, "id": room_id }))
 }
@@ -627,15 +672,41 @@ fn room_is_busy(room: &Room) -> bool {
     room.workflow.as_ref().map_or(false, |w| w.is_busy()) || room.participants.iter().any(|p| p.working)
 }
 
+/// Names a member also answers to after an `@`.
+fn arabic_names(agent: &str) -> &'static [&'static str] {
+    match agent {
+        "claude" => &["كلود"],
+        "codex" => &["كودكس", "كوديكس"],
+        "antigravity" => &["انتيجرافيتي", "أنتيجرافيتي"],
+        "gemini" => &["جيميناي", "جيمني"],
+        "hermes" => &["هيرمس", "هيرميس"],
+        _ => &[],
+    }
+}
+
+/// `@all` in the text: the message is for everyone, whoever else it names.
+fn mentions_everyone(text: &str) -> bool {
+    text.to_lowercase().split_whitespace().any(|word| {
+        word.split_once('@').map_or(false, |(before, name)| {
+            let name = name.trim_end_matches(|c: char| !c.is_alphanumeric());
+            !before.ends_with(|c: char| c.is_alphanumeric()) && matches!(name, "all" | "everyone" | "الكل" | "الجميع")
+        })
+    })
+}
+
 /// Members named with `@` in the text. The longest name wins, so `@opencode2` is never read as
-/// `@opencode`, and a name must end where the word ends.
+/// `@opencode`, and a name must end where the word ends. Nobody in particular when it says `@all`.
 fn mentioned_agents(text: &str, participants: &[RoomParticipant]) -> Vec<String> {
+    if mentions_everyone(text) {
+        return Vec::new();
+    }
     let low = text.to_lowercase();
     let mut tags: Vec<(String, &str)> = participants
         .iter()
         .flat_map(|p| {
-            [p.agent.to_lowercase(), agent_display_name(&p.agent).to_lowercase()]
-                .map(|name| (format!("@{name}"), p.agent.as_str()))
+            let names = [p.agent.to_lowercase(), agent_display_name(&p.agent).to_lowercase()];
+            let arabic = arabic_names(&p.agent).iter().map(|n| n.to_string());
+            names.into_iter().chain(arabic).map(|name| (format!("@{name}"), p.agent.as_str())).collect::<Vec<_>>()
         })
         .collect();
     tags.sort_by_key(|(tag, _)| std::cmp::Reverse(tag.len()));
@@ -664,16 +735,25 @@ fn act<F>(room_id: &str, change: F) -> Result<(), String>
 where
     F: FnOnce(&mut Room) -> Result<Vec<Outgoing>, String>,
 {
-    let sends = {
+    let (sends, ws, read_only) = {
         let mut guard = store().lock();
-        let sends = change(find_room(&mut guard, room_id)?)?;
+        let room = find_room(&mut guard, room_id)?;
+        let sends = change(room)?;
+        let round = (sends, room.workspace_path.clone(), opens_read_only_round(room));
         persist(&guard);
-        sends
+        round
     };
-    send_all(room_id, sends);
+    send_round(room_id, &ws, read_only, sends);
     Ok(())
 }
 
+fn opens_read_only_round(room: &Room) -> bool {
+    room.workflow.as_ref().map_or(false, |w| w.is_read_only())
+        && !room.participants.iter().any(|p| p.working && p.may_edit)
+}
+
+/// Sends the user's message to the members it is addressed to, or to everyone. It never waits for the
+/// room: members at work get it inside their current turn.
 pub fn send_room_message(
     room_id: &str,
     text: String,
@@ -683,46 +763,27 @@ pub fn send_room_message(
     if text_clean.is_empty() {
         return Err("EMPTY_PROMPT".to_string());
     }
-    let mut queued = false;
     act(room_id, |room| {
         let mut targets = target_agents
             .filter(|v| !v.is_empty())
             .unwrap_or_else(|| mentioned_agents(&text_clean, &room.participants));
         targets.retain(|a| room.participants.iter().any(|p| &p.agent == a));
-
-        // A running team round is never broken into; the message waits its turn
-        if room_is_busy(room) {
-            queued = true;
-            room.queued_messages.push(QueuedRoomMessage {
-                id: Uuid::new_v4().to_string(),
-                text: text_clean,
-                targets,
-                at: now_ms(),
-            });
-            return Ok(Vec::new());
-        }
         Ok(open_user_turn(room, &text_clean, &targets))
     })?;
-    Ok(json!({ "ok": true, "id": room_id, "queued": queued }))
+    flush_asides(room_id);
+    Ok(json!({ "ok": true, "id": room_id }))
 }
 
 /// Adds a user message to the transcript and opens the turn(s) that answer it.
 fn open_user_turn(room: &mut Room, text: &str, targets: &[String]) -> Vec<Outgoing> {
     room.messages.push(RoomMessage::user(text));
     room.updated_at = now_ms();
-    if room.mode == "team" && targets.is_empty() {
+    // A new round would pull members out of the work they are in the middle of
+    if room.mode != "parallel" && targets.is_empty() && !room_is_busy(room) {
         open_discussion(room, text, false)
     } else {
         open_direct_turn(room, text, targets)
     }
-}
-
-pub fn cancel_queued_message(room_id: &str, msg_id: &str) -> Result<Value, String> {
-    let mut guard = store().lock();
-    let room = find_room(&mut guard, room_id)?;
-    room.queued_messages.retain(|q| q.id != msg_id);
-    persist(&guard);
-    Ok(json!({ "ok": true }))
 }
 
 /// What the user asked for since the last finished piece of work. The latest message alone is often
@@ -763,9 +824,23 @@ pub fn trigger_discuss_round(room_id: &str) -> Result<Value, String> {
     act_when_idle(room_id, |room| Ok(open_discussion(room, "", true)))
 }
 
-/// Starts (or picks up again) execution by the Lead alone, followed by the reviews.
+/// Starts (or picks up again) the work by one member alone, followed by the reviews.
 pub fn trigger_execute_lead(room_id: &str) -> Result<Value, String> {
-    act_when_idle(room_id, |room| Ok(open_execution(room)))
+    act_when_idle(room_id, |room| {
+        let undecided = room.workflow.as_ref().map_or(false, |w| {
+            w.ranking.is_empty() && !matches!(w.resume_stage.as_deref(), Some("executing" | "fixing"))
+        });
+        if !(room.is_equal() && undecided) {
+            return Ok(open_execution(room));
+        }
+        // Equals have not chosen who does it yet: score the plans first, then start at once
+        let Some(mut w) = room.workflow.take() else {
+            return Ok(open_execution(room));
+        };
+        w.auto_execute = true;
+        let everyone: Vec<String> = room.participants.iter().filter(|p| p.active).map(|p| p.agent.clone()).collect();
+        Ok(open_voting(room, w, &everyone))
+    })
 }
 
 /// Runs the review cycle again on the Lead's latest work.
@@ -773,6 +848,7 @@ pub fn trigger_review(room_id: &str) -> Result<Value, String> {
     act_when_idle(room_id, |room| {
         unmute_recovered(room);
         let mut w = room.workflow.clone().ok_or("NOTHING_TO_REVIEW")?;
+        w.plans.clear();
         w.run_id = Uuid::new_v4().to_string();
         w.resume_stage = None;
         w.fix_round = 0;
@@ -803,20 +879,32 @@ fn roster_summary(participants: &[RoomParticipant]) -> String {
 
 /// Everything said in the room since this member last heard from it: the user's messages and the
 /// other members' replies. `current` is the message being delivered now, which is not repeated.
+/// Between equals nobody is named, so a point is weighed for what it says.
 fn unseen_context(room: &Room, p: &RoomParticipant, current: &str) -> String {
     let mut blocks = Vec::new();
     let mut used = 0;
     let last_user = room.messages.iter().rposition(|m| m.role == "user");
     for (idx, m) in room.messages.iter().enumerate().skip(p.last_seen_room_msg_idx).rev() {
         let speaker = match (m.role.as_str(), m.agent.as_deref()) {
+            ("assistant", _) if m.stage.as_deref() == Some("voting") => continue,
+            ("assistant", Some(a)) if a != p.agent && room.is_equal() => "A teammate".to_string(),
             ("assistant", Some(a)) if a != p.agent => agent_display_name(a),
-            ("user", _) if !(Some(idx) == last_user && m.text == current) => "User".to_string(),
+            ("user", _) if m.told.contains(&p.agent) => continue,
+            ("user", _) if !(Some(idx) == last_user && m.text == current) => {
+                let to = if mentions_everyone(&m.text) { Vec::new() } else { mentioned_agents(&m.text, &room.participants) };
+                if to.is_empty() || to.contains(&p.agent) {
+                    "User".to_string()
+                } else {
+                    "User, to another member only: for your information, do not answer it".to_string()
+                }
+            }
             _ => continue,
         };
-        if m.text.trim().is_empty() {
+        let said = without_markers(&m.text);
+        if said.is_empty() {
             continue;
         }
-        let block = format!("[{speaker}]:\n{}", clip_middle(&m.text, PEER_REPLY_CHARS));
+        let block = format!("[{speaker}]:\n{}", clip_middle(&said, PEER_REPLY_CHARS));
         used += block.chars().count();
         if used > PEER_CONTEXT_CHARS && !blocks.is_empty() {
             blocks.push("[… earlier messages omitted …]".to_string());
@@ -828,45 +916,113 @@ fn unseen_context(room: &Room, p: &RoomParticipant, current: &str) -> String {
     blocks.join("\n\n")
 }
 
-fn build_roundtable_prompt(room: &Room, p: &RoomParticipant, user_text: &str, peer_reply_round: bool) -> String {
-    let roster = roster_summary(&room.participants);
-    let my_name = agent_display_name(&p.agent);
-    let my_role = if p.role == "lead" {
-        "Lead (sole editor once the team moves to execution)"
-    } else {
-        "Advisor & Reviewer (strictly read-only)"
-    };
-    let context = unseen_context(room, p, user_text);
+const NEXT_MARKER: &str = "\
+End your reply on its own final line, in English, with exactly one of these:\n\
+NEXT: NONE   (your reply already answers the user: a question, an opinion, a choice, a chat)\n\
+NEXT: WORK   (the user asked for something to be made or changed, and it still has to be done)\n\
+This line is hidden from the user. Do not mention it.";
 
-    let mut out = format!(
-        "[Team Room — Synchronized Discussion (READ-ONLY — DO NOT EDIT ANY FILES)]\n\
-Room members: {roster}\n\
-Your identity: {my_name} — {my_role}\n\
+fn build_roundtable_prompt(room: &Room, p: &RoomParticipant, user_text: &str, peer_reply_round: bool) -> String {
+    let context = unseen_context(room, p, user_text);
+    let mut out = if room.is_equal() {
+        let count = room.participants.iter().filter(|p| p.active).count();
+        format!(
+            "[Room of {count} equal members — READ-ONLY round, DO NOT EDIT ANY FILES]\n\
+There is no lead and nobody gives orders. All members are answering this message right now without seeing each other's answers.\n\
+If the user asks a question, just answer it. If the user asks for work, write your own best plan for it: the approach, the files it touches, the risks and how to verify it. Judge it for yourself; do not guess what the others will say.\n\
+Plans are later scored without names, so do not say who you are or who should do the work.\n\
+Do NOT modify, create, or delete any files. Look at no more than the message needs.\n"
+        )
+    } else {
+        let my_role = if p.role == "lead" {
+            "Lead (sole editor once the team moves to execution)"
+        } else {
+            "Advisor & Reviewer (strictly read-only)"
+        };
+        format!(
+            "[Team Room — Synchronized Discussion (READ-ONLY — DO NOT EDIT ANY FILES)]\n\
+Room members: {}\n\
+Your identity: {} — {my_role}\n\
 All members are replying to this round in parallel, and nobody starts the next round until everyone finishes.\n\
-Do NOT modify, create, or delete any project files during discussion rounds.\n"
-    );
+If the user asks a question, just answer it. Look at no more than the message needs.\n\
+Say what you really think: agree or disagree on the merits, whoever said it.\n\
+Do NOT modify, create, or delete any project files during discussion rounds.\n",
+            roster_summary(&room.participants),
+            agent_display_name(&p.agent),
+        )
+    };
     if !context.is_empty() {
         out.push_str(&format!("\n[Earlier in this room]\n{context}\n"));
     }
     if peer_reply_round {
-        out.push_str("\n[Instruction]\nRespond directly to your teammates' points above, answer any user message above you have not answered yet, resolve disagreements or refine the plan, and keep your reply concise and concrete.");
+        out.push_str("\n[Instruction]\nRespond directly to your teammates' points above, answer any user message above you have not answered yet, resolve disagreements or refine the plan, and keep your reply concise and concrete.\n");
     } else {
-        out.push_str(&format!("\n[User message]\n{user_text}"));
+        out.push_str(&format!("\n[User message]\n{user_text}\n"));
     }
+    out.push_str(&format!("\n[Last line]\n{NEXT_MARKER}"));
     out
 }
 
-fn build_execute_prompt(room: &Room, lead: &RoomParticipant, task: &str) -> String {
+const RESULT_MARKER: &str = "\
+If it turned out that nothing had to be made or changed, end your reply on its own final line with: RESULT: NO_CHANGES";
+
+fn plan_letter(i: usize) -> char {
+    (b'A' + (i % 26) as u8) as char
+}
+
+/// The other members' plans, without names. Each member reads them starting from a different one, so
+/// coming first helps nobody.
+fn build_vote_prompt(w: &TeamWorkflow, voter: &str, turn: usize) -> String {
+    let mut others: Vec<(char, &str)> = w
+        .plans
+        .iter()
+        .enumerate()
+        .filter(|(_, (author, _))| author != voter)
+        .map(|(i, (_, plan))| (plan_letter(i), plan.as_str()))
+        .collect();
+    let by = turn % others.len().max(1);
+    others.rotate_left(by);
+    let listed = others
+        .iter()
+        .map(|(letter, plan)| format!("=== Plan {letter} ===\n{}", clip_middle(plan, PEER_REPLY_CHARS)))
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    let example = others.iter().map(|(letter, _)| format!("{letter}=<0-10>")).collect::<Vec<_>>().join(", ");
+    format!(
+        "[Room of equal members — Scoring the plans (READ-ONLY — DO NOT EDIT ANY FILES)]\n\
+These are the other members' plans for the user's task. The authors are hidden on purpose: do not guess who they are.\n\
+Score each plan from 0 to 10 only on whether it would do what the user asked, correctly and safely, with the least unneeded change. Length and confident wording earn nothing. If a plan is wrong, say so.\n\
+The best-scored plan is carried out by its author, who will read your notes. So write, in a few short lines, what is wrong or missing in the plans and any better idea from your own plan worth taking.\n\
+End your reply on its own final line, in English, exactly like this:\n\
+SCORES: {example}\n\n\
+[Task]\n{}\n\n{listed}",
+        w.user_task
+    )
+}
+
+fn build_execute_prompt(room: &Room, lead: &RoomParticipant, w: Option<&TeamWorkflow>, task: &str) -> String {
     let context = unseen_context(room, lead, task);
-    let mut out = String::from(
-        "[Team Room — Execution Stage (Lead Only)]\n\
+    let mut out = if room.is_equal() {
+        String::from(
+            "[Room of equal members — You do the work this time]\n\
+Your plan got the best score, so until you finish you are the ONLY member editing files. It gives you no authority over the others, and their notes are not orders: take what is right, leave what is not, and say briefly why you left it.\n\
+Carry out the task completely, verify your work, and summarize clearly what you changed and verified.\n",
+        )
+    } else {
+        String::from(
+            "[Team Room — Execution Stage (Lead Only)]\n\
 You are the Lead Engineer and the ONLY member editing files in this workspace.\n\
 Review the team discussion below, make the final decision, implement the complete solution cleanly, verify your work, and summarize clearly what you changed and verified.\n",
-    );
+        )
+    };
+    let notes = w.map(|w| w.plan_notes.join("\n\n")).unwrap_or_default();
+    if !notes.is_empty() {
+        out.push_str(&format!("\n[Notes on the plans]\n{notes}\n"));
+    }
     if !context.is_empty() {
         out.push_str(&format!("\n[Team Discussion & Feedback]\n{context}\n"));
     }
-    out.push_str(&format!("\n[Task]\n{task}"));
+    out.push_str(&format!("\n[Task]\n{task}\n\n[Last line]\n{RESULT_MARKER}"));
     out
 }
 
@@ -884,7 +1040,7 @@ fn build_review_prompt(task: &str, lead_name: &str, summary: &str, round: u32) -
     format!(
         "[Team Room — {round_tag} (STRICTLY READ-ONLY — DO NOT EDIT ANY FILES)]\n\
 You are performing a completely independent, blind review of {lead_name}'s work. You have not seen any other reviewer's findings, and they will not see yours.\n\
-1. Inspect the actual workspace changes and run your own targeted verification (build, tests, browser or emulator check as appropriate) without modifying any project files.\n\
+1. Inspect the actual workspace changes and run your own targeted verification (build, tests, browser or emulator check as appropriate) without modifying any project files. Stay inside the workspace and keep the check in proportion to the change.\n\
 2. Check for real bugs, regressions, edge cases, or missed requirements.\n\
 3. End your reply on its own final line with EXACTLY one verdict, in English:\n\
 VERDICT: APPROVED\n\
@@ -895,28 +1051,32 @@ VERDICT: CHANGES_NEEDED\n\n\
     )
 }
 
-fn feedback_block(review_notes: &[(String, String)]) -> String {
+fn feedback_block(review_notes: &[(String, String)], named: bool) -> String {
     review_notes
         .iter()
-        .map(|(a, txt)| format!("[{}]:\n{}", agent_display_name(a), clip_middle(txt, PEER_REPLY_CHARS)))
+        .enumerate()
+        .map(|(i, (a, txt))| {
+            let who = if named { agent_display_name(a) } else { format!("Reviewer {}", i + 1) };
+            format!("[{who}]:\n{}", clip_middle(txt, PEER_REPLY_CHARS))
+        })
         .collect::<Vec<_>>()
         .join("\n\n")
 }
 
-fn build_fix_prompt(review_notes: &[(String, String)], round: u32, max_rounds: u32) -> String {
+fn build_fix_prompt(review_notes: &[(String, String)], named: bool, round: u32, max_rounds: u32) -> String {
     format!(
         "[Team Room — Fix Review Feedback ({round}/{max_rounds})]\n\
-Fix the concrete issues raised by the reviewers below, verify your changes, and summarize what you fixed.\n\n\
+Fix the concrete issues raised by the reviewers below, say so when a point is wrong instead of following it, verify your changes, and summarize what you fixed.\n\n\
 [Reviewers' Feedback]\n{}",
-        feedback_block(review_notes)
+        feedback_block(review_notes, named)
     )
 }
 
 fn build_handoff_prompt(room: &Room, new_lead: &RoomParticipant, w: &TeamWorkflow) -> String {
-    let previous = agent_display_name(&w.lead_agent);
+    let previous = if room.is_equal() { "the previous member".to_string() } else { agent_display_name(&w.lead_agent) };
     format!(
-        "[Team Room — Leadership Handoff (You are now the Lead)]\n\
-The previous Lead ({previous}) reached its usage limit mid-task. Per the team's Chain of Command, leadership has transferred to you and you are now the ONLY member editing files.\n\
+        "[Team Room — The work moves to you]\n\
+{previous} was doing this task and reached its usage limit half-way. You take over and are now the ONLY member editing files.\n\
 1. Inspect the current workspace files and git status/diff to see exactly what {previous} already completed.\n\
 2. Seamlessly continue from where {previous} stopped without redoing finished work.\n\
 3. Verify your changes and summarize clearly what was completed and verified.\n{}",
@@ -945,7 +1105,7 @@ Inspect the current workspace state (files and changes already made) and seamles
 fn work_so_far(room: &Room, lead: &RoomParticipant, w: &TeamWorkflow) -> String {
     let mut out = String::new();
     if !w.review_notes.is_empty() {
-        out.push_str(&format!("\n[Reviewer Feedback to Address]\n{}\n", feedback_block(&w.review_notes)));
+        out.push_str(&format!("\n[Reviewer Feedback to Address]\n{}\n", feedback_block(&w.review_notes, !room.is_equal())));
     }
     let context = unseen_context(room, lead, &w.user_task);
     if !context.is_empty() {
@@ -957,7 +1117,7 @@ fn work_so_far(room: &Room, lead: &RoomParticipant, w: &TeamWorkflow) -> String 
 
 fn build_continue_prompt(room: &Room, lead: &RoomParticipant, w: &TeamWorkflow) -> String {
     format!(
-        "[Team Room — Continue Execution (Lead Only)]\n\
+        "[Team Room — Continue Execution (sole editor)]\n\
 Your previous turn on this task stopped before it finished. You are still the ONLY member editing files.\n\
 Inspect the current workspace state, keep what is already done, finish the remaining work, verify it, and summarize clearly what you changed and verified.\n{}",
         work_so_far(room, lead, w)
@@ -1004,6 +1164,71 @@ pub fn parse_verdict(text: &str) -> Verdict {
     Verdict::Unclear
 }
 
+/// Upper-case words of a line, without Markdown or punctuation.
+fn plain_words(line: &str) -> String {
+    let up: String = line.to_uppercase().chars().map(|c| if c.is_alphanumeric() { c } else { ' ' }).collect();
+    up.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Whether a reply says that work remains. `None` when it does not say.
+fn wants_work(text: &str) -> Option<bool> {
+    text.lines().rev().find_map(|line| match plain_words(line).as_str() {
+        l if l.starts_with("NEXT WORK") => Some(true),
+        l if l.starts_with("NEXT NONE") => Some(false),
+        _ => None,
+    })
+}
+
+fn changed_nothing(text: &str) -> bool {
+    text.lines().rev().any(|line| plain_words(line).starts_with("RESULT NO CHANGES"))
+}
+
+/// Scores given to the lettered plans: `SCORES: A=8, B=6.5`.
+fn parse_scores(text: &str) -> HashMap<char, f64> {
+    let line = text.lines().rev().find(|l| plain_words(l).starts_with("SCORES"));
+    let Some((_, list)) = line.and_then(|l| l.split_once(':')) else {
+        return HashMap::new();
+    };
+    list.split(|c: char| matches!(c, ',' | ';' | '،' | '|'))
+        .filter_map(|pair| {
+            let (name, value) = pair.split_once(|c: char| matches!(c, '=' | ':'))?;
+            let letter = name.trim().chars().filter(|c| c.is_ascii_alphabetic()).last()?.to_ascii_uppercase();
+            let digits: String = value
+                .trim_start_matches(|c: char| !c.is_ascii_digit())
+                .chars()
+                .take_while(|c| c.is_ascii_digit() || *c == '.')
+                .collect();
+            Some((letter, digits.parse::<f64>().ok()?.clamp(0.0, 10.0)))
+        })
+        .collect()
+}
+
+/// A reply without the lines meant for this app.
+fn without_markers(text: &str) -> String {
+    let mut lines: Vec<&str> = text.trim_end().lines().collect();
+    while let Some(last) = lines.last() {
+        let words = plain_words(last);
+        let bare = last.trim_start_matches(|c: char| !c.is_alphanumeric()).to_uppercase();
+        let ours = bare.starts_with("NEXT:")
+            || bare.starts_with("NEXT：")
+            || ["NEXT WORK", "NEXT NONE", "RESULT NO CHANGES", "VERDICT APPROVED", "VERDICT CHANGES NEEDED"]
+            .iter()
+            .any(|m| words == *m)
+            || (words.starts_with("SCORES") && !parse_scores(last).is_empty());
+        if !ours && !words.is_empty() {
+            break;
+        }
+        lines.pop();
+    }
+    lines.join("\n").trim().to_string()
+}
+
+/// The verdict a review ends with, not one guessed from its wording.
+fn parse_marked_verdict(text: &str) -> Option<Verdict> {
+    let last = text.lines().rev().find(|l| !plain_words(l).is_empty())?;
+    plain_words(last).starts_with("VERDICT").then(|| parse_verdict(last))
+}
+
 fn push_stage_message(room: &mut Room, stage: &str, agent: Option<&str>, text: String) {
     let mut msg = RoomMessage::plain("stage", &text);
     msg.stage = Some(stage.to_string());
@@ -1024,10 +1249,16 @@ struct Outgoing {
     message_id: String,
 }
 
-/// Marks a member as answering `prompt`. Done under the room lock, before anything is sent.
+/// Marks a member as answering `prompt`. Done under the room lock, before anything is sent. For a
+/// member in the middle of a turn, the prompt joins that turn instead (see `flush_asides`).
 fn arm(room: &mut Room, agent: &str, prompt: String) -> Option<Outgoing> {
     let seen = room.messages.len();
     let p = room.participants.iter_mut().find(|p| p.agent == agent)?;
+    if p.working {
+        p.last_seen_room_msg_idx = seen;
+        join_turn(room, agent, prompt);
+        return None;
+    }
     let message_id = orca_rpc::new_operation_id();
     p.pending_message_id = Some(message_id.clone());
     p.turn_state = TurnState::Sending;
@@ -1040,10 +1271,82 @@ fn arm(room: &mut Room, agent: &str, prompt: String) -> Option<Outgoing> {
     Some(Outgoing { agent: agent.to_string(), prompt, message_id })
 }
 
+fn join_turn(room: &mut Room, agent: &str, text: String) {
+    if let Some(p) = room.participants.iter_mut().find(|p| p.agent == agent) {
+        p.asides.push(Aside { id: orca_rpc::new_operation_id(), text, at: now_ms(), sent: false });
+    }
+}
+
 fn send_all(room_id: &str, sends: Vec<Outgoing>) {
     for out in sends {
         let rid = room_id.to_string();
         std::thread::spawn(move || deliver(&rid, out));
+    }
+}
+
+/// Sends what a round starts with. The folder is remembered first when the round may not change it.
+fn send_round(room_id: &str, ws: &str, read_only: bool, sends: Vec<Outgoing>) {
+    if sends.is_empty() {
+        return;
+    }
+    if !read_only {
+        return send_all(room_id, sends);
+    }
+    let (rid, ws) = (room_id.to_string(), ws.to_string());
+    std::thread::spawn(move || {
+        guard::before_round(&rid, &ws);
+        // Stopped while the folder was being read
+        if !store().lock().iter().any(|r| r.id == rid && opens_read_only_round(r)) {
+            guard::forget(&rid);
+        }
+        send_all(&rid, sends);
+    });
+}
+
+/// Hands over the messages that joined running turns. A member whose chat is still being opened gets
+/// them as soon as its first message is through.
+fn flush_asides(room_id: &str) {
+    let ready: Vec<(String, String, Vec<Aside>)> = {
+        let mut guard = store().lock();
+        let Ok(room) = find_room(&mut guard, room_id) else { return };
+        let now = now_ms();
+        let mut ready = Vec::new();
+        for p in room.participants.iter_mut().filter(|p| p.working && p.turn_state == TurnState::Running) {
+            let Some(sid) = p.orca_session_id.clone() else { continue };
+            let mut waiting = Vec::new();
+            for a in p.asides.iter_mut().filter(|a| !a.sent) {
+                a.sent = true;
+                a.at = now;
+                waiting.push(a.clone());
+            }
+            if !waiting.is_empty() {
+                ready.push((sid, p.agent.clone(), waiting));
+            }
+        }
+        if !ready.is_empty() {
+            persist(&guard);
+        }
+        ready
+    };
+    for (sid, agent, waiting) in ready {
+        let rid = room_id.to_string();
+        std::thread::spawn(move || {
+            for a in waiting {
+                let Err(e) = orca_rpc::send_text(&sid, &agent, &a.id, &a.text) else { continue };
+                let mut guard = store().lock();
+                let Ok(room) = find_room(&mut guard, &rid) else { return };
+                let Some(p) = room.participants.iter_mut().find(|p| p.orca_session_id.as_deref() == Some(&sid)) else {
+                    return;
+                };
+                // Stopped in the meantime: nothing to report
+                if !p.asides.iter().any(|x| x.id == a.id) {
+                    continue;
+                }
+                p.asides.retain(|x| x.id != a.id);
+                push_stage_message(room, "agent_failed", Some(&agent), e);
+                persist(&guard);
+            }
+        });
     }
 }
 
@@ -1146,10 +1449,10 @@ fn deliver(room_id: &str, out: Outgoing) {
         }
         wanted
     };
-    if !wanted {
-        if let Some(sid) = sid {
-            let _ = orca_rpc::stop_session(&sid);
-        }
+    if wanted {
+        flush_asides(room_id);
+    } else if let Some(sid) = sid {
+        let _ = orca_rpc::stop_session(&sid);
     }
 }
 
@@ -1220,6 +1523,9 @@ fn open_discussion(room: &mut Room, user_text: &str, peer_reply_round: bool) -> 
             lead_agent: lead_agent.clone(),
             original_lead: lead_agent.clone(),
             advisor_agents: active_agents.iter().filter(|a| **a != lead_agent).cloned().collect(),
+            plans: Vec::new(),
+            ranking: Vec::new(),
+            plan_notes: Vec::new(),
             review_idx: 0,
             review_notes: Vec::new(),
             missing_reviews: Vec::new(),
@@ -1227,7 +1533,7 @@ fn open_discussion(room: &mut Room, user_text: &str, peer_reply_round: bool) -> 
             round_start_msg_idx: room.messages.len(),
             fix_round: 0,
             max_fix_rounds: DEFAULT_MAX_FIX_ROUNDS,
-            auto_execute: room.auto_execute,
+            auto_execute: false,
             execution_summary: String::new(),
             limit_recoveries: 0,
             resume_at: None,
@@ -1239,7 +1545,92 @@ fn open_discussion(room: &mut Room, user_text: &str, peer_reply_round: bool) -> 
         sends
 }
 
-/// Starts execution by the Lead alone. Work that stopped half-way is continued, not started over.
+/// Has every member score the others' plans, without names.
+fn open_voting(room: &mut Room, mut w: TeamWorkflow, authors: &[String]) -> Vec<Outgoing> {
+    let mut plans: Vec<(String, String)> = authors
+        .iter()
+        .map(|a| (a.clone(), without_markers(&agent_round_reply(room, a, w.round_start_msg_idx))))
+        .filter(|(_, plan)| !plan.is_empty())
+        .collect();
+    // Letters say nothing about who wrote what
+    plans.sort_by_cached_key(|_| Uuid::new_v4());
+    w.plans = plans;
+    w.user_task = current_task(room);
+    if w.plans.len() < 2 {
+        return settle_vote(room, w, &[]);
+    }
+    let voters: Vec<String> = room
+        .participants
+        .iter()
+        .filter(|p| p.active && !p.working)
+        .map(|p| p.agent.clone())
+        .collect();
+    let sends: Vec<Outgoing> = voters
+        .iter()
+        .enumerate()
+        .filter_map(|(i, v)| arm(room, v, build_vote_prompt(&w, v, i)))
+        .collect();
+    push_stage_message(room, "voting", None, String::new());
+    w.stage = "voting".to_string();
+    w.waiting_agents = voters;
+    w.round_start_msg_idx = room.messages.len();
+    w.step_started_at = now_ms();
+    room.workflow = Some(w);
+    sends
+}
+
+/// Ranks the plans by their average score; nobody scores their own. On a tie the member who has done
+/// less of the work in this room goes first. Then the best author starts, or waits for the user.
+fn settle_vote(room: &mut Room, mut w: TeamWorkflow, voters: &[String]) -> Vec<Outgoing> {
+    let ballots: Vec<(String, String)> =
+        voters.iter().map(|v| (v.clone(), agent_round_reply(room, v, w.round_start_msg_idx))).collect();
+    let average = |i: usize, author: &str| {
+        let given: Vec<f64> = ballots
+            .iter()
+            .filter(|(voter, _)| voter != author)
+            .filter_map(|(_, said)| parse_scores(said).get(&plan_letter(i)).copied())
+            .collect();
+        (!given.is_empty()).then(|| given.iter().sum::<f64>() / given.len() as f64)
+    };
+    let works = |a: &str| room.participants.iter().find(|p| p.agent == a).map_or(0, |p| p.works_done);
+    let mut ranked: Vec<(String, Option<f64>, u32)> = w
+        .plans
+        .iter()
+        .enumerate()
+        .map(|(i, (author, _))| (author.clone(), average(i, author), works(author)))
+        .collect();
+    ranked.sort_by(|a, b| {
+        let (x, y) = (a.1.unwrap_or(-1.0), b.1.unwrap_or(-1.0));
+        y.partial_cmp(&x).unwrap_or(std::cmp::Ordering::Equal).then(a.2.cmp(&b.2))
+    });
+
+    w.plan_notes = ballots.iter().map(|(_, said)| without_markers(said)).filter(|s| !s.is_empty()).collect();
+    w.ranking = ranked.iter().map(|(a, _, _)| a.clone()).collect();
+    if let Some((winner, _, _)) = ranked.first().cloned() {
+        make_lead(room, &winner);
+        w.lead_agent = winner.clone();
+        w.original_lead = winner.clone();
+        let table = ranked
+            .iter()
+            .map(|(a, score, _)| match score {
+                Some(n) => format!("{} {n:.1}", agent_display_name(a)),
+                None => agent_display_name(a),
+            })
+            .collect::<Vec<_>>()
+            .join(" · ");
+        push_stage_message(room, "vote_result", Some(&winner), table);
+    }
+    let go = room.auto_execute || w.auto_execute;
+    w.halt("awaiting_user");
+    room.workflow = Some(w);
+    if go {
+        open_execution(room)
+    } else {
+        Vec::new()
+    }
+}
+
+/// Starts the work by one member alone. Work that stopped half-way is continued, not started over.
 fn open_execution(room: &mut Room) -> Vec<Outgoing> {
         ensure_single_lead(&mut room.participants);
         unmute_recovered(room);
@@ -1255,8 +1646,13 @@ fn open_execution(room: &mut Room) -> Vec<Outgoing> {
         });
         let prompt = match unfinished {
             Some(w) => build_continue_prompt(room, &lead, w),
-            None => build_execute_prompt(room, &lead, &task),
+            None => build_execute_prompt(room, &lead, previous.as_ref(), &task),
         };
+        if unfinished.is_none() {
+            if let Some(p) = room.participants.iter_mut().find(|p| p.agent == lead.agent) {
+                p.works_done += 1;
+            }
+        }
         let mut w = TeamWorkflow {
             run_id: Uuid::new_v4().to_string(),
             user_task: task,
@@ -1265,6 +1661,9 @@ fn open_execution(room: &mut Room) -> Vec<Outgoing> {
             lead_agent: lead.agent.clone(),
             original_lead: lead.agent.clone(),
             advisor_agents: Vec::new(),
+            plans: Vec::new(),
+            ranking: previous.as_ref().map(|w| w.ranking.clone()).unwrap_or_default(),
+            plan_notes: Vec::new(),
             review_idx: 0,
             review_notes: unfinished.map(|w| w.review_notes.clone()).unwrap_or_default(),
             missing_reviews: Vec::new(),
@@ -1272,7 +1671,7 @@ fn open_execution(room: &mut Room) -> Vec<Outgoing> {
             round_start_msg_idx: 0,
             fix_round: unfinished.map(|w| w.fix_round).unwrap_or(0),
             max_fix_rounds: DEFAULT_MAX_FIX_ROUNDS,
-            auto_execute: room.auto_execute,
+            auto_execute: false,
             execution_summary: String::new(),
             limit_recoveries: 0,
             resume_at: None,
@@ -1303,9 +1702,10 @@ fn begin_review(room: &mut Room, w: &mut TeamWorkflow) -> Vec<Outgoing> {
 fn next_reviewer(room: &mut Room, w: &mut TeamWorkflow) -> Option<Outgoing> {
     while let Some(agent) = w.advisor_agents.get(w.review_idx).cloned() {
         if room.participants.iter().any(|p| p.agent == agent && p.active) {
+            let author = if room.is_equal() { "a teammate".to_string() } else { agent_display_name(&w.lead_agent) };
             let prompt = build_review_prompt(
                 &w.user_task,
-                &agent_display_name(&w.lead_agent),
+                &author,
                 &w.execution_summary,
                 w.fix_round,
             );
@@ -1316,27 +1716,65 @@ fn next_reviewer(room: &mut Room, w: &mut TeamWorkflow) -> Option<Outgoing> {
     None
 }
 
+/// Sends the user's words straight to the members they are for. Idle members start a turn of their
+/// own; members at work get the message inside the turn they are in.
 fn open_direct_turn(room: &mut Room, user_text: &str, targets: &[String]) -> Vec<Outgoing> {
-        unmute_recovered(room);
-        let snapshot = room.clone();
-        let sends: Vec<Outgoing> = snapshot
-            .participants
-            .iter()
-            .filter(|p| if targets.is_empty() { p.active } else { targets.contains(&p.agent) })
-            .filter_map(|p| {
-                let context = unseen_context(&snapshot, p, user_text);
-                let prompt = if context.is_empty() {
-                    user_text.to_string()
-                } else {
-                    format!("[Shared room context from other agents]\n{context}\n\n[User message]\n{user_text}")
-                };
-                arm(room, &p.agent, prompt)
-            })
-            .collect();
-        if sends.is_empty() {
-            push_stage_message(room, "nobody_active", None, String::new());
+    unmute_recovered(room);
+    let now = now_ms();
+    let snapshot = room.clone();
+    let to: Vec<&RoomParticipant> = snapshot
+        .participants
+        .iter()
+        .filter(|p| if targets.is_empty() { p.active && !p.is_limited(now) } else { targets.contains(&p.agent) })
+        .collect();
+    if to.is_empty() {
+        push_stage_message(room, "nobody_active", None, String::new());
+        return Vec::new();
+    }
+    let round = snapshot.workflow.as_ref().filter(|w| w.is_running());
+    let files_taken = round.is_some() || snapshot.participants.iter().any(|p| p.working && p.may_edit);
+    let may_edit = to.len() == 1 && !files_taken;
+    let mut sends = Vec::new();
+    for p in to {
+        if p.working {
+            let on_a_step = round.map_or(false, |w| w.waiting_agents.contains(&p.agent));
+            let text = if on_a_step {
+                format!(
+                    "[Message from the user while you are working]\n{user_text}\n\n\
+[Note]\nAnswer it now, briefly. If it changes what you are doing, follow it; otherwise carry on with your current step and finish it as you were asked, including its last line. The step's rule about editing files still applies."
+                )
+            } else {
+                user_text.to_string()
+            };
+            join_turn(room, &p.agent, text);
+            if let Some(m) = room.messages.iter_mut().rev().find(|m| m.role == "user") {
+                m.told.push(p.agent.clone());
+            }
+            continue;
         }
-        sends
+        let context = unseen_context(&snapshot, p, user_text);
+        let mut prompt = String::new();
+        if !context.is_empty() {
+            prompt.push_str(&format!("[Shared room context from other agents]\n{context}\n\n"));
+        }
+        if !may_edit {
+            prompt.push_str(if files_taken {
+                "[Room rule]\nAnother member is at work in this folder right now. Answer only: do not create, change or delete files. If this needs an edit, say so in one line.\n\n"
+            } else {
+                "[Room rule]\nThe user sent this to several members at once, and only one may edit files at a time. Answer only: do not create, change or delete files, unless the user clearly gave each member separate files of its own. If this needs an edit, say what you would change in a few lines; the user will pick who does it.\n\n"
+            });
+        }
+        if prompt.is_empty() {
+            prompt = user_text.to_string();
+        } else {
+            prompt.push_str(&format!("[User message]\n{user_text}"));
+        }
+        sends.extend(arm(room, &p.agent, prompt));
+        if let Some(x) = room.participants.iter_mut().find(|x| x.agent == p.agent) {
+            x.may_edit = may_edit;
+        }
+    }
+    sends
 }
 
 // ---------------------------------------------------------------------------
@@ -1357,6 +1795,7 @@ fn apply_replies(room: &mut Room, agent: &str, replies: &[AssistantItem]) -> boo
         return false;
     };
     let (model, effort) = (p.model.clone(), p.effort.clone());
+    let voting = p.working && room.workflow.as_ref().map_or(false, |w| w.stage == "voting");
     // Replies older than the room, or than transcripts saved before IDs were kept, are already shown
     let floor = room
         .messages
@@ -1399,6 +1838,7 @@ fn apply_replies(room: &mut Room, agent: &str, replies: &[AssistantItem]) -> boo
         msg.model = model.clone();
         msg.effort = effort.clone();
         msg.source_item = Some(reply.id.clone());
+        msg.stage = voting.then(|| "voting".to_string());
         msg.at = reply.at;
         room.updated_at = room.updated_at.max(reply.at);
         room.messages.push(msg);
@@ -1408,7 +1848,15 @@ fn apply_replies(room: &mut Room, agent: &str, replies: &[AssistantItem]) -> boo
 }
 
 /// Moves a member's turn forward from what Orca reports. Returns whether it just settled.
-fn apply_turn(room: &mut Room, agent: &str, message_id: &str, report: &TurnReport, chat_busy: bool) -> bool {
+/// `more_to_answer`: a message that joined this turn is still unanswered.
+fn apply_turn(
+    room: &mut Room,
+    agent: &str,
+    message_id: &str,
+    report: &TurnReport,
+    chat_busy: bool,
+    more_to_answer: bool,
+) -> bool {
     let now = now_ms();
     let Some(p) = room.participants.iter_mut().find(|x| x.agent == agent) else {
         return false;
@@ -1427,6 +1875,7 @@ fn apply_turn(room: &mut Room, agent: &str, message_id: &str, report: &TurnRepor
             p.settle(TurnState::Failed, Some("MESSAGE_LOST".to_string()));
             failure = Some("MESSAGE_LOST".to_string());
         }
+        TurnPhase::Done if more_to_answer => return false,
         TurnPhase::Done => p.settle(TurnState::Done, None),
         TurnPhase::Cancelled => p.settle(TurnState::Interrupted, None),
         TurnPhase::Failed => match &report.limit {
@@ -1547,7 +1996,10 @@ fn sync_room_sessions(room_id: &str) -> Result<RoomSync, String> {
             if let Some(id) = pending {
                 let report = turns::report_for_message(&page, &id);
                 let chat_busy = page.get("working").and_then(|v| v.as_bool()).unwrap_or(false);
-                if apply_turn(room, &agent, &id, &report, chat_busy) {
+                let more = room.participants.iter().filter(|p| p.agent == agent).flat_map(|p| &p.asides).any(|a| {
+                    !a.sent || turns::still_to_answer(&page, &a.id, now_ms() - a.at < LOST_MESSAGE_MS)
+                });
+                if apply_turn(room, &agent, &id, &report, chat_busy, more) {
                     changed = true;
                     if report.limit.is_some() {
                         limited.push((sid, page));
@@ -1697,6 +2149,7 @@ fn mute_limited_members(room: &mut Room, usage: &dyn Usage, now: i64) -> bool {
     for i in 0..room.participants.len() {
         let others_active = room.participants.iter().enumerate().any(|(j, p)| j != i && p.active);
         let is_team = room.mode == "team";
+        let editor = room.workflow.as_ref().and_then(|w| w.editor()).map(str::to_string);
         let p = &mut room.participants[i];
         if p.turn_state != TurnState::Limit || !p.active {
             continue;
@@ -1706,20 +2159,12 @@ fn mute_limited_members(room: &mut Room, usage: &dyn Usage, now: i64) -> bool {
             p.limit_resets_at = Some(known.unwrap_or(now + FALLBACK_RETRY_MS));
             changed = true;
         }
-        if others_active && !(is_team && p.role == "lead") {
+        if others_active && !(is_team && p.role == "lead") && editor.as_ref() != Some(&p.agent) {
             p.active = false;
             changed = true;
         }
     }
     changed
-}
-
-fn take_queued(room: &mut Room) -> Vec<Outgoing> {
-    if room.queued_messages.is_empty() {
-        return Vec::new();
-    }
-    let next = room.queued_messages.remove(0);
-    open_user_turn(room, &next.text, &next.targets)
 }
 
 /// Moves the room forward once everybody in the current round is finished. Touches nothing outside
@@ -1729,11 +2174,11 @@ fn advance(room: &mut Room, usage: &dyn Usage, now: i64) -> Step {
         changed: mute_limited_members(room, usage, now),
         ..Step::default()
     };
+    // The next step may need any of the members, also one that is answering the user on the side
+    if room.participants.iter().any(|p| p.working) {
+        return step;
+    }
     let Some(mut w) = room.workflow.take() else {
-        if !room.queued_messages.is_empty() && !room.participants.iter().any(|p| p.working) {
-            step.sends = take_queued(room);
-            step.changed = true;
-        }
         return step;
     };
 
@@ -1744,10 +2189,6 @@ fn advance(room: &mut Room, usage: &dyn Usage, now: i64) -> Step {
     }
     if !w.is_running() {
         room.workflow = Some(w);
-        if !room.queued_messages.is_empty() && !room.participants.iter().any(|p| p.working) {
-            step.sends = take_queued(room);
-            step.changed = true;
-        }
         return step;
     }
 
@@ -1757,14 +2198,10 @@ fn advance(room: &mut Room, usage: &dyn Usage, now: i64) -> Step {
         .filter(|p| w.waiting_agents.contains(&p.agent))
         .cloned()
         .collect();
-    if waiting.iter().any(|p| p.working) {
-        room.workflow = Some(w);
-        return step;
-    }
-
     step.changed = true;
     match w.stage.as_str() {
         "discussing" => finish_discussion(room, w, &waiting, &mut step),
+        "voting" => finish_voting(room, w, &waiting, &mut step),
         "reviewing" => {
             finish_review(room, &mut w, waiting.first(), &mut step);
             room.workflow = Some(w);
@@ -1801,10 +2238,15 @@ fn finish_discussion(room: &mut Room, mut w: TeamWorkflow, waiting: &[RoomPartic
         room.workflow = Some(w);
         return;
     }
-    if !room.queued_messages.is_empty() {
-        w.halt("awaiting_user");
+    if !work_remains(room, &w, waiting) {
+        w.halt("answered");
         room.workflow = Some(w);
-        step.sends = take_queued(room);
+        return;
+    }
+    if room.is_equal() {
+        let authors: Vec<String> =
+            waiting.iter().filter(|p| p.turn_state == TurnState::Done).map(|p| p.agent.clone()).collect();
+        step.sends = open_voting(room, w, &authors);
         return;
     }
     let go = room.auto_execute && lead_ok;
@@ -1813,6 +2255,34 @@ fn finish_discussion(room: &mut Room, mut w: TeamWorkflow, waiting: &[RoomPartic
     if go {
         step.sends = open_execution(room);
     }
+}
+
+/// Whether the round leaves something to be done, by what the members said: the Lead decides in a
+/// team, the majority between equals. Said by nobody, it counts as work, so nothing asked for is
+/// dropped silently.
+fn work_remains(room: &Room, w: &TeamWorkflow, waiting: &[RoomParticipant]) -> bool {
+    let said = |agent: &str| wants_work(&agent_round_reply(room, agent, w.round_start_msg_idx));
+    if !room.is_equal() {
+        if let Some(yes) = said(&w.lead_agent) {
+            return yes;
+        }
+    }
+    let answers: Vec<bool> =
+        waiting.iter().filter(|p| p.turn_state == TurnState::Done).filter_map(|p| said(&p.agent)).collect();
+    let yes = answers.iter().filter(|a| **a).count();
+    answers.is_empty() || yes * 2 >= answers.len()
+}
+
+fn finish_voting(room: &mut Room, mut w: TeamWorkflow, waiting: &[RoomParticipant], step: &mut Step) {
+    if !waiting.is_empty() && waiting.iter().all(|p| p.turn_state == TurnState::Interrupted) {
+        w.halt("interrupted");
+        push_stage_message(room, "interrupted", None, String::new());
+        room.workflow = Some(w);
+        return;
+    }
+    let voters: Vec<String> =
+        waiting.iter().filter(|p| p.turn_state == TurnState::Done).map(|p| p.agent.clone()).collect();
+    step.sends = settle_vote(room, w, &voters);
 }
 
 fn finish_lead_turn(room: &mut Room, w: &mut TeamWorkflow, usage: &dyn Usage, now: i64, step: &mut Step) {
@@ -1824,7 +2294,11 @@ fn finish_lead_turn(room: &mut Room, w: &mut TeamWorkflow, usage: &dyn Usage, no
     let lead_name = agent_display_name(&w.lead_agent);
     match state {
         TurnState::Done => {
-            w.execution_summary = agent_round_reply(room, &w.lead_agent, w.round_start_msg_idx);
+            let said = agent_round_reply(room, &w.lead_agent, w.round_start_msg_idx);
+            w.execution_summary = without_markers(&said);
+            if w.stage == "executing" && changed_nothing(&said) {
+                return conclude_unreviewed(room, w, false, step);
+            }
             step.sends = begin_review(room, w);
             if step.sends.is_empty() {
                 let limited = room
@@ -1871,8 +2345,8 @@ fn conclude_unreviewed(room: &mut Room, w: &mut TeamWorkflow, reviewers_missing:
         step.notice = Notice::new(
             "التنفيذ خلص",
             "Execution finished",
-            "القائد خلص الشغل. راجع النتيجة.",
-            "The Lead finished the work. Check the result.",
+            "الشغل اللي طلبته خلص. راجع النتيجة.",
+            "The work you asked for is finished. Check the result.",
         );
     }
 }
@@ -1900,7 +2374,7 @@ fn finish_review(room: &mut Room, w: &mut TeamWorkflow, reviewer: Option<&RoomPa
         if w.fix_round < w.max_fix_rounds {
             w.fix_round += 1;
             let lead = w.lead_agent.clone();
-            let prompt = build_fix_prompt(&w.review_notes, w.fix_round, w.max_fix_rounds);
+            let prompt = build_fix_prompt(&w.review_notes, !room.is_equal(), w.fix_round, w.max_fix_rounds);
             let label = format!("{} ({}/{})", agent_display_name(&lead), w.fix_round, w.max_fix_rounds);
             step.sends.extend(enter_stage(room, w, "fixing", &lead, label, prompt));
             return;
@@ -1976,10 +2450,14 @@ fn lead_out_of_quota(room: &mut Room, w: &mut TeamWorkflow, usage: &dyn Usage, n
     let model_of = |room: &Room, agent: &str| {
         room.participants.iter().find(|p| p.agent == agent).and_then(|p| p.model.clone())
     };
+    // Between equals the next best plan's author takes over
+    let equal = room.is_equal();
+    let hand_over = room.chain_enabled || equal;
+    let order = if equal { w.ranking.clone() } else { room.leader_chain.clone() };
     let successor = pick_next_chain_successor(
-        room.chain_enabled,
+        hand_over,
         &w.original_lead,
-        &room.leader_chain,
+        &order,
         &current,
         &ids,
         |cand| {
@@ -2011,8 +2489,8 @@ fn lead_out_of_quota(room: &mut Room, w: &mut TeamWorkflow, usage: &dyn Usage, n
         w.round_start_msg_idx = room.messages.len();
         w.step_started_at = now;
         step.notice = Notice::new(
-            &format!("القيادة انتقلت لـ {next_name}"),
-            &format!("Leadership moved to {next_name}"),
+            &format!("الشغل انتقل لـ {next_name}"),
+            &format!("The work moved to {next_name}"),
             &format!("حد {current_name} خلص، و{next_name} بيكمّل التنفيذ."),
             &format!("{current_name} hit its limit; {next_name} is continuing the work."),
         );
@@ -2020,7 +2498,7 @@ fn lead_out_of_quota(room: &mut Room, w: &mut TeamWorkflow, usage: &dyn Usage, n
     }
 
     // No deputy can take over: wait for the first lead of the chain, or for this one
-    let target = if room.chain_enabled { w.original_lead.clone() } else { current.clone() };
+    let target = if hand_over { w.original_lead.clone() } else { current.clone() };
     let model = model_of(room, &target);
     let known = room.participants.iter().find(|p| p.agent == target).and_then(|p| p.limit_resets_at);
     let mut resume_at = if target != current && !usage.exhausted(&target, model.as_deref()) && known.map_or(true, |t| t <= now) {
@@ -2092,8 +2570,8 @@ fn resume_after_reset(room: &mut Room, w: &mut TeamWorkflow, usage: &dyn Usage, 
     step.notice = Notice::new(
         &format!("{name} رجع يكمّل الشغل"),
         &format!("{name} is working again"),
-        "الحد اتجدد والقائد كمّل من مكان ما وقف.",
-        "The limit reset and the Lead continued from where it stopped.",
+        "الحد اتجدد والشغل كمّل من مكان ما وقف.",
+        "The limit reset and the work continued from where it stopped.",
     );
 }
 
@@ -2109,20 +2587,35 @@ pub fn step_room(room_id: &str, host: &dyn Host) {
         lead_stopped || (w.is_waiting_reset() && w.resume_at.map_or(true, |t| now >= t))
     });
     let usage = LiveUsage::load(limit_decides);
+    flush_asides(room_id);
+    // The read-only round is over: see whether it really left the files alone
+    let ws = sync.room.workspace_path.clone();
+    let quiet = sync.room.workflow.as_ref().filter(|w| w.is_read_only());
+    let round_over = !sync.room.participants.iter().any(|p| p.working);
+    let suspects = quiet.map(|w| w.waiting_agents.clone()).unwrap_or_default();
+    let touched = if quiet.is_some() && round_over { guard::after_round(room_id, &ws) } else { Vec::new() };
 
-    let step = {
+    let (step, read_only) = {
         let mut guard = store().lock();
         let Ok(room) = find_room(&mut guard, room_id) else {
             return;
         };
+        if !touched.is_empty() {
+            let mut names = touched.iter().take(4).cloned().collect::<Vec<_>>().join(", ");
+            if touched.len() > 4 {
+                names.push_str(&format!(" +{}", touched.len() - 4));
+            }
+            push_stage_message(room, "files_touched", suspects.first().filter(|_| suspects.len() == 1).map(|s| s.as_str()), names);
+        }
         let step = advance(room, &usage, now);
-        if step.changed {
+        let read_only = opens_read_only_round(room);
+        if step.changed || !touched.is_empty() {
             room.updated_at = now;
             persist(&guard);
         }
-        step
+        (step, read_only)
     };
-    send_all(room_id, step.sends);
+    send_round(room_id, &ws, read_only, step.sends);
     if let Some(n) = step.notice {
         host.notify(&n.ar_title, &n.en_title, &n.ar_body, &n.en_body);
     }
@@ -2131,7 +2624,7 @@ pub fn step_room(room_id: &str, host: &dyn Host) {
     }
 }
 
-/// Background driver advancing team rounds, queued messages and limit waits, one thread per room so
+/// Background driver advancing team rounds and limit waits, one thread per room so
 /// a slow one never holds up the others.
 pub fn spawn_team_watcher(app: AppHandle) {
     std::thread::spawn(move || loop {
@@ -2142,7 +2635,7 @@ pub fn spawn_team_watcher(app: AppHandle) {
         let busy: Vec<String> = store()
             .lock()
             .iter()
-            .filter(|r| room_is_busy(r) || !r.queued_messages.is_empty())
+            .filter(|r| room_is_busy(r))
             .map(|r| r.id.clone())
             .collect();
         std::thread::scope(|scope| {
@@ -2192,6 +2685,14 @@ pub fn get_room_detail(room_id: &str) -> Result<Value, String> {
             }),
             _ => json!({
                 "type": "message",
+                "vote": m.stage.as_deref() == Some("voting")
+                    && (!parse_scores(&m.text).is_empty()
+                        || room.participants.iter().any(|p| p.working && Some(&p.agent) == m.agent.as_ref())),
+                "verdict": match parse_marked_verdict(&m.text).filter(|_| m.role == "assistant") {
+                    Some(Verdict::Approved) => json!("approved"),
+                    Some(Verdict::ChangesNeeded) => json!("changes"),
+                    _ => Value::Null,
+                },
                 "id": m.id,
                 "role": m.role,
                 "agent": m.agent,
@@ -2199,7 +2700,7 @@ pub fn get_room_detail(room_id: &str) -> Result<Value, String> {
                 "monogram": m.agent.as_deref().map(agent_monogram),
                 "model": m.model,
                 "effort": m.effort,
-                "text": m.text,
+                "text": if m.role == "assistant" { without_markers(&m.text) } else { m.text.clone() },
                 "at": m.at,
             }),
         })
@@ -2222,6 +2723,8 @@ pub fn get_room_detail(room_id: &str) -> Result<Value, String> {
                 "turnState": p.turn_state,
                 "turnStartedAt": p.turn_started_at,
                 "limitResetsAt": p.limit_resets_at,
+                "readsLater": !p.asides.is_empty() && !orca_rpc::reads_messages_mid_turn(&p.agent),
+                "editing": p.working && (p.may_edit || wf.and_then(|w| w.editor()) == Some(p.agent.as_str())),
                 "activity": activity.get(&p.agent),
                 "lastError": p.last_error,
             })
@@ -2243,6 +2746,7 @@ pub fn get_room_detail(room_id: &str) -> Result<Value, String> {
             "active": w.is_running(),
             "waitingReset": w.is_waiting_reset(),
             "awaitingUser": w.stage == "awaiting_user",
+            "chosen": w.ranking.first(),
             "canContinue": can_continue,
             "canReview": matches!(w.stage.as_str(), "unreviewed" | "unresolved")
                 || (w.stage == "done" && !w.missing_reviews.is_empty())
@@ -2269,7 +2773,6 @@ pub fn get_room_detail(room_id: &str) -> Result<Value, String> {
         "chainEnabled": room.chain_enabled,
         "leaderChain": room.leader_chain,
         "workflow": workflow,
-        "queuedMessages": room.queued_messages,
         "live": true,
         "readOnly": false,
         "offline": offline,
@@ -2305,7 +2808,11 @@ pub fn set_room_mode(room_id: &str, mode: Option<&str>, auto_execute: Option<boo
     let mut guard = store().lock();
     let room = find_room(&mut guard, room_id)?;
     if let Some(m) = mode {
-        room.mode = if m.trim() == "team" { "team" } else { "parallel" }.to_string();
+        let next = known_mode(m);
+        if next != room.mode && room_is_busy(room) {
+            return Err("ROOM_BUSY".to_string());
+        }
+        room.mode = next.to_string();
     }
     if let Some(ae) = auto_execute {
         room.auto_execute = ae;
@@ -2390,6 +2897,13 @@ pub fn update_room_participants(
                 if wants_lead && is_member {
                     make_lead(room, agent);
                     room.leader_chain.retain(|x| x != agent);
+                    // Between equals this is the user giving this piece of work to someone
+                    if room.mode == "equal" {
+                        if let Some(w) = room.workflow.as_mut() {
+                            w.ranking.retain(|x| x != agent);
+                            w.ranking.insert(0, agent.to_string());
+                        }
+                    }
                 }
             }
             _ => return Err("Unknown participant action".to_string()),
@@ -2404,9 +2918,10 @@ pub fn update_room_participants(
 }
 
 /// Stops every member for real: the running turns, the messages waiting behind them in Orca, and
-/// anything still on its way there. Unsent texts come back so they can be put into the composer.
+/// anything still on its way there.
 pub fn cancel_room(room_id: &str) -> Result<Value, String> {
-    let (sessions, mut dropped) = {
+    guard::forget(room_id);
+    let sessions = {
         let mut guard = store().lock();
         let room = find_room(&mut guard, room_id)?;
         let result = mark_stopped(room);
@@ -2437,13 +2952,12 @@ pub fn cancel_room(room_id: &str) -> Result<Value, String> {
         }
     }
     let _ = sync_room_sessions(room_id);
-    dropped.retain(|t| !t.trim().is_empty());
-    Ok(json!({ "ok": still_running.is_empty(), "dropped": dropped, "stillRunning": still_running }))
+    Ok(json!({ "ok": still_running.is_empty(), "stillRunning": still_running }))
 }
 
-/// Puts the room at rest and returns the chats to stop plus the user's messages that never went out.
+/// Puts the room at rest and returns the chats to stop.
 /// Forgetting the pending message IDs is what makes a hand-over still in flight stop itself.
-fn mark_stopped(room: &mut Room) -> (Vec<(String, String)>, Vec<String>) {
+fn mark_stopped(room: &mut Room) -> Vec<(String, String)> {
     let was_busy = room_is_busy(room);
     if let Some(w) = room.workflow.as_mut().filter(|w| w.is_busy()) {
         let resume = w.resume_stage.clone().filter(|_| w.is_waiting_reset());
@@ -2458,11 +2972,10 @@ fn mark_stopped(room: &mut Room) -> (Vec<(String, String)>, Vec<String>) {
     for p in room.participants.iter_mut().filter(|p| p.working) {
         p.settle(TurnState::Interrupted, None);
     }
-    let dropped = room.queued_messages.drain(..).map(|q| q.text).collect();
     if was_busy {
         push_stage_message(room, "cancelled", None, String::new());
     }
-    (sessions, dropped)
+    sessions
 }
 
 pub fn rename_room(room_id: &str, title: &str) -> Result<Value, String> {
@@ -2486,6 +2999,7 @@ pub fn delete_room(room_id: &str) -> Result<Value, String> {
         persist(&guard);
         room
     };
+    guard::forget(room_id);
     let sessions: Vec<String> =
         removed.participants.iter().filter_map(|p| p.orca_session_id.clone()).collect();
     // A chat that existed before it became a room goes back to the list; the room's own chats do not
@@ -2556,7 +3070,6 @@ pub fn promote_session_to_room(orca_id: &str, new_agent: ParticipantSpec) -> Res
         updated_at: now,
         participants,
         messages,
-        queued_messages: Vec::new(),
         workflow: None,
     };
     {
@@ -2615,7 +3128,6 @@ mod tests {
             updated_at: 1,
             participants,
             messages: Vec::new(),
-            queued_messages: Vec::new(),
             workflow: None,
         }
     }
@@ -2813,12 +3325,12 @@ mod tests {
     }
 
     #[test]
-    fn stop_ends_everything_and_returns_unsent_messages() {
+    fn stop_ends_everything() {
         let mut r = executing(&["codex", "claude"]);
-        r.queued_messages.push(QueuedRoomMessage { id: "q".into(), text: "بعدين".into(), targets: vec![], at: 1 });
-        let (sessions, dropped) = mark_stopped(&mut r);
-        assert_eq!(sessions.len(), 2);
-        assert_eq!(dropped, ["بعدين"]);
+        assert!(open_user_turn(&mut r, "بعدين", &["codex".into()]).is_empty());
+        assert_eq!(member(&mut r, "codex").asides.len(), 1);
+        assert_eq!(mark_stopped(&mut r).len(), 2);
+        assert!(member(&mut r, "codex").asides.is_empty());
         assert!(!room_is_busy(&r));
         assert_eq!(member(&mut r, "codex").pending_message_id, None);
         for _ in 0..3 {
@@ -2840,19 +3352,210 @@ mod tests {
     }
 
     #[test]
-    fn queued_messages_run_in_order_with_their_recipients() {
-        let mut r = executing(&["codex", "claude"]);
-        for (text, targets) in [("one", vec!["claude".to_string()]), ("two", vec![])] {
-            r.queued_messages.push(QueuedRoomMessage { id: text.into(), text: text.into(), targets, at: 1 });
-        }
+    fn a_message_reaches_members_at_once_even_while_the_room_works() {
+        let mut r = executing(&["codex", "claude", "antigravity"]);
+        // An idle member starts right away, and is told to leave the files alone
+        let sends = open_user_turn(&mut r, "@claude إيه رأيك؟", &["claude".into()]);
+        assert_eq!(sends.len(), 1);
+        assert_eq!(sends[0].agent, "claude");
+        assert!(sends[0].prompt.contains("إيه رأيك؟") && sends[0].prompt.contains("do not create, change or delete files"));
+        assert_eq!(stage(&r), "executing", "the work goes on");
+        // The one at work gets it inside its turn
+        assert!(open_user_turn(&mut r, "خلي اللون أزرق", &["codex".into()]).is_empty());
+        assert!(member(&mut r, "codex").asides[0].text.contains("خلي اللون أزرق"));
+        // To everyone: two at work, one idle
+        let sends = open_user_turn(&mut r, "كله تمام؟", &[]);
+        assert_eq!(sends.iter().map(|s| s.agent.as_str()).collect::<Vec<_>>(), ["antigravity"]);
+        assert_eq!((member(&mut r, "codex").asides.len(), member(&mut r, "claude").asides.len()), (2, 1));
+        // The review waits for a reviewer still answering on the side
         end(&mut r, "codex", TurnState::Done, "built");
-        step(&mut r);
-        end(&mut r, "claude", TurnState::Done, "VERDICT: APPROVED");
+        end(&mut r, "antigravity", TurnState::Done, "أيوه");
         assert!(step(&mut r).sends.is_empty());
+        end(&mut r, "claude", TurnState::Done, "رأيي كويس");
         assert_eq!(sent_to(&step(&mut r)), ["claude"]);
-        assert!(step(&mut r).sends.is_empty(), "two waits for one");
-        end(&mut r, "claude", TurnState::Done, "x");
+        assert_eq!(stage(&r), "reviewing");
+    }
+
+    #[test]
+    fn a_message_told_mid_turn_is_not_repeated_later() {
+        let mut r = executing(&["codex", "claude"]);
+        open_user_turn(&mut r, "خلي اللون أزرق", &["codex".into()]);
+        end(&mut r, "codex", TurnState::Done, "built");
+        let codex = member(&mut r, "codex").clone();
+        assert!(!unseen_context(&r, &codex, "").contains("أزرق"));
+        let claude = member(&mut r, "claude").clone();
+        assert!(unseen_context(&r, &claude, "").contains("أزرق"));
+    }
+
+    #[test]
+    fn a_message_for_one_member_is_marked_as_such_for_the_others() {
+        let mut r = executing(&["codex", "claude", "antigravity"]);
+        open_user_turn(&mut r, "@claude كام 6 في 7؟", &["claude".into()]);
+        let other = member(&mut r, "antigravity").clone();
+        assert!(unseen_context(&r, &other, "").contains("to another member only"));
+        open_user_turn(&mut r, "@all خلوا اللون أزرق", &[]);
+        let context = unseen_context(&r, &other, "");
+        assert!(context.contains("[User]:\n@all") || !context.contains("@all"), "{context}");
+    }
+
+    #[test]
+    fn only_one_member_may_edit_at_a_time() {
+        let mut r = room(&["codex", "claude"], false);
+        r.mode = "parallel".into();
+        let both = open_user_turn(&mut r, "عدلوا الصفحة", &[]);
+        assert!(both.iter().all(|s| s.prompt.contains("Answer only")));
+        for a in ["codex", "claude"] {
+            end(&mut r, a, TurnState::Done, "ok");
+        }
+        let one = open_user_turn(&mut r, "عدل الصفحة", &["codex".into()]);
+        assert!(!one[0].prompt.contains("Answer only"));
+        assert!(member(&mut r, "codex").may_edit);
+        let other = open_user_turn(&mut r, "وانت كمان", &["claude".into()]);
+        assert!(other[0].prompt.contains("Another member is at work"));
+        assert!(!member(&mut r, "claude").may_edit);
+        end(&mut r, "codex", TurnState::Done, "ok");
+        assert!(!member(&mut r, "codex").may_edit);
+        // In a team, a message to everyone does not pull the one who is editing into a new round
+        end(&mut r, "claude", TurnState::Done, "ok");
+        r.mode = "team".into();
+        open_user_turn(&mut r, "عدل", &["codex".into()]);
+        open_user_turn(&mut r, "أخباركم؟", &[]);
+        assert!(r.workflow.is_none());
+        assert_eq!(member(&mut r, "codex").asides[0].text, "أخباركم؟");
+    }
+
+    #[test]
+    fn a_question_is_answered_once() {
+        let mut r = room(&["codex", "claude"], true);
+        open_user_turn(&mut r, "إيه أحسن لغة؟", &[]);
+        end(&mut r, "codex", TurnState::Done, "بايثون\nNEXT: NONE");
+        end(&mut r, "claude", TurnState::Done, "بايثون\n**NEXT: NONE**");
+        assert!(step(&mut r).sends.is_empty());
+        assert_eq!(stage(&r), "answered");
+        assert!(!room_is_busy(&r));
+        // The Lead's word decides when they differ
+        open_user_turn(&mut r, "ابني الصفحة", &[]);
+        end(&mut r, "codex", TurnState::Done, "الخطة\nNEXT: WORK");
+        end(&mut r, "claude", TurnState::Done, "تمام\nNEXT: NONE");
+        assert_eq!(sent_to(&step(&mut r)), ["codex"]);
+        // Work that changed nothing has nothing to review
+        end(&mut r, "codex", TurnState::Done, "موجودة بالفعل\nRESULT: NO_CHANGES");
+        assert!(step(&mut r).sends.is_empty());
+        assert_eq!(stage(&r), "done");
+    }
+
+    fn equals(agents: &[&str], auto_execute: bool) -> Room {
+        let mut r = room(agents, auto_execute);
+        r.mode = "equal".into();
+        r
+    }
+
+    /// Ends a scoring turn: `gives` are the points for each author.
+    fn vote(r: &mut Room, voter: &str, gives: &[(&str, u32)]) {
+        let plans = r.workflow.as_ref().unwrap().plans.clone();
+        let line = gives
+            .iter()
+            .map(|(author, n)| format!("{}={n}", plan_letter(plans.iter().position(|(a, _)| a == author).unwrap())))
+            .collect::<Vec<_>>()
+            .join(", ");
+        end(r, voter, TurnState::Done, &format!("ملاحظة من واحد\nSCORES: {line}"));
+    }
+
+    #[test]
+    fn equals_choose_the_best_plan_and_only_its_author_edits() {
+        let mut r = equals(&["codex", "claude", "antigravity"], true);
+        let sends = open_user_turn(&mut r, "ابني الصفحة", &[]);
+        assert!(sends.iter().all(|s| s.prompt.contains("no lead") && !s.prompt.contains("Claude")));
+        for a in ["codex", "claude", "antigravity"] {
+            end(&mut r, a, TurnState::Done, &format!("خطة رقم {}\nNEXT: WORK", a.len()));
+        }
+        let s = step(&mut r);
+        assert_eq!((stage(&r), s.sends.len()), ("voting", 3));
+        for out in &s.sends {
+            assert!(!out.prompt.contains(&format!("خطة رقم {}", out.agent.len())), "nobody scores its own plan");
+            assert!(!out.prompt.contains("NEXT: WORK"));
+            for name in ["Codex", "Claude", "Antigravity"] {
+                assert!(!out.prompt.contains(name), "authors stay hidden");
+            }
+        }
+        // Scores for oneself do not count
+        vote(&mut r, "codex", &[("claude", 9), ("antigravity", 4), ("codex", 10)]);
+        vote(&mut r, "claude", &[("codex", 6), ("antigravity", 5)]);
+        vote(&mut r, "antigravity", &[("codex", 7), ("claude", 8)]);
+        let s = step(&mut r);
+        assert_eq!((stage(&r), sent_to(&s)), ("executing", vec!["claude"]));
+        assert!(s.sends[0].prompt.contains("ملاحظة من واحد") && s.sends[0].prompt.contains("not orders"));
+        assert!(!s.sends[0].prompt.contains("Codex"));
+        assert_eq!(r.workflow.as_ref().unwrap().ranking, ["claude", "codex", "antigravity"]);
+        // Out of quota: the next best author takes over
+        member(&mut r, "claude").limit_resets_at = Some(now_ms() + 3_600_000);
+        end(&mut r, "claude", TurnState::Limit, "نص الشغل");
+        let s = step(&mut r);
+        assert_eq!((stage(&r), sent_to(&s)), ("executing", vec!["codex"]));
+        end(&mut r, "codex", TurnState::Done, "خلص");
+        let s = step(&mut r);
+        assert_eq!((stage(&r), sent_to(&s)), ("reviewing", vec!["antigravity"]));
+        assert!(!s.sends[0].prompt.contains("Codex"));
+    }
+
+    #[test]
+    fn a_tie_between_equals_goes_to_who_did_less_work() {
+        let mut r = equals(&["codex", "claude"], false);
+        member(&mut r, "codex").works_done = 2;
+        open_user_turn(&mut r, "ابني", &[]);
+        end(&mut r, "codex", TurnState::Done, "a\nNEXT: WORK");
+        end(&mut r, "claude", TurnState::Done, "b\nNEXT: WORK");
+        step(&mut r);
+        vote(&mut r, "codex", &[("claude", 7)]);
+        vote(&mut r, "claude", &[("codex", 7)]);
+        assert!(step(&mut r).sends.is_empty(), "waits for the user without auto-execute");
+        assert_eq!(stage(&r), "awaiting_user");
+        let sends = open_execution(&mut r);
+        assert_eq!(sends[0].agent, "claude");
+        assert_eq!(member(&mut r, "claude").works_done, 1);
+    }
+
+    #[test]
+    fn equals_answer_a_question_without_scoring_anyone() {
+        let mut r = equals(&["codex", "claude", "antigravity"], true);
+        open_user_turn(&mut r, "سؤال", &[]);
+        end(&mut r, "codex", TurnState::Done, "x\nNEXT: NONE");
+        end(&mut r, "claude", TurnState::Done, "x\nNEXT: NONE");
+        end(&mut r, "antigravity", TurnState::Done, "x\nNEXT: WORK");
+        assert!(step(&mut r).sends.is_empty());
+        assert_eq!(stage(&r), "answered");
+    }
+
+    #[test]
+    fn equals_survive_missing_plans_and_scores() {
+        let mut r = equals(&["codex", "claude"], true);
+        open_user_turn(&mut r, "ابني", &[]);
+        end(&mut r, "codex", TurnState::Failed, "");
+        end(&mut r, "claude", TurnState::Done, "b\nNEXT: WORK");
+        assert_eq!(sent_to(&step(&mut r)), ["claude"], "a single plan needs no scoring");
+
+        let mut r = equals(&["codex", "claude"], true);
+        open_user_turn(&mut r, "ابني", &[]);
+        end(&mut r, "codex", TurnState::Done, "a");
+        end(&mut r, "claude", TurnState::Done, "b");
         assert_eq!(step(&mut r).sends.len(), 2);
+        end(&mut r, "codex", TurnState::Failed, "");
+        end(&mut r, "claude", TurnState::Done, "no scores here");
+        assert_eq!(step(&mut r).sends.len(), 1);
+        assert_eq!(stage(&r), "executing");
+    }
+
+    #[test]
+    fn lines_for_the_app_are_read_and_hidden() {
+        assert_eq!(wants_work("x\nNEXT: WORK"), Some(true));
+        assert_eq!(wants_work("x\n`NEXT: NONE`"), Some(false));
+        assert_eq!(wants_work("the next work is big"), None);
+        let scores = parse_scores("SCORES: A=8, Plan B = 6.5, C: 12/10");
+        assert_eq!((scores[&'A'], scores[&'B'], scores[&'C']), (8.0, 6.5, 10.0));
+        assert_eq!(without_markers("الرد\n\nNEXT: NONE   (reply answers)\n"), "الرد");
+        assert_eq!(without_markers("تمام\n**VERDICT: APPROVED**"), "تمام");
+        assert_eq!(without_markers("Next steps are clear"), "Next steps are clear");
+        assert_eq!(without_markers("x\nSCORES: A=8"), "x");
     }
 
     #[test]
@@ -2861,9 +3564,10 @@ mod tests {
         let first = open_user_turn(&mut r, "a", &[]).remove(0).message_id;
         member(&mut r, "codex").turn_state = TurnState::Running;
         let done = turns::report_for_message(&turns::tests::page("completed", Some("success"), vec![]), "m1");
-        assert!(!apply_turn(&mut r, "codex", "older", &done, false));
+        assert!(!apply_turn(&mut r, "codex", "older", &done, false, false));
         assert!(member(&mut r, "codex").working);
-        assert!(apply_turn(&mut r, "codex", &first, &done, false));
+        assert!(!apply_turn(&mut r, "codex", &first, &done, false, true), "a joined message is unanswered");
+        assert!(apply_turn(&mut r, "codex", &first, &done, false, false));
         assert_eq!(member(&mut r, "codex").turn_state, TurnState::Done);
     }
 
@@ -2901,6 +3605,9 @@ mod tests {
         assert_eq!(mentioned_agents("@opencode شوف", &r.participants), ["opencode"]);
         assert!(mentioned_agents("mail me@codexhq.com", &r.participants).is_empty());
         assert_eq!(mentioned_agents("@codex، و@OpenCode", &r.participants), ["codex", "opencode"]);
+        assert_eq!(mentioned_agents("@كودكس شوف", &r.participants), ["codex"]);
+        assert!(mentioned_agents("@all و @codex", &r.participants).is_empty());
+        assert!(mentions_everyone("يا @الكل، شوفوا") && !mentions_everyone("me@all.com"));
     }
 
     #[test]

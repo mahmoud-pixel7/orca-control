@@ -15,6 +15,9 @@ pub struct UserPrefs {
     pub pinned_providers: Vec<String>,
     #[serde(default)]
     pub hidden_providers: Vec<String>,
+    /// Agents left out of the lists for choosing one
+    #[serde(default)]
+    pub hidden_agents: Vec<String>,
     #[serde(default)]
     pub recent_workspaces: Vec<String>,
     #[serde(default)]
@@ -50,6 +53,7 @@ impl Default for UserPrefs {
             lang: default_lang(),
             pinned_providers: Vec::new(),
             hidden_providers: Vec::new(),
+            hidden_agents: Vec::new(),
             recent_workspaces: Vec::new(),
             last_workspace: None,
             keep_in_tray: false,

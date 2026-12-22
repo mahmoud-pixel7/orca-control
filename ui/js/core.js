@@ -71,7 +71,7 @@ const S = {
   modelLoads: {},
   // Home screen
   picked: Memo.get('picked', []), // [{ agent, model, effort, role }]
-  roomMode: Memo.get('roomMode', 'team'),
+  roomMode: Memo.get('roomMode', 'team'), // 'team' | 'equal' | 'parallel'
   autoRun: Memo.get('autoRun', false),
   workspace: '',
   starting: false,
@@ -240,10 +240,22 @@ const AGENT_NAMES = {
 const installedAgents = () => (S.state && S.state.agents) || [];
 const agentName = (id) => (installedAgents().find((a) => a.id === id) || {}).name || AGENT_NAMES[id] || id || '';
 const agentKey = (id) => (AGENT_NAMES[id] ? String(id).replace(/2$/, '') : 'other');
-const AGENT_MARKS = { codex: 'Cx', claude: 'Cl', antigravity: 'Ag', opencode: 'Oc', opencode2: 'O2', hermes: 'He', gemini: 'Ge' };
-/** An agent's mark: two letters in its own color. The color means "who", everywhere in the app. */
-const mark = (id, cls) =>
-  `<span class="mark ${cls || ''}" data-agent="${agentKey(id)}" aria-hidden="true">${esc(AGENT_MARKS[id] || agentName(id).slice(0, 2) || '?')}</span>`;
+const AGENT_LOGOS = { codex: 'codex.png', claude: 'claude.svg', antigravity: 'antigravity.png', opencode: 'opencode.png', hermes: 'hermes.png' };
+/** An agent's own logo, or its first two letters when there is none. */
+function mark(id, cls) {
+  const key = agentKey(id);
+  const logo = AGENT_LOGOS[key];
+  const body = logo ? `<img src="icons/agents/${logo}" alt="" draggable="false">` : esc(agentName(id).slice(0, 2) || '?');
+  return `<span class="mark ${logo ? 'logo' : ''} ${cls || ''}" data-agent="${key}" aria-hidden="true">${body}</span>`;
+}
+
+/** Agents the person wants to see when choosing one. `keep` stays in the list even if hidden. */
+function shownAgents(keep) {
+  const hidden = new Set((S.prefs && S.prefs.hiddenAgents) || []);
+  const all = installedAgents();
+  const list = all.filter((a) => !hidden.has(a.id) || a.id === keep);
+  return list.length ? list : all;
+}
 
 const joinNames = (names) => names.join(S.lang === 'ar' ? '، ' : ', ');
 
@@ -251,18 +263,40 @@ const orcaUp = () => !!(S.state && S.state.orca && S.state.orca.running);
 const orcaStarting = () => !!(S.engineBusy || (S.state && S.state.orca && S.state.orca.starting));
 const busyChats = () => (S.sessions || []).filter((x) => x.state === 'working' || x.state === 'waiting').length;
 
-/** Limits for an agent: `{ left, provider }`, where `left` is the percent still available. */
-function agentLimit(agentId) {
-  const providers = (S.state && S.state.limits && S.state.limits.providers) || [];
-  const id = agentId === 'opencode' || agentId === 'opencode2' ? 'opencodeGo' : agentId;
-  const p = providers.find((x) => x.id === id);
-  if (!p) return null;
-  const used = [p.session, p.weekly, ...(p.buckets || []).map((b) => b.window)]
-    .filter((w) => w && w.usedPercent != null)
-    .map((w) => Number(w.usedPercent));
-  return { provider: p, left: p.available && used.length ? Math.max(0, 100 - Math.max(...used)) : null };
+/** Percent used of one limit, 0 to 100. A limit whose reset time has passed starts again from 0,
+    or is unknown when the reading is an old one: the agent may have been used elsewhere since. */
+function usedOf(win, stale) {
+  if (!win || win.usedPercent == null) return null;
+  if (win.resetsAt && win.resetsAt < Date.now()) return stale ? null : 0;
+  return Math.min(100, Math.max(0, Math.round(Number(win.usedPercent))));
 }
-const levelOf = (left) => (left == null ? '' : left <= 10 ? 'low' : left <= 30 ? 'mid' : 'high');
+
+/** The two limits every provider is shown with: `[{ key, used }]`, the 5-hour one first. */
+function limitPair(p) {
+  if (!p || !p.available) return [];
+  const worst = (fits) => (p.buckets || []).map((b) => b.window).filter((w) => w && fits(w.windowMinutes || 0)).sort((a, b) => usedOf(b) - usedOf(a))[0];
+  const day = 1440;
+  return [
+    ['short5h', p.session || worst((m) => m > 0 && m < day)],
+    ['shortWeek', p.weekly || worst((m) => m >= day)],
+  ]
+    .map(([key, win]) => ({ key, used: usedOf(win, p.stale) }))
+    // A limit missing from a saved reading is unknown, not unused
+    .filter((x, _, both) => x.used != null || (p.stale && both.some((y) => y.used != null)));
+}
+
+const providerOf = (agentId) => {
+  const id = isOpenCode(agentId) ? 'opencodeGo' : agentId;
+  return ((S.state && S.state.limits && S.state.limits.providers) || []).find((x) => x.id === id);
+};
+
+/** Blue while there is room, yellow when it is filling up, red when it is nearly full. */
+const levelOf = (used) => (used >= 90 ? 'full' : used >= 70 ? 'mid' : '');
+const meter = (used) => `<span class="meter ${levelOf(used)}"><i style="width:${used}%"></i></span>`;
+const limitCells = (pair) =>
+  pair
+    .map((x) => `<span class="lim-cell"><small>${esc(t(x.key))}</small><em class="${levelOf(x.used)}">${x.used == null ? '—' : `${x.used}%`}</em>${meter(x.used || 0)}</span>`)
+    .join('');
 
 /* ---------- Models ---------- */
 const isOpenCode = (id) => id === 'opencode2' || id === 'opencode';
@@ -271,19 +305,22 @@ const isOpenCode = (id) => id === 'opencode2' || id === 'opencode';
 function ensureModels(agentId, force) {
   if (!agentId) return Promise.resolve(null);
   const cached = S.models[agentId];
-  const ttl = isOpenCode(agentId) ? 10e3 : 180e3;
-  if (!force && cached && !cached.error && Date.now() - S.modelsAt[agentId] < ttl) return Promise.resolve(cached);
+  // A failed list is kept for a moment too: screens redraw on every answer, and would ask again at once
+  const ttl = cached && cached.error ? 5e3 : isOpenCode(agentId) ? 10e3 : 180e3;
+  if (!force && cached && Date.now() - (S.modelsAt[agentId] || 0) < ttl) return Promise.resolve(cached);
   if (!S.modelLoads[agentId]) {
     S.modelLoads[agentId] = invoke('get_agent_models', { agent: agentId, force: !!force })
       .then((res) => {
         const empty = !(res && res.models && res.models.length);
+        S.modelsAt[agentId] = Date.now();
         // Keep the last good list on screen when a refresh fails
         if (empty && res && res.error && cached && !cached.error) return cached;
-        S.models[agentId] = res || { models: [], error: 'MODELS_EMPTY' };
-        S.modelsAt[agentId] = Date.now();
-        return S.models[agentId];
+        return (S.models[agentId] = res || { models: [], error: 'MODELS_EMPTY' });
       })
-      .catch((err) => (S.models[agentId] = cached || { models: [], error: String(err) }))
+      .catch((err) => {
+        S.modelsAt[agentId] = Date.now();
+        return (S.models[agentId] = cached || { models: [], error: String(err) });
+      })
       .finally(() => delete S.modelLoads[agentId]);
   }
   return S.modelLoads[agentId];

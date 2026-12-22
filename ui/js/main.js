@@ -10,7 +10,10 @@ async function refreshState(force) {
   }
   stateJob = invoke('get_app_state', { force: !!force })
     .then((st) => {
+      const wasUp = orcaUp();
       S.state = st;
+      // Lists that failed while Orca was closed can be read now
+      if (!wasUp && orcaUp()) for (const id in S.models) if (S.models[id].error) S.modelsAt[id] = 0;
       if (!S.prefs && st.prefs) {
         S.prefs = st.prefs;
         S.theme = st.prefs.theme || 'dark';
@@ -155,7 +158,8 @@ const ACTIONS = {
     closePopover();
     renderHome();
   },
-  send: () => (S.mode === 'new' ? startConversation() : sendMessage()),
+  send: sendNow,
+  mention: openMentions,
   stop: stopChat,
   jump: () => {
     const box = $('#messages');
@@ -249,7 +253,7 @@ document.addEventListener('click', async (e) => {
   if ('copy' in d) return copyText($('code', el.closest('.code')).textContent, el);
   if ('copyMsg' in d) {
     const node = el.closest('.said');
-    return copyText($('.md', node).innerText, el);
+    return copyText($$('.md', node).map((x) => x.innerText).join('\n\n'), el);
   }
   if (d.pop) return openPopover(el, d.pop, d.arg);
   if (d.openId) return openChat(d.openId);
@@ -292,8 +296,11 @@ document.addEventListener('click', async (e) => {
     return saveChain(p);
   }
   if (d.unqueue) {
-    const cmd = S.detail.isRoom ? ['cancel_queued_room_message', { roomId: S.currentId, msgId: d.unqueue }] : ['cancel_queued_message', { id: S.currentId, msgId: d.unqueue }];
-    if (await attempt(() => invoke(...cmd), el)) reloadDetail();
+    if (await attempt(() => invoke('cancel_queued_message', { id: S.currentId, msgId: d.unqueue }), el)) reloadDetail();
+    return;
+  }
+  if (d.sendQueued) {
+    if (await attempt(() => invoke('send_queued_now', { id: S.currentId, msgId: d.sendQueued }), el)) reloadDetail();
     return;
   }
   if (d.approve) {
@@ -358,7 +365,7 @@ document.addEventListener('input', (e) => {
 
 document.addEventListener('keydown', (e) => {
   const mod = e.ctrlKey || e.metaKey;
-  if (e.key === 'Escape') {
+  if (e.key === 'Escape' && !e.defaultPrevented) {
     if (S.popover) closePopover();
     else if (S.hex.state === 'recording') cancelMic();
   } else if (e.key === 'Enter' && e.target.id === 'folderInput') {

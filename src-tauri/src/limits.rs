@@ -1,11 +1,13 @@
 use crate::orca_rpc::{self, now_ms};
 use crate::paths;
 use crate::prefs::UserPrefs;
-use serde_json::{json, Value};
+use parking_lot::Mutex;
+use serde_json::{json, Map, Value};
 use std::collections::HashSet;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::PathBuf;
+use std::sync::OnceLock;
 
 pub fn agent_display_name(id: &str) -> String {
     match id {
@@ -400,18 +402,28 @@ pub fn build_dynamic_limits(
             } else {
                 "unavailable"
             };
+            // Orca keeps the last numbers when it cannot refresh them, e.g. after a sign-in token expired
+            let window = |name: &str| parse_limit_window(raw_obj.and_then(|o| o.get(name)));
+            let (session, weekly) = (window("session"), window("weekly"));
+            let status_code = match (status_code, failure_kind) {
+                ("unavailable", "stale-token") => "after_run",
+                ("unavailable", "network") => "network",
+                (code, _) => code,
+            };
+            let kept = matches!(status_code, "unavailable" | "fetching" | "after_run" | "network") && !(session.is_null() && weekly.is_null());
+            let status_code = if kept { "stale" } else { status_code };
             json!({
                 "id": key,
                 "name": agent_display_name(&key),
                 "monogram": agent_monogram(&key),
-                "available": false,
+                "available": kept,
                 "live": false,
-                "stale": false,
+                "stale": kept,
                 "status": status_code,
                 "source": Value::Null,
-                "plan": Value::Null,
-                "session": Value::Null,
-                "weekly": Value::Null,
+                "plan": if kept { raw_obj.and_then(|o| o.get("planType")).and_then(|v| v.as_str()).map(agent_display_name) } else { None },
+                "session": if kept { session } else { Value::Null },
+                "weekly": if kept { weekly } else { Value::Null },
                 "updatedAt": raw_obj.and_then(|o| o.get("updatedAt")).and_then(|v| v.as_i64()).filter(|&t| t > 0),
                 "errorCode": status_code,
                 "errorText": if raw_error.is_empty() { Value::Null } else { json!(orca_rpc::truncate_clean(raw_error, 160)) },
@@ -431,4 +443,100 @@ pub fn build_dynamic_limits(
         "generatedAt": now_ms(),
         "providers": providers,
     })
+}
+
+static SAVED: OnceLock<Mutex<Map<String, Value>>> = OnceLock::new();
+
+fn saved_file() -> PathBuf {
+    paths::app_data_dir().join("limits.json")
+}
+
+/// Shows the last reading of a provider whose limits cannot be read right now, for the screen only:
+/// decisions about waiting or switching agents never rest on it.
+pub fn with_saved_readings(limits: Value) -> Value {
+    let mut saved = SAVED
+        .get_or_init(|| Mutex::new(crate::storage::load_json(&saved_file()).unwrap_or_default()))
+        .lock();
+    let (limits, changed) = merge_saved(limits, &mut saved);
+    if changed {
+        if let Ok(body) = serde_json::to_string(&*saved) {
+            let _ = crate::storage::atomic_write(&saved_file(), &body);
+        }
+    }
+    limits
+}
+
+const READING: [&str; 4] = ["session", "weekly", "buckets", "plan"];
+
+fn merge_saved(mut limits: Value, saved: &mut Map<String, Value>) -> (Value, bool) {
+    let mut changed = false;
+    for p in limits["providers"].as_array_mut().into_iter().flatten() {
+        let Some(id) = p["id"].as_str().map(str::to_string) else { continue };
+        let status = p["status"].as_str().unwrap_or("").to_string();
+        if p["live"] == json!(true) {
+            let reading: Map<String, Value> = READING.iter().map(|k| (k.to_string(), p[*k].clone())).collect();
+            let reading = Value::Object(reading);
+            if saved.get(&id) != Some(&reading) {
+                saved.insert(id, reading);
+                changed = true;
+            }
+        } else if matches!(status.as_str(), "unavailable" | "fetching" | "after_run" | "network" | "orca_down") {
+            let Some(last) = saved.get(&id) else { continue };
+            for k in READING {
+                p[k] = last[k].clone();
+            }
+            p["available"] = json!(true);
+            p["stale"] = json!(true);
+            p["status"] = json!("stale");
+        } else if matches!(status.as_str(), "signin" | "no_subscription") {
+            // Another account may sign in next: its limits are not these
+            changed |= saved.remove(&id).is_some();
+        }
+    }
+    (limits, changed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn claude(limits: Value) -> Value {
+        let accounts = json!({ "ok": true, "data": { "rateLimits": { "claude": limits } } });
+        let all = build_dynamic_limits(&accounts, &[json!({ "id": "claude" })], true, &UserPrefs::default());
+        all["providers"].as_array().unwrap().iter().find(|p| p["id"] == "claude").unwrap().clone()
+    }
+
+    #[test]
+    fn last_numbers_stay_when_they_cannot_be_refreshed() {
+        let weekly = json!({ "usedPercent": 47, "windowMinutes": 10080, "resetsAt": now_ms() + 1000 });
+        let error = |kind: &str, weekly: Value| {
+            json!({ "status": "error", "session": null, "weekly": weekly, "usageMetadata": { "failureKind": kind } })
+        };
+        let kept = claude(error("stale-token", weekly.clone()));
+        assert_eq!((&kept["status"], &kept["available"]), (&json!("stale"), &json!(true)));
+        assert_eq!(kept["weekly"]["usedPercent"], json!(47.0));
+        assert!(kept["session"].is_null());
+        // Nothing kept, or signed out: no numbers
+        assert_eq!(claude(error("stale-token", Value::Null))["status"], json!("after_run"));
+        assert_eq!(claude(error("stale-token", Value::Null))["available"], json!(false));
+        assert_eq!(claude(error("missing-credentials", weekly))["status"], json!("signin"));
+    }
+
+    #[test]
+    fn a_saved_reading_fills_in_until_the_next_one() {
+        let one = |status: &str, live: bool, used: Value| {
+            let week = if used.is_null() { Value::Null } else { json!({ "usedPercent": used }) };
+            json!({ "providers": [{ "id": "claude", "live": live, "available": live, "stale": false, "status": status,
+                "session": null, "weekly": week, "buckets": [], "plan": "Pro" }] })
+        };
+        let mut saved = Map::new();
+        assert!(merge_saved(one("ok", true, json!(47)), &mut saved).1);
+        assert!(!merge_saved(one("ok", true, json!(47)), &mut saved).1);
+        let (shown, changed) = merge_saved(one("after_run", false, Value::Null), &mut saved);
+        assert_eq!((&shown["providers"][0]["weekly"]["usedPercent"], changed), (&json!(47), false));
+        assert_eq!(shown["providers"][0]["status"], json!("stale"));
+        assert!(merge_saved(one("signin", false, Value::Null), &mut saved).1);
+        let (shown, _) = merge_saved(one("after_run", false, Value::Null), &mut saved);
+        assert_eq!(shown["providers"][0]["available"], json!(false));
+    }
 }

@@ -3,7 +3,7 @@
 /* Start screen: who works, on what, in which folder. */
 
 function defaultPick() {
-  const agents = installedAgents();
+  const agents = shownAgents();
   if (!agents.length) return;
   const usable = (id) => agents.some((a) => a.id === id && a.available);
   S.picked = S.picked.filter((p) => usable(p.agent));
@@ -20,17 +20,15 @@ function savePick() {
   Memo.set('autoRun', S.autoRun);
 }
 
+const ROOM_MODES = ['team', 'equal', 'parallel'];
+const MODE_HINT = { team: 'teamHint', equal: 'equalHint', parallel: 'directHint' };
+
 const folderName = (path) => String(path || '').replace(/[\\/]+$/, '').split(/[\\/]/).pop() || path;
 
 function agentCard(a) {
   const on = S.picked.some((p) => p.agent === a.id);
-  const lim = agentLimit(a.id);
-  let foot = '';
-  if (!a.available) foot = esc(t('signin'));
-  else if (lim && lim.left != null) {
-    const left = Math.round(lim.left);
-    foot = `<span>${esc(t(left ? 'leftOf' : 'limitReached', left))}</span><span class="meter ${levelOf(left)}"><i style="width:${left}%"></i></span>`;
-  } else foot = esc(t('ready'));
+  const pair = limitPair(providerOf(a.id));
+  const foot = !a.available ? esc(t('signin')) : pair.length ? limitCells(pair) : esc(t('ready'));
   return (
     `<button class="agent-card" data-agent="${agentKey(a.id)}" data-pick-agent="${esc(a.id)}" data-focus="pick-${esc(a.id)}" aria-pressed="${on}"${a.available ? '' : ' disabled'} type="button">` +
     `${mark(a.id)}<b>${esc(a.name)}</b><span class="tick">${IC.check}</span><span class="foot">${foot}</span></button>`
@@ -38,10 +36,12 @@ function agentCard(a) {
 }
 
 function homeTop() {
-  const agents = installedAgents();
+  const agents = shownAgents();
+  const hiddenCount = installedAgents().length - agents.length;
   const many = S.picked.length > 1;
   const team = many && S.roomMode === 'team';
-  let html = `<header><h1>${esc(t(many ? 'homeTitleRoom' : 'homeTitle'))}</h1><p>${esc(t(!many ? 'homeHint' : team ? 'teamHint' : 'directHint'))}</p></header>`;
+  const together = many && S.roomMode !== 'parallel';
+  let html = `<header><h1>${esc(t(many ? 'homeTitleRoom' : 'homeTitle'))}</h1><p>${esc(t(many ? MODE_HINT[S.roomMode] : 'homeHint'))}</p></header>`;
   if (S.state && !orcaUp() && orcaStarting()) {
     html += `<div class="notice"><span class="spin s"></span><p>${esc(t('orcaOpening'))}</p></div>`;
   } else if (S.state && !orcaUp()) {
@@ -52,16 +52,17 @@ function homeTop() {
   if (!agents.length) {
     return html + (S.state && !orcaUp() ? '' : `<div class="notice"><span class="spin s"></span><p>${esc(t('loadingAgents'))}</p></div>`);
   }
-  html += `<div class="agents" role="group" aria-label="${esc(t('agents'))}">${agents.map(agentCard).join('')}</div>`;
+  html += `<div class="agents" role="group" aria-label="${esc(t('agents'))}">${agents.map(agentCard).join('')}</div>` +
+    `<button class="btn sm quiet which" data-pop="agents" data-focus="which-agents" type="button">${IC.gear} ${esc(t(hiddenCount ? 'whichAgentsN' : 'whichAgents', hiddenCount))}</button>`;
   if (S.picked.length) {
     html += '<div class="team">';
     if (many) {
-      const modes = ['team', 'parallel']
+      const modes = ROOM_MODES
         .map((m) => `<button data-room-mode="${m}" data-focus="mode-${m}" aria-pressed="${S.roomMode === m}" type="button">${esc(t('mode_' + m))}</button>`)
         .join('');
       html +=
         `<div class="team-top"><div class="tabs" role="group">${modes}</div>` +
-        (team ? `<label class="check"><input type="checkbox" id="autoRun" data-focus="autorun"${S.autoRun ? ' checked' : ''}> ${esc(t('autoRun'))}</label>` : '') +
+        (together ? `<label class="check"><input type="checkbox" id="autoRun" data-focus="autorun"${S.autoRun ? ' checked' : ''}> ${esc(t('autoRun'))}</label>` : '') +
         '</div>';
     }
     html += S.picked
@@ -105,7 +106,7 @@ function renderHome() {
 
 function composerHtml(placeholder) {
   return (
-    `<div class="composer"><div class="queue" id="queue"></div>` +
+    `<div class="composer"><div class="mention" id="mention" role="listbox" hidden></div><div class="queue" id="queue"></div>` +
     `<textarea id="field" class="any" rows="1" placeholder="${esc(placeholder)}" aria-label="${esc(placeholder)}"></textarea>` +
     `<div class="composer-bar"><div class="tools" id="tools"></div><span class="mic-slot" id="micSlot"></span><span class="row" id="sendSlot"></span></div></div>`
   );
@@ -121,12 +122,16 @@ function wireComposer() {
     saveDraft(chatKey(), field.value);
     autosize(field, fieldMax());
     syncSend();
+    suggestMentions();
+    if (S.mode === 'chat') renderTools();
   });
+  field.addEventListener('click', suggestMentions);
+  field.addEventListener('blur', closeMentions);
   field.addEventListener('keydown', (e) => {
+    if (mentionKey(e)) return;
     if (e.key !== 'Enter' || e.shiftKey || e.isComposing || e.keyCode === 229) return;
     e.preventDefault();
-    if (S.mode === 'new') startConversation();
-    else sendMessage();
+    sendNow();
   });
   autosize(field, fieldMax());
   renderMic();
@@ -163,12 +168,26 @@ function showHome(focus) {
   if (focus) $('#field').focus();
 }
 
+/** Sends what is in the box. While recording, the recording is written down first. */
+function sendNow() {
+  if (micHere()) return sendRecording();
+  return S.mode === 'new' ? startConversation() : sendMessage();
+}
+
+const samePath = (a, b) => !!a && !!b && a.replace(/[\\/]+$/, '').toLowerCase() === b.replace(/[\\/]+$/, '').toLowerCase();
+/** Another conversation whose agents are working in this folder right now. */
+const busyInFolder = (path, exceptId) =>
+  (S.sessions || []).find((x) => x.id !== exceptId && x.state === 'working' && samePath(x.workspacePath, path));
+
 async function startConversation() {
   const prompt = (S.drafts.new || '').trim();
   if (S.starting) return;
   if (!prompt) return toast(t('errEmpty'), true);
   if (!S.picked.length) return toast(t('errNoAgents'), true);
   if (!orcaUp()) return toast(t('errOrcaDown'), true);
+
+  const other = busyInFolder(S.workspace);
+  if (other && !(await confirmDialog({ title: t('folderBusyTitle'), body: t('folderBusyBody', other.title || ''), action: t('startAnyway') }))) return;
 
   S.starting = true;
   syncSend();
@@ -181,7 +200,7 @@ async function startConversation() {
           workspace: S.workspace || null,
           prompt,
           mode: S.roomMode,
-          autoExecute: S.roomMode === 'team' && S.autoRun,
+          autoExecute: S.roomMode !== 'parallel' && S.autoRun,
         })
   );
   S.starting = false;

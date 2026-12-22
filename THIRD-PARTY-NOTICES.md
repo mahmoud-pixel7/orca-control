@@ -7,6 +7,10 @@ Orca Control includes or links against the following open-source assets and libr
 - **IBM Plex Sans Arabic** — Copyright © 2017–2024 IBM Corp. Licensed under the SIL Open Font License, Version 1.1.
 - **Instrument Serif** — Copyright © 2023 The Instrument Serif Project Authors. Licensed under the SIL Open Font License, Version 1.1.
 
+## Agent Logos
+
+The logos in `ui/icons/agents/` are trademarks of their owners (OpenAI Codex, Anthropic Claude, Google Antigravity, OpenCode, Nous Research Hermes). They are shown only to identify each agent, are not covered by this project's license, and imply no endorsement.
+
 ## Rust & Tauri Ecosystem
 
 - **Tauri** (`tauri`, `tauri-build`, `tauri-plugin-notification`, `tauri-plugin-single-instance`, `tauri-plugin-window-state`) — MIT / Apache-2.0

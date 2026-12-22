@@ -80,9 +80,9 @@ function renderSidebar() {
     const folder = it.workspace && it.workspace !== '~' ? it.workspace : '';
     const sub = text ? `<span class="${cls}">${esc(text)}</span>` : `<bdi dir="ltr">${esc(folder || it.agentName || agentName(it.agent))}</bdi>`;
     groups.get(group || dayGroup(it.updatedAt || 0)).push(
-      `<button class="chat-row" data-open-id="${esc(it.id)}" aria-current="${S.mode === 'chat' && it.id === S.currentId}" title="${esc(it.title || '')}" type="button">` +
+      `<button class="chat-row${group === 'workingNow' ? ' working' : ''}" data-open-id="${esc(it.id)}" aria-current="${S.mode === 'chat' && it.id === S.currentId}" title="${esc(it.title || '')}" type="button">` +
         `<span class="marks">${marks}</span><span><b class="any">${esc(it.title || t('newChat'))}</b><small>${sub}</small></span>` +
-        `<small>${group === 'workingNow' ? '<span class="dot busy"></span>' : group ? '<span class="dot warn"></span>' : esc(relTime(it.updatedAt))}</small></button>`
+        `<small>${group === 'workingNow' ? `<span class="spin s live" title="${esc(t('workingNow'))}"></span>` : group ? '<span class="dot warn"></span>' : esc(relTime(it.updatedAt))}</small></button>`
     );
   }
   let html = '';
@@ -92,15 +92,7 @@ function renderSidebar() {
 }
 
 /* ---------- Limits ---------- */
-const PROVIDER_AGENT = { opencodeGo: 'opencode' };
-
-function providerLeft(p) {
-  if (!p.available) return null;
-  const used = [p.session, p.weekly, ...(p.buckets || []).map((b) => b.window)].filter((w) => w && w.usedPercent != null);
-  return used.length ? Math.max(0, Math.round(100 - Math.max(...used.map((w) => Number(w.usedPercent))))) : null;
-}
-
-const STATUS_KEYS = { ok: 'live', stale: 'stale', fetching: 'fetching', signin: 'signin', no_subscription: 'noSub', cli_missing: 'cliMissing', orca_down: 'orcaDown' };
+const STATUS_KEYS = { ok: 'live', stale: 'stale', after_run: 'afterRun', network: 'netDown', fetching: 'fetching', signin: 'signin', no_subscription: 'noSub', cli_missing: 'cliMissing', orca_down: 'orcaDown' };
 const limitStatus = (code) => t(STATUS_KEYS[code] || 'unavailable');
 
 function renderLimits() {
@@ -109,18 +101,13 @@ function renderLimits() {
   const busy = $('#limits')._busy;
   paint(
     $('#limits'),
-    `<header><span>${esc(t('limitsLeft'))}</span><button class="icon-btn" data-act="refresh-limits" data-focus="refresh-limits" title="${esc(t('refreshLimits'))}" aria-label="${esc(t('refreshLimits'))}"${busy ? ' disabled' : ''} type="button">${busy ? '<span class="spin s"></span>' : IC.refresh}</button></header>` +
+    `<header><span>${esc(t('limitsUsed'))}</span><button class="icon-btn" data-act="refresh-limits" data-focus="refresh-limits" title="${esc(t('refreshLimits'))}" aria-label="${esc(t('refreshLimits'))}"${busy ? ' disabled' : ''} type="button">${busy ? '<span class="spin s"></span>' : IC.refresh}</button></header>` +
       shown
         .map((p) => {
-          const left = providerLeft(p);
-          const lvl = levelOf(left);
+          const pair = limitPair(p);
           return (
             `<button class="limit-row" data-pop="limit" data-arg="${esc(p.id)}" data-focus="lim-${esc(p.id)}" type="button">` +
-            `<span>${esc(p.name)}</span>` +
-            (left == null
-              ? `<span class="hint">${esc(limitStatus(p.status))}</span>`
-              : `<span class="meter ${lvl}"><i style="width:${left}%"></i></span><em class="${lvl}">${left}%</em>`) +
-            '</button>'
+            `<span dir="ltr">${esc(p.name)}</span>${pair.length ? limitCells(pair) : `<span class="hint">${esc(limitStatus(p.status))}</span>`}</button>`
           );
         })
         .join('')
