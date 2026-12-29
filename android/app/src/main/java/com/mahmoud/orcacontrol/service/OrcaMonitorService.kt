@@ -14,7 +14,6 @@ import androidx.core.app.NotificationCompat
 import com.mahmoud.orcacontrol.MainActivity
 import com.mahmoud.orcacontrol.OrcaApplication
 import com.mahmoud.orcacontrol.R
-import com.mahmoud.orcacontrol.core.model.SessionSummary
 import com.mahmoud.orcacontrol.data.remote.RemoteUnauthorizedException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -27,15 +26,14 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
 /**
- * Lightweight background monitor that watches Orca Control on PC and fires real Android
- * notifications when an agent requests approval, finishes a task, hits a limit, or a plan is ready.
+ * Short-lived background watcher that ONLY runs while the app is minimized AND at least one
+ * agent is actively working on the PC. Automatically stops itself (clearing its notification)
+ * as soon as all active work finishes, the user returns to the app, the user swipes the app away,
+ * or the PC stays unreachable.
  */
 class OrcaMonitorService : Service() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var pollJob: Job? = null
-    private val seenPrompts = mutableSetOf<String>()
-    private val seenPlans = mutableSetOf<String>()
-    private var prevWorking = mapOf<String, SessionSummary>()
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -50,7 +48,13 @@ class OrcaMonitorService : Service() {
             stopSelf()
             return START_NOT_STICKY
         }
-        val initial = buildOngoingNotification(getString(R.string.notif_monitor_idle))
+        val app = application as? OrcaApplication
+        if (app?.isForeground == true) {
+            stopSelf()
+            return START_NOT_STICKY
+        }
+        val activeCount = intent?.getIntExtra(EXTRA_ACTIVE_COUNT, 1)?.coerceAtLeast(1) ?: 1
+        val initial = buildOngoingNotification(getString(R.string.notif_monitor_working, activeCount))
         if (Build.VERSION.SDK_INT >= 29) {
             startForeground(ONGOING_ID, initial, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
         } else {
@@ -59,13 +63,26 @@ class OrcaMonitorService : Service() {
         if (pollJob == null) {
             pollJob = scope.launch { monitorLoop() }
         }
-        return START_STICKY
+        // START_NOT_STICKY ensures Android never resurrects a lingering notification at random times.
+        return START_NOT_STICKY
+    }
+
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        // User swiped the app away from Recents — stop the active watcher cleanly.
+        stopSelf()
+        super.onTaskRemoved(rootIntent)
+    }
+
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        // Required on Android 15+ (SDK 35+) for dataSync foreground services to avoid OS crash.
+        stopSelf()
     }
 
     override fun onDestroy() {
         isRunning = false
         pollJob?.cancel()
         scope.cancel()
+        runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
         super.onDestroy()
     }
 
@@ -73,76 +90,62 @@ class OrcaMonitorService : Service() {
         val app = application as OrcaApplication
         val nm = getSystemService(NotificationManager::class.java)
         var backoffMs = 8_000L
+        var consecutiveIdle = 0
+        var consecutiveOffline = 0
+
         while (scope.isActive) {
+            if (app.isForeground) {
+                stopSelf()
+                return
+            }
             try {
                 val prefs = app.prefsRepo.preferences.first()
                 val token = app.prefsRepo.loadToken()
-                if (!prefs.backgroundMonitorEnabled || token.isNullOrBlank() || prefs.pcHosts.isEmpty()) {
+                if (!prefs.notificationsEnabled || !prefs.backgroundMonitorEnabled || token.isNullOrBlank() || prefs.pcHosts.isEmpty()) {
                     stopSelf()
                     return
                 }
                 val state = app.remote.getAppState(prefs.pcHosts, prefs.lastWorkingHost, prefs.pcPort, token, false)
                 val sessions = app.remote.getSessions(prefs.pcHosts, prefs.lastWorkingHost, prefs.pcPort, token, false)
                 backoffMs = 8_000L
+                consecutiveOffline = 0
 
-                val workingNow = sessions.filter { it.live && (it.state == "working" || it.state == "waiting") }
-                val summaryText = if (workingNow.isNotEmpty()) {
-                    getString(R.string.notif_monitor_working, workingNow.size)
+                val workingNow = OrcaAlertDispatcher.processAndNotify(
+                    context = this,
+                    state = state,
+                    sessions = sessions,
+                    allowAlerts = prefs.notificationsEnabled && !app.isForeground,
+                )
+
+                if (workingNow.isNotEmpty()) {
+                    consecutiveIdle = 0
+                    nm?.notify(
+                        ONGOING_ID,
+                        buildOngoingNotification(getString(R.string.notif_monitor_working, workingNow.size)),
+                    )
                 } else {
-                    getString(R.string.notif_monitor_idle)
+                    consecutiveIdle++
+                    // Wait one brief grace cycle (15s) in case a multi-agent room launches its next round,
+                    // then shut down automatically so no ongoing notification lingers when nothing is running.
+                    if (consecutiveIdle >= 2) {
+                        stopSelf()
+                        return
+                    }
+                    nm?.notify(ONGOING_ID, buildOngoingNotification(getString(R.string.notif_monitor_idle)))
+                    backoffMs = 15_000L
                 }
-                nm.notify(ONGOING_ID, buildOngoingNotification(summaryText))
-
-                if (prefs.notificationsEnabled && !app.isForeground) {
-                    // 1. Approval / Question prompts
-                    val activePromptKeys = mutableSetOf<String>()
-                    state.pendingPrompts.forEach { p ->
-                        val key = "${p.sessionId}:${p.itemId}"
-                        activePromptKeys += key
-                        if (seenPrompts.add(key)) {
-                            fireAlert(
-                                nm,
-                                key.hashCode(),
-                                getString(R.string.notif_agent_waiting, p.agentName),
-                                p.title.ifBlank { p.sessionTitle },
-                                p.id,
-                            )
-                        }
-                    }
-                    seenPrompts.retainAll(activePromptKeys)
-
-                    // 2. Plan ready for approval in rooms
-                    val activePlanKeys = mutableSetOf<String>()
-                    sessions.filter { it.live && it.awaitingGo }.forEach { s ->
-                        val key = "${s.id}:${s.updatedAt}"
-                        activePlanKeys += key
-                        if (seenPlans.add(key)) {
-                            fireAlert(nm, key.hashCode(), getString(R.string.notif_plan_ready), s.title, s.id)
-                        }
-                    }
-                    seenPlans.retainAll(activePlanKeys)
-
-                    // 3. Previously working chats that just finished or hit an error/limit
-                    val byId = sessions.associateBy { it.id }
-                    prevWorking.forEach { (id, old) ->
-                        val now = byId[id] ?: return@forEach
-                        if (now.state != "working" && now.state != "waiting" && now.state != "waiting_reset") {
-                            val title = if (now.state == "error" || now.state == "limit") {
-                                getString(R.string.notif_agent_issue, old.agentName.ifBlank { old.title })
-                            } else {
-                                getString(R.string.notif_agent_done, old.agentName.ifBlank { old.title })
-                            }
-                            fireAlert(nm, ("done:$id:${now.updatedAt}").hashCode(), title, now.title, id)
-                        }
-                    }
-                }
-                prevWorking = workingNow.associateBy { it.id }
             } catch (_: RemoteUnauthorizedException) {
                 stopSelf()
                 return
             } catch (_: Exception) {
-                nm.notify(ONGOING_ID, buildOngoingNotification(getString(R.string.notif_monitor_offline)))
-                backoffMs = (backoffMs * 2).coerceAtMost(30_000L)
+                consecutiveOffline++
+                if (consecutiveOffline >= 3) {
+                    // PC is offline or unreachable — stop cleanly instead of holding a stuck notification forever.
+                    stopSelf()
+                    return
+                }
+                nm?.notify(ONGOING_ID, buildOngoingNotification(getString(R.string.notif_monitor_offline)))
+                backoffMs = (backoffMs * 2).coerceAtMost(20_000L)
             }
             delay(backoffMs)
         }
@@ -152,7 +155,19 @@ class OrcaMonitorService : Service() {
         val openIntent = Intent(this, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
         }
-        val pi = PendingIntent.getActivity(this, 0, openIntent, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+        val pi = PendingIntent.getActivity(
+            this,
+            0,
+            openIntent,
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+        val stopIntent = Intent(this, OrcaMonitorService::class.java).apply { action = ACTION_STOP }
+        val stopPi = PendingIntent.getService(
+            this,
+            1,
+            stopIntent,
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
         return NotificationCompat.Builder(this, CHANNEL_MONITOR)
             .setSmallIcon(R.drawable.ic_stat_orca)
             .setContentTitle(getString(R.string.notif_monitor_title))
@@ -160,30 +175,15 @@ class OrcaMonitorService : Service() {
             .setOngoing(true)
             .setSilent(true)
             .setContentIntent(pi)
+            .addAction(0, getString(R.string.notif_monitor_stop), stopPi)
             .build()
-    }
-
-    private fun fireAlert(nm: NotificationManager, id: Int, title: String, body: String, chatId: String) {
-        val intent = Intent(this, MainActivity::class.java).apply {
-            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
-            putExtra(EXTRA_CHAT_ID, chatId)
-        }
-        val pi = PendingIntent.getActivity(this, id, intent, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
-        val notif = NotificationCompat.Builder(this, CHANNEL_ALERTS)
-            .setSmallIcon(R.drawable.ic_stat_orca)
-            .setContentTitle(title)
-            .setContentText(body)
-            .setPriority(NotificationCompat.PRIORITY_HIGH)
-            .setAutoCancel(true)
-            .setContentIntent(pi)
-            .build()
-        nm.notify(id, notif)
     }
 
     companion object {
         const val CHANNEL_MONITOR = "orca_monitor"
         const val CHANNEL_ALERTS = "orca_alerts"
         const val EXTRA_CHAT_ID = "open_chat_id"
+        private const val EXTRA_ACTIVE_COUNT = "active_count"
         private const val ONGOING_ID = 1001
         private const val ACTION_STOP = "com.mahmoud.orcacontrol.STOP_MONITOR"
 
@@ -191,20 +191,31 @@ class OrcaMonitorService : Service() {
             private set
 
         fun ensureChannels(context: Context) {
-            val nm = context.getSystemService(NotificationManager::class.java)
+            val nm = context.getSystemService(NotificationManager::class.java) ?: return
             nm.createNotificationChannel(
-                NotificationChannel(CHANNEL_MONITOR, context.getString(R.string.notif_channel_monitor), NotificationManager.IMPORTANCE_LOW).apply {
+                NotificationChannel(
+                    CHANNEL_MONITOR,
+                    context.getString(R.string.notif_channel_monitor),
+                    NotificationManager.IMPORTANCE_LOW,
+                ).apply {
                     setShowBadge(false)
                 },
             )
             nm.createNotificationChannel(
-                NotificationChannel(CHANNEL_ALERTS, context.getString(R.string.notif_channel_alerts), NotificationManager.IMPORTANCE_HIGH),
+                NotificationChannel(
+                    CHANNEL_ALERTS,
+                    context.getString(R.string.notif_channel_alerts),
+                    NotificationManager.IMPORTANCE_HIGH,
+                ),
             )
         }
 
-        fun start(context: Context) {
+        fun startForActiveWork(context: Context, activeCount: Int) {
+            if (activeCount <= 0) return
             ensureChannels(context)
-            val intent = Intent(context, OrcaMonitorService::class.java)
+            val intent = Intent(context, OrcaMonitorService::class.java).apply {
+                putExtra(EXTRA_ACTIVE_COUNT, activeCount)
+            }
             runCatching { context.startForegroundService(intent) }
         }
 

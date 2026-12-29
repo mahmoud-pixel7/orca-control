@@ -204,7 +204,8 @@
     <string name="disconnect_pc_body">هتحتاج تصوّر الـ QR كود تاني عشان تتصل.</string>
     <string name="section_alerts">التنبيهات</string>
     <string name="notify_enabled">نبّهني لما وكيل يخلّص أو يستنى ردي</string>
-    <string name="background_monitor">استمرار المراقبة في الخلفية</string>
+    <string name="background_monitor">متابعة المهام الشغالة في الخلفية</string>
+    <string name="background_monitor_desc">يظهر إشعار مؤقت بس وقت وجود شغل شغال، ويختفي لوحده أول ما يخلّص</string>
     <string name="section_general">عام</string>
     <string name="permissions">الأذونات</string>
     <string name="language">اللغة</string>
@@ -273,16 +274,28 @@
     <string name="about_description">تطبيق موبايل للتحكم في أوركا كنترول على الكمبيوتر: متابعة المحادثات والغرف والموافقة على الخطط والأذونات وحدود الاستخدام من موبايلك.</string>
 
     <!-- Notifications -->
-    <string name="notif_channel_monitor">المراقبة في الخلفية</string>
+    <string name="notif_channel_monitor">متابعة المهام الجارية</string>
     <string name="notif_channel_alerts">تنبيهات الوكلاء</string>
-    <string name="notif_monitor_title">أوركا كنترول متصل</string>
+    <string name="notif_monitor_title">أوركا كنترول</string>
     <string name="notif_monitor_working">%1$d شغالين دلوقتي</string>
-    <string name="notif_monitor_idle">بيتابع التحديثات من الكمبيوتر</string>
-    <string name="notif_monitor_offline">في انتظار الاتصال بالكمبيوتر…</string>
+    <string name="notif_monitor_idle">المهمة بتخلّص…</string>
+    <string name="notif_monitor_offline">الاتصال بالكمبيوتر اتقطع مؤقتاً…</string>
+    <string name="notif_monitor_stop">إيقاف</string>
     <string name="notif_agent_waiting">%1$s مستني ردك</string>
     <string name="notif_agent_done">%1$s خلّص</string>
     <string name="notif_plan_ready">الخطة مستنية موافقتك</string>
     <string name="notif_agent_issue">%1$s وقف أو الحد خلص</string>
+
+    <!-- Visuals & Errors -->
+    <string name="visual_title">معاينة تفاعلية</string>
+    <string name="visual_expand">تكبير</string>
+    <string name="visual_loading">جارٍ تحميل المعاينة…</string>
+    <string name="visual_unavailable">المعاينة غير متاحة دلوقتي</string>
+    <string name="image_unavailable">تعذّر تحميل الصورة</string>
+    <string name="err_orca_down">أوركا مقفولة على الكمبيوتر. شغّلها وجرّب تاني.</string>
+    <string name="err_orca_timeout">أوركا اتأخرت في الرد. جرّب تاني كمان شوية.</string>
+    <string name="err_chat_reloading">المحادثة بتتحدّث دلوقتي، جرّب تاني كمان لحظة.</string>
+    <string name="err_action_failed">ما قدرناش ننفّذ الطلب، جرّب تاني.</string>
 
     <!-- Diagnostics Center -->
     <string name="export_diagnostic_report">تصدير تقرير التشخيص</string>

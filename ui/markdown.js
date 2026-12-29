@@ -9,12 +9,53 @@ window.MD = (function () {
       .replace(/>/g, '&gt;')
       .replace(/"/g, '&quot;');
 
+  function parseAttrs(raw) {
+    const attrs = {};
+    const re = /([a-zA-Z_-]+)\s*=\s*(?:"([^"]*)"|'([^']*)')/g;
+    let m;
+    while ((m = re.exec(raw)) !== null) {
+      attrs[m[1].toLowerCase()] = m[2] != null ? m[2] : m[3] || '';
+    }
+    return attrs;
+  }
+
+  function matchVisualLine(line) {
+    const t = String(line || '').trim();
+    const orca = t.match(/^::orca-visual\{([^}\n]*)\}$/);
+    if (orca) {
+      const a = parseAttrs(orca[1]);
+      if (a.file) return { kind: 'orca', file: a.file.trim(), title: (a.title || '').trim() };
+    }
+    const embed = t.match(/^<agent-embed\b([^>\n]*?)(?:\/>|>\s*<\/agent-embed>)$/i);
+    if (embed) {
+      const a = parseAttrs(embed[1]);
+      if (a.src) return { kind: 'embed', src: a.src.trim(), title: (a.title || '').trim() };
+    }
+    return null;
+  }
+
+  function isImagePath(src) {
+    const clean = String(src || '').split(/[?#]/)[0].trim().toLowerCase();
+    return /\.(png|jpe?g|gif|webp|avif|bmp|svg)$/.test(clean) || clean.startsWith('data:image/');
+  }
+
   function inline(raw) {
     const kept = [];
     const keep = (html) => `\u0000${kept.push(html) - 1}\u0000`;
     let s = String(raw).replace(/\u0000/g, '');
     s = s.replace(/(`+)(.+?)\1(?!`)/g, (_, _t, c) => keep(`<code>${esc(c.trim() || c)}</code>`));
-    s = s.replace(/!?\[([^\]\n]+)\]\((https?:\/\/[^\s)]+(?:\([^\s)]*\)[^\s)]*)*)(?:\s+"[^"]*")?\)/g, (_, label, url) =>
+    // Markdown images: web images render directly; local image files are hydrated safely by chat.js
+    s = s.replace(/!\[([^\]\n]*)\]\(([^)\n]+?)(?:\s+"[^"]*")?\)/g, (_, alt, rawSrc) => {
+      const src = rawSrc.trim().replace(/^<|>$/g, '');
+      if (/^(https?:\/\/|data:image\/)/i.test(src)) {
+        return keep(`<span class="chat-img-wrap"><img class="chat-img" src="${esc(src)}" alt="${esc(alt)}" loading="lazy"></span>`);
+      }
+      if (isImagePath(src)) {
+        return keep(`<span class="chat-img-wrap" data-local-img="${esc(src)}"><img class="chat-img" alt="${esc(alt)}" loading="lazy"></span>`);
+      }
+      return keep(`<code title="${esc(src)}">${esc(alt || src)}</code>`);
+    });
+    s = s.replace(/\[([^\]\n]+)\]\((https?:\/\/[^\s)]+(?:\([^\s)]*\)[^\s)]*)*)(?:\s+"[^"]*")?\)/g, (_, label, url) =>
       keep(`<a href="${esc(url)}" title="${esc(url)}">${esc(label)}</a>`)
     );
     // A link to a file on disk: show its name, the path stays in the tooltip
@@ -72,14 +113,26 @@ window.MD = (function () {
     const out = [];
     let i = 0;
     const special = (l, next) =>
-      !l.trim() || FENCE.test(l) || /^\s*#{1,6}\s+\S/.test(l) || /^\s*>/.test(l) || ITEM.test(l) ||
+      !l.trim() || FENCE.test(l) || !!matchVisualLine(l) || /^\s*#{1,6}\s+\S/.test(l) || /^\s*>/.test(l) || ITEM.test(l) ||
       /^\s*([-*_])(\s*\1){2,}\s*$/.test(l) || (l.includes('|') && isRule(next));
     const isRule = (l) => !!l && l.includes('-') && l.includes('|') && /^[\s|:-]+$/.test(l);
 
     while (i < lines.length) {
       const line = lines[i];
       const fence = line.match(FENCE);
+      const vis = matchVisualLine(line);
       if (!line.trim()) {
+        i++;
+      } else if (vis) {
+        if (vis.kind === 'orca') {
+          out.push(
+            `<div class="visual-box" data-visual-kind="orca" data-visual-file="${esc(vis.file)}" data-visual-title="${esc(vis.title)}"></div>`
+          );
+        } else {
+          out.push(
+            `<div class="visual-box" data-visual-kind="embed" data-visual-src="${esc(vis.src)}" data-visual-title="${esc(vis.title)}"></div>`
+          );
+        }
         i++;
       } else if (fence) {
         const body = [];

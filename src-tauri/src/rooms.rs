@@ -3379,6 +3379,12 @@ pub fn get_room_detail(room_id: &str) -> Result<Value, String> {
                 "id": m.id,
                 "role": m.role,
                 "agent": m.agent,
+                "sessionId": m.agent.as_deref().and_then(|ag| {
+                    room.participants
+                        .iter()
+                        .find(|p| p.agent == ag)
+                        .and_then(|p| p.orca_session_id.as_deref())
+                }),
                 "agentName": m.agent.as_deref().map(agent_display_name),
                 "monogram": m.agent.as_deref().map(agent_monogram),
                 "model": m.model,

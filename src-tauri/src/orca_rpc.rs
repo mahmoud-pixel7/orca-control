@@ -611,7 +611,7 @@ where
         items.drain(..items.len() - HISTORY_CACHE_ITEMS);
         has_older = true;
     }
-    if items.len() > HISTORY_PAGE_MAX {
+    if !items.is_empty() {
         let mut guard = cache.lock();
         guard.insert(
             session_id.to_string(),
@@ -626,6 +626,20 @@ where
     page["items"] = Value::Array(items);
     page["hasOlder"] = Value::Bool(has_older);
     Ok(page)
+}
+
+/// Returns the last successfully loaded history page for a session when Orca temporarily reports
+/// that the live journal is closed or replaced.
+pub fn cached_history_page(session_id: &str) -> Option<Value> {
+    let cache = HISTORY.get()?;
+    let guard = cache.lock();
+    let known = guard.get(session_id)?;
+    Some(json!({
+        "epoch": known.epoch,
+        "working": false,
+        "hasOlder": known.has_older,
+        "items": known.items,
+    }))
 }
 
 /// Calls off Orca's own "continue after the limit resets" for this chat. Rooms and stopped chats

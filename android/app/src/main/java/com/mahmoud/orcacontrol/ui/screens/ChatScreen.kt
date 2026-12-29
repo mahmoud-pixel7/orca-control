@@ -20,6 +20,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -76,6 +77,7 @@ import com.mahmoud.orcacontrol.R
 import com.mahmoud.orcacontrol.core.model.AgentModelsCatalog
 import com.mahmoud.orcacontrol.core.model.AppPreferences
 import com.mahmoud.orcacontrol.core.model.AppStateSnapshot
+import com.mahmoud.orcacontrol.core.model.ChatImageData
 import com.mahmoud.orcacontrol.core.model.ChatItem
 import com.mahmoud.orcacontrol.core.model.ConnectionState
 import com.mahmoud.orcacontrol.core.model.PcTranscribeResult
@@ -83,7 +85,9 @@ import com.mahmoud.orcacontrol.core.model.PcVoiceStatus
 import com.mahmoud.orcacontrol.core.model.PendingPrompt
 import com.mahmoud.orcacontrol.core.model.RoomParticipant
 import com.mahmoud.orcacontrol.core.model.SessionDetail
+import com.mahmoud.orcacontrol.core.model.VisualDocument
 import com.mahmoud.orcacontrol.ui.components.AgentMark
+import com.mahmoud.orcacontrol.ui.components.ChatImageCard
 import com.mahmoud.orcacontrol.ui.components.MarkdownBlock
 import com.mahmoud.orcacontrol.ui.components.OrcaAlertPanel
 import com.mahmoud.orcacontrol.ui.components.OrcaDivider
@@ -135,6 +139,8 @@ fun ChatScreen(
     onContinueArchive: (prompt: String, workspace: String?, agent: String?) -> Unit,
     onCopied: () -> Unit,
     onTranscribePc: suspend (ByteArray, String, String?) -> Result<PcTranscribeResult>,
+    onLoadVisual: suspend (kind: String, sessionId: String?, file: String?, src: String?, theme: String, visualId: String) -> Result<VisualDocument>,
+    onLoadChatImage: suspend (sessionId: String?, src: String, workspacePath: String?) -> Result<ChatImageData>,
     onVoiceToast: (String) -> Unit,
     onRefreshPermissions: () -> Unit,
 ) {
@@ -296,12 +302,16 @@ fun ChatScreen(
                 contentPadding = PaddingValues(horizontal = 14.dp, vertical = 14.dp),
                 verticalArrangement = Arrangement.spacedBy(14.dp),
             ) {
-                items(detail.items, key = { "${it.id}_${it.at}_${it.type}" }) { item ->
+                itemsIndexed(detail.items, key = { idx, item -> "${idx}_${item.id}_${item.type}" }) { _, item ->
                     TranscriptItemCard(
                         item = item,
                         defaultAgent = detail.agent,
+                        defaultSessionId = detail.sessionId,
+                        workspacePath = detail.workspacePath,
                         busy = busy || detail.working,
                         onDoIdeas = onDoIdeas,
+                        onLoadVisual = onLoadVisual,
+                        onLoadChatImage = onLoadChatImage,
                         onCopied = onCopied,
                     )
                 }
@@ -590,12 +600,17 @@ fun ChatScreen(
 private fun TranscriptItemCard(
     item: ChatItem,
     defaultAgent: String?,
+    defaultSessionId: String?,
+    workspacePath: String?,
     busy: Boolean,
     onDoIdeas: (String, List<Int>) -> Unit,
+    onLoadVisual: suspend (kind: String, sessionId: String?, file: String?, src: String?, theme: String, visualId: String) -> Result<VisualDocument>,
+    onLoadChatImage: suspend (sessionId: String?, src: String, workspacePath: String?) -> Result<ChatImageData>,
     onCopied: () -> Unit,
 ) {
     val colors = LocalOrcaColors.current
     val clipboard = LocalClipboardManager.current
+    val effectiveSessionId = item.sessionId ?: defaultSessionId
 
     when {
         item.type == "divider" -> {
@@ -629,11 +644,23 @@ private fun TranscriptItemCard(
         }
         item.role == "user" -> {
             Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.CenterEnd) {
-                Box(
+                Column(
                     Modifier.fillMaxWidth(0.86f).clip(RoundedCornerShape(16.dp, 16.dp, 4.dp, 16.dp))
                         .background(colors.raised).padding(horizontal = 14.dp, vertical = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    Text(item.text, style = OrcaType.callout.copy(textDirection = TextDirection.Content), color = colors.text)
+                    if (item.text.isNotBlank()) {
+                        Text(item.text, style = OrcaType.callout.copy(textDirection = TextDirection.Content), color = colors.text)
+                    }
+                    item.images.forEach { img ->
+                        ChatImageCard(
+                            src = img.src,
+                            alt = img.alt,
+                            sessionId = effectiveSessionId,
+                            workspacePath = workspacePath,
+                            onLoadChatImage = onLoadChatImage,
+                        )
+                    }
                 }
             }
         }
@@ -679,7 +706,25 @@ private fun TranscriptItemCard(
                         },
                     )
                 }
-                MarkdownBlock(item.text, onCopied = onCopied)
+                if (item.text.isNotBlank()) {
+                    MarkdownBlock(
+                        text = item.text,
+                        sessionId = effectiveSessionId,
+                        workspacePath = workspacePath,
+                        onLoadVisual = onLoadVisual,
+                        onLoadChatImage = onLoadChatImage,
+                        onCopied = onCopied,
+                    )
+                }
+                item.images.forEach { img ->
+                    ChatImageCard(
+                        src = img.src,
+                        alt = img.alt,
+                        sessionId = effectiveSessionId,
+                        workspacePath = workspacePath,
+                        onLoadChatImage = onLoadChatImage,
+                    )
+                }
             }
         }
     }

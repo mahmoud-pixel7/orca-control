@@ -36,7 +36,10 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.repeatOnLifecycle
 import com.mahmoud.orcacontrol.R
 import com.mahmoud.orcacontrol.core.model.ConnectionState
 import com.mahmoud.orcacontrol.service.OrcaMonitorService
@@ -120,18 +123,41 @@ fun OrcaApp(
         }
     }
 
-    // Live polling while app is open
-    LaunchedEffect(isPaired, subRoute, activeChatId) {
+    // Live polling ONLY while the app is visible on screen (pauses completely when minimized/locked)
+    val lifecycleOwner = LocalLifecycleOwner.current
+    LaunchedEffect(lifecycleOwner, isPaired, subRoute, activeChatId) {
         if (!isPaired) return@LaunchedEffect
-        var tick = 0
-        while (true) {
-            delay(if (subRoute == SubRoute.CHAT) 2_000L else 4_500L)
-            tick++
-            if (subRoute == SubRoute.CHAT && !activeChatId.isNullOrBlank()) {
-                viewModel.loadSessionDetail(activeChatId!!, showSpinner = false)
+        lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            var tick = 0
+            var offlineStep = 0
+            while (true) {
+                val isOffline = viewModel.connection.value == ConnectionState.OFFLINE
+                val waitMs = if (isOffline) {
+                    offlineStep = (offlineStep + 1).coerceAtMost(3)
+                    when (offlineStep) {
+                        1 -> 6_000L
+                        2 -> 12_000L
+                        else -> 20_000L
+                    }
+                } else {
+                    offlineStep = 0
+                    if (subRoute == SubRoute.CHAT) 2_200L else 4_500L
+                }
+                delay(waitMs)
+                tick++
+                if (isOffline) {
+                    viewModel.refreshAll(false)
+                    continue
+                }
+                if (subRoute == SubRoute.CHAT && !activeChatId.isNullOrBlank()) {
+                    viewModel.loadSessionDetail(activeChatId!!, showSpinner = false)
+                }
+                if (tick % 4 == 0) {
+                    viewModel.refreshAll(false)
+                } else if (tick % 2 == 0) {
+                    viewModel.refreshSessionsOnly(false)
+                }
             }
-            if (tick % 2 == 0) viewModel.refreshSessionsOnly(false)
-            if (tick % 4 == 0) viewModel.refreshAll(false)
         }
     }
 
@@ -202,6 +228,8 @@ fun OrcaApp(
                     },
                     onCopied = { viewModel.showToast(copiedText) },
                     onTranscribePc = viewModel::transcribeAudioOnPc,
+                    onLoadVisual = viewModel::loadVisual,
+                    onLoadChatImage = viewModel::loadChatImage,
                     onVoiceToast = viewModel::showToast,
                     onRefreshPermissions = viewModel::refreshPermissions,
                 )
@@ -306,15 +334,15 @@ fun OrcaApp(
 
         // Back-button Exit Confirmation Menu (Close completely vs Keep in background vs Cancel)
         if (showExitDialog) {
-            val monitorRunning = OrcaMonitorService.isRunning || (isPaired && prefs.backgroundMonitorEnabled)
+            val monitorEnabled = isPaired && prefs.notificationsEnabled && prefs.backgroundMonitorEnabled
             OrcaAlertPanel(
                 title = stringResource(R.string.exit_dialog_title),
                 tag = "exit_dialog",
-                message = stringResource(if (monitorRunning) R.string.exit_dialog_message else R.string.exit_dialog_message_simple),
+                message = stringResource(if (monitorEnabled) R.string.exit_dialog_message else R.string.exit_dialog_message_simple),
                 cancel = stringResource(R.string.cancel),
                 confirm = stringResource(R.string.exit_close_completely),
                 confirmColor = colors.danger,
-                secondaryAction = if (monitorRunning) {
+                secondaryAction = if (monitorEnabled) {
                     stringResource(R.string.exit_keep_background) to {
                         showExitDialog = false
                         activity?.moveTaskToBack(true)

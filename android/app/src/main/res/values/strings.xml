@@ -204,7 +204,8 @@
     <string name="disconnect_pc_body">You will need to scan the QR code again to reconnect.</string>
     <string name="section_alerts">Notifications</string>
     <string name="notify_enabled">Alert when agent finishes or needs me</string>
-    <string name="background_monitor">Keep monitoring in background</string>
+    <string name="background_monitor">Watch active tasks in background</string>
+    <string name="background_monitor_desc">Shows a temporary notice only while an agent is running, then clears automatically</string>
     <string name="section_general">General</string>
     <string name="permissions">Permissions</string>
     <string name="language">Language</string>
@@ -273,16 +274,28 @@
     <string name="about_description">Mobile companion for Orca Control on Windows. Control sessions, rooms, plans, approvals, and usage limits from your phone.</string>
 
     <!-- Notifications -->
-    <string name="notif_channel_monitor">Background connection</string>
+    <string name="notif_channel_monitor">Active task watcher</string>
     <string name="notif_channel_alerts">Agent alerts</string>
-    <string name="notif_monitor_title">Orca Control connected</string>
+    <string name="notif_monitor_title">Orca Control</string>
     <string name="notif_monitor_working">%1$d active now</string>
-    <string name="notif_monitor_idle">Watching your PC for updates</string>
-    <string name="notif_monitor_offline">Waiting for PC connection…</string>
+    <string name="notif_monitor_idle">Wrapping up…</string>
+    <string name="notif_monitor_offline">Connection to PC interrupted…</string>
+    <string name="notif_monitor_stop">Stop</string>
     <string name="notif_agent_waiting">%1$s is waiting for you</string>
     <string name="notif_agent_done">%1$s finished</string>
     <string name="notif_plan_ready">Plan is ready for your approval</string>
     <string name="notif_agent_issue">%1$s stopped or hit a limit</string>
+
+    <!-- Visuals & Errors -->
+    <string name="visual_title">Interactive preview</string>
+    <string name="visual_expand">Expand</string>
+    <string name="visual_loading">Loading preview…</string>
+    <string name="visual_unavailable">Preview is unavailable right now</string>
+    <string name="image_unavailable">Could not load image</string>
+    <string name="err_orca_down">Orca is off on your PC. Start it and try again.</string>
+    <string name="err_orca_timeout">Orca took too long to respond. Try again shortly.</string>
+    <string name="err_chat_reloading">Chat is refreshing. Please try again in a moment.</string>
+    <string name="err_action_failed">Could not complete the request. Try again.</string>
 
     <!-- Diagnostics Center -->
     <string name="export_diagnostic_report">Export diagnostic report</string>

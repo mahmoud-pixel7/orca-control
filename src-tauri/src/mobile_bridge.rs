@@ -15,6 +15,7 @@ use crate::prefs;
 use crate::rooms::{self, ParticipantSpec};
 use crate::sessions;
 use crate::storage;
+use crate::visuals;
 use base64::Engine;
 use parking_lot::{Mutex, RwLock};
 use qrcode::{render::svg, QrCode};
@@ -311,6 +312,65 @@ pub fn open_tailscale_gui() -> Result<Value, String> {
     Err("TAILSCALE_NOT_INSTALLED".to_string())
 }
 
+fn is_virtual_adapter_name(header: &str) -> bool {
+    let lower = header.to_ascii_lowercase();
+    [
+        "vethernet",
+        "wsl",
+        "hyper-v",
+        "default switch",
+        "docker",
+        "vmware",
+        "virtualbox",
+        "vbox",
+        "bluetooth",
+        "loopback",
+        "npcap",
+        "teredo",
+        "isatap",
+        "tailscale",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw))
+}
+
+fn parse_lan_ips_from_ipconfig(text: &str, tailscale_ip: Option<&str>) -> Vec<String> {
+    let mut ips = Vec::new();
+    let mut skip_adapter = false;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        // Adapter section header starts at column 0 and ends with ':'
+        if !line.starts_with(' ') && !line.starts_with('\t') && trimmed.ends_with(':') {
+            skip_adapter = is_virtual_adapter_name(trimmed);
+            continue;
+        }
+        if skip_adapter || !trimmed.contains("IPv4") {
+            continue;
+        }
+        if let Some((_, rhs)) = trimmed.split_once(':') {
+            let cand = rhs
+                .trim()
+                .split(|c: char| !c.is_ascii_digit() && c != '.')
+                .next()
+                .unwrap_or("");
+            if let Ok(v4) = cand.parse::<Ipv4Addr>() {
+                let o = v4.octets();
+                let is_lan = o[0] == 10
+                    || (o[0] == 172 && (16..=31).contains(&o[1]))
+                    || (o[0] == 192 && o[1] == 168);
+                let s = v4.to_string();
+                if is_lan && tailscale_ip != Some(s.as_str()) && !ips.contains(&s) {
+                    ips.push(s);
+                }
+            }
+        }
+    }
+    ips
+}
+
 fn detect_lan_ips(tailscale_ip: Option<&str>) -> Vec<String> {
     let mut ips = Vec::new();
     // Fast primary LAN IPv4 probe via UDP connect (does not transmit any packet).
@@ -330,7 +390,7 @@ fn detect_lan_ips(tailscale_ip: Option<&str>) -> Vec<String> {
             }
         }
     }
-    // Also parse `ipconfig` for any additional private LAN IPv4s (e.g., Wi-Fi alongside Ethernet).
+    // Parse `ipconfig` for physical LAN adapters only (skipping Hyper-V, WSL, Docker, VMware, etc.).
     if let Ok(out) = Command::new("ipconfig")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -339,30 +399,32 @@ fn detect_lan_ips(tailscale_ip: Option<&str>) -> Vec<String> {
         .output()
     {
         let text = String::from_utf8_lossy(&out.stdout);
-        for line in text.lines() {
-            if !line.contains("IPv4") {
-                continue;
-            }
-            if let Some((_, rhs)) = line.split_once(':') {
-                let cand = rhs
-                    .trim()
-                    .split(|c: char| !c.is_ascii_digit() && c != '.')
-                    .next()
-                    .unwrap_or("");
-                if let Ok(v4) = cand.parse::<Ipv4Addr>() {
-                    let o = v4.octets();
-                    let is_lan = o[0] == 10
-                        || (o[0] == 172 && (16..=31).contains(&o[1]))
-                        || (o[0] == 192 && o[1] == 168);
-                    let s = v4.to_string();
-                    if is_lan && tailscale_ip != Some(s.as_str()) && !ips.contains(&s) {
-                        ips.push(s);
-                    }
-                }
+        for s in parse_lan_ips_from_ipconfig(&text, tailscale_ip) {
+            if !ips.contains(&s) {
+                ips.push(s);
             }
         }
     }
     ips
+}
+
+/// Returns the clean, virtual-adapter-free list of reachable PC hosts (LAN + Tailscale), cached briefly
+/// so frequent `get_app_state` calls can sync it to paired phones without spawning subprocesses each time.
+pub fn clean_candidate_hosts() -> Vec<String> {
+    static HOST_CACHE: OnceLock<Mutex<(i64, Vec<String>)>> = OnceLock::new();
+    let cache = HOST_CACHE.get_or_init(|| Mutex::new((0, Vec::new())));
+    let now = now_ms();
+    {
+        let guard = cache.lock();
+        if now - guard.0 < 30_000 && !guard.1.is_empty() {
+            return guard.1.clone();
+        }
+    }
+    let ts = detect_tailscale();
+    let lan = detect_lan_ips(ts.ip.as_deref());
+    let hosts = candidate_hosts(&ts, &lan);
+    *cache.lock() = (now, hosts.clone());
+    hosts
 }
 
 fn candidate_hosts(ts: &TailscaleInfo, lan_ips: &[String]) -> Vec<String> {
@@ -1214,6 +1276,22 @@ fn dispatch_command(cmd: &str, args: &Value) -> Result<Value, (u16, String)> {
             auto_continue::clear_rule(id).map_err(map_err)
         }
         "voice_status" => Ok(hex_dictation::get_mobile_voice_status()),
+        "read_visual" => {
+            let kind = arg_str(args, "kind").unwrap_or("orca");
+            let session_id = arg_str(args, "sessionId").or_else(|| arg_str(args, "session_id"));
+            let file = arg_str(args, "file");
+            let src = arg_str(args, "src");
+            let theme = arg_str(args, "theme").unwrap_or("dark");
+            let visual_id = arg_str(args, "id").unwrap_or("v");
+            visuals::read_visual_json(kind, session_id, file, src, theme, visual_id)
+                .map_err(|e| (404, e))
+        }
+        "read_chat_image" => {
+            let session_id = arg_str(args, "sessionId").or_else(|| arg_str(args, "session_id"));
+            let src = req_str(args, "src")?;
+            let workspace_path = arg_str(args, "workspacePath").or_else(|| arg_str(args, "workspace_path"));
+            visuals::read_chat_image_json(session_id, src, workspace_path).map_err(|e| (404, e))
+        }
         "transcribe_audio" => {
             let b64 = req_str(args, "audioBase64")?;
             let ext = arg_str(args, "ext").unwrap_or("m4a");
@@ -1330,6 +1408,24 @@ mod tests {
         // Revoking removes access immediately
         revoke_device(&dev_id).unwrap();
         assert!(authenticate_bearer(&token, peer).is_none());
+    }
+
+    #[test]
+    fn ipconfig_parser_skips_virtual_hyperv_and_wsl_adapters() {
+        let sample = "\
+Unknown adapter Tailscale:
+   IPv4 Address. . . . . . . . . . . : 100.91.35.75
+Ethernet adapter Ethernet:
+   IPv4 Address. . . . . . . . . . . : 192.168.1.4
+Ethernet adapter vEthernet (Default Switch):
+   IPv4 Address. . . . . . . . . . . : 172.18.192.1
+Ethernet adapter vEthernet (WSL (Hyper-V firewall)):
+   IPv4 Address. . . . . . . . . . . : 172.29.48.1
+Wireless LAN adapter Wi-Fi:
+   IPv4 Address. . . . . . . . . . . : 192.168.1.25
+";
+        let ips = parse_lan_ips_from_ipconfig(sample, Some("100.91.35.75"));
+        assert_eq!(ips, vec!["192.168.1.4".to_string(), "192.168.1.25".to_string()]);
     }
 
     #[test]

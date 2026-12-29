@@ -66,12 +66,15 @@ class MainActivity : AppCompatActivity() {
     override fun onStart() {
         super.onStart()
         (application as OrcaApplication).isForeground = true
+        // Stop any temporary active-work status notification while the user is inside the app
+        OrcaMonitorService.stop(this)
         viewModel.refreshPermissions()
         viewModel.refreshAll(force = false)
     }
 
     override fun onStop() {
         (application as OrcaApplication).isForeground = false
+        viewModel.onAppBackgrounded()
         super.onStop()
     }
 

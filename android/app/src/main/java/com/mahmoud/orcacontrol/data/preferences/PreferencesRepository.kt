@@ -88,6 +88,17 @@ class PreferencesRepository(private val context: Context) {
         context.dataStore.edit { it[Keys.LAST_HOST] = host }
     }
 
+    suspend fun updatePcHosts(hosts: List<String>, activeHost: String? = null) {
+        val clean = hosts.map(String::trim).filter(String::isNotEmpty).distinct()
+        if (clean.isEmpty()) return
+        context.dataStore.edit {
+            it[Keys.PC_HOSTS] = clean.joinToString(",")
+            if (!activeHost.isNullOrBlank() && activeHost in clean) {
+                it[Keys.LAST_HOST] = activeHost
+            }
+        }
+    }
+
     suspend fun clearPcConnection() {
         PcTokenStore.clear(context)
         context.dataStore.edit {

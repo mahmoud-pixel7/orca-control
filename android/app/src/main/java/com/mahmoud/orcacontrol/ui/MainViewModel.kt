@@ -9,11 +9,13 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.mahmoud.orcacontrol.OrcaApplication
+import com.mahmoud.orcacontrol.R
 import com.mahmoud.orcacontrol.core.model.AgentModelsCatalog
 import com.mahmoud.orcacontrol.core.model.AppLanguage
 import com.mahmoud.orcacontrol.core.model.AppPreferences
 import com.mahmoud.orcacontrol.core.model.AppStateSnapshot
 import com.mahmoud.orcacontrol.core.model.AppearanceMode
+import com.mahmoud.orcacontrol.core.model.ChatImageData
 import com.mahmoud.orcacontrol.core.model.ConnectionState
 import com.mahmoud.orcacontrol.core.model.FolderListing
 import com.mahmoud.orcacontrol.core.model.PcTranscribeResult
@@ -21,14 +23,17 @@ import com.mahmoud.orcacontrol.core.model.PcVoiceStatus
 import com.mahmoud.orcacontrol.core.model.PermissionSnapshot
 import com.mahmoud.orcacontrol.core.model.SessionDetail
 import com.mahmoud.orcacontrol.core.model.SessionSummary
+import com.mahmoud.orcacontrol.core.model.VisualDocument
 import com.mahmoud.orcacontrol.core.model.VoiceEngine
 import com.mahmoud.orcacontrol.core.reporting.DiagnosticCenter
 import com.mahmoud.orcacontrol.core.reporting.DiagnosticTimeRange
 import com.mahmoud.orcacontrol.data.remote.RemoteApiException
 import com.mahmoud.orcacontrol.data.remote.RemoteForbiddenNetworkException
 import com.mahmoud.orcacontrol.data.remote.RemoteUnauthorizedException
+import com.mahmoud.orcacontrol.service.OrcaAlertDispatcher
 import com.mahmoud.orcacontrol.service.OrcaMonitorService
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -107,6 +112,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _continueDraft = MutableStateFlow<Triple<String, String?, String?>?>(null) // (prompt, workspace, agent)
     val continueDraft: StateFlow<Triple<String, String?, String?>?> = _continueDraft.asStateFlow()
 
+    private var refreshAllJob: Job? = null
+    private var refreshSessionsJob: Job? = null
+    private var detailJob: Job? = null
+    private var detailJobId: String? = null
+
+    private val visualCache = object : LinkedHashMap<String, VisualDocument>(24, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, VisualDocument>?): Boolean = size > 24
+    }
+    private val imageCache = object : LinkedHashMap<String, ChatImageData>(48, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, ChatImageData>?): Boolean = size > 48
+    }
+
     init {
         refreshPermissions()
         viewModelScope.launch {
@@ -118,12 +135,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 if (!hasToken || p.pcHosts.isEmpty()) {
                     _connection.value = ConnectionState.UNPAIRED
                     OrcaMonitorService.stop(app)
+                    OrcaAlertDispatcher.cancelPeriodic(app)
                 } else if (!wasLoaded || _connection.value == ConnectionState.UNPAIRED) {
                     _connection.value = ConnectionState.CONNECTING
                     refreshAll(force = false)
-                    syncMonitorService(p)
+                    syncBackgroundMonitoring(p)
                 } else {
-                    syncMonitorService(p)
+                    syncBackgroundMonitoring(p)
                 }
             }
         }
@@ -162,9 +180,39 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _permissions.value = PermissionSnapshot(notifications = notif, camera = cam, microphone = mic, batteryUnrestricted = battery)
     }
 
-    fun syncMonitorService(p: AppPreferences = _prefs.value) {
-        if (p.backgroundMonitorEnabled && isPaired()) {
-            OrcaMonitorService.start(app)
+    fun syncBackgroundMonitoring(p: AppPreferences = _prefs.value) {
+        if (p.notificationsEnabled && p.backgroundMonitorEnabled && isPaired()) {
+            OrcaAlertDispatcher.schedulePeriodic(app)
+            // Never show the ongoing foreground notification while the app is open on screen.
+            if (app.isForeground) OrcaMonitorService.stop(app)
+        } else {
+            OrcaMonitorService.stop(app)
+            OrcaAlertDispatcher.cancelPeriodic(app)
+        }
+    }
+
+    /**
+     * Called when the user leaves the app (`onStop`).
+     * Starts the temporary active-work watcher ONLY if agents are actively working right now;
+     * otherwise keeps zero persistent notification and relies on the silent periodic checker.
+     */
+    fun onAppBackgrounded() {
+        val p = _prefs.value
+        if (!isPaired() || !p.notificationsEnabled || !p.backgroundMonitorEnabled) {
+            OrcaMonitorService.stop(app)
+            OrcaAlertDispatcher.cancelPeriodic(app)
+            return
+        }
+        OrcaAlertDispatcher.schedulePeriodic(app)
+        val sessions = _sessions.value
+        val activeWorking = OrcaAlertDispatcher.processAndNotify(
+            context = app,
+            state = _appState.value,
+            sessions = sessions,
+            allowAlerts = false,
+        )
+        if (activeWorking.isNotEmpty()) {
+            OrcaMonitorService.startForActiveWork(app, activeWorking.size)
         } else {
             OrcaMonitorService.stop(app)
         }
@@ -172,6 +220,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun stopMonitorForExit() {
         OrcaMonitorService.stop(app)
+        OrcaAlertDispatcher.cancelPeriodic(app)
     }
 
     // ---- Preferences ----
@@ -246,6 +295,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
         OrcaMonitorService.stop(app)
+        OrcaAlertDispatcher.cancelPeriodic(app)
         prefsRepo.clearPcConnection()
         _sessions.value = emptyList()
         _detail.value = null
@@ -285,43 +335,103 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun refreshAll(force: Boolean = false) = viewModelScope.launch {
-        if (!isPaired()) return@launch
-        callPc { h, pref, port, tok -> remote.getAppState(h, pref, port, tok, force) }
-            .onSuccess { _appState.value = it }
-        callPc { h, pref, port, tok -> remote.getSessions(h, pref, port, tok, force) }
-            .onSuccess {
+    fun refreshAll(force: Boolean = false) {
+        if (!isPaired()) return
+        if (!force && refreshAllJob?.isActive == true) return
+        refreshAllJob = viewModelScope.launch {
+            val stateRes = callPc { h, pref, port, tok -> remote.getAppState(h, pref, port, tok, force) }
+            val state = stateRes.getOrNull() ?: return@launch
+            _appState.value = state
+            syncCleanHosts(state.mobileHosts)
+
+            val sessRes = callPc { h, pref, port, tok -> remote.getSessions(h, pref, port, tok, force) }
+            sessRes.onSuccess {
                 _sessions.value = it
                 _sessionsLoaded.value = true
             }
-        if (force || !_pcVoiceStatus.value.checked) {
-            callPc { h, pref, port, tok -> remote.getVoiceStatus(h, pref, port, tok) }
-                .onSuccess { _pcVoiceStatus.value = it }
+            if (force || !_pcVoiceStatus.value.checked) {
+                callPc { h, pref, port, tok -> remote.getVoiceStatus(h, pref, port, tok) }
+                    .onSuccess { _pcVoiceStatus.value = it }
+            }
         }
     }
 
-    fun refreshSessionsOnly(force: Boolean = false) = viewModelScope.launch {
-        if (!isPaired()) return@launch
-        callPc { h, pref, port, tok -> remote.getSessions(h, pref, port, tok, force) }
-            .onSuccess {
-                _sessions.value = it
-                _sessionsLoaded.value = true
-            }
+    private fun syncCleanHosts(reported: List<String>) {
+        val clean = reported.map(String::trim).filter(String::isNotEmpty).distinct()
+        if (clean.isEmpty()) return
+        val cur = _prefs.value.pcHosts
+        val active = remote.lastRoute?.host.orEmpty()
+        // Keep current active host included so we never drop the host that just answered us
+        val merged = if (active.isNotBlank() && active !in clean) listOf(active) + clean else clean
+        if (merged != cur) {
+            viewModelScope.launch { prefsRepo.updatePcHosts(merged, active.ifBlank { null }) }
+        }
     }
 
-    fun loadSessionDetail(id: String, showSpinner: Boolean = false) = viewModelScope.launch {
+    fun refreshSessionsOnly(force: Boolean = false) {
+        if (!isPaired()) return
+        if (!force && (refreshSessionsJob?.isActive == true || refreshAllJob?.isActive == true)) return
+        refreshSessionsJob = viewModelScope.launch {
+            callPc { h, pref, port, tok -> remote.getSessions(h, pref, port, tok, force) }
+                .onSuccess {
+                    _sessions.value = it
+                    _sessionsLoaded.value = true
+                }
+        }
+    }
+
+    fun loadSessionDetail(id: String, showSpinner: Boolean = false) {
+        if (!showSpinner && detailJob?.isActive == true && detailJobId == id) return
         if (showSpinner && _detail.value?.id != id) {
             _detail.value = null
             _detailLoading.value = true
         }
-        callPc { h, pref, port, tok -> remote.getSessionDetail(h, pref, port, tok, id) }
-            .onSuccess {
-                _detail.value = it
-                _detailLoading.value = false
-            }
-            .onFailure {
-                _detailLoading.value = false
-            }
+        detailJobId = id
+        detailJob = viewModelScope.launch {
+            callPc { h, pref, port, tok -> remote.getSessionDetail(h, pref, port, tok, id) }
+                .onSuccess {
+                    _detail.value = it
+                    _detailLoading.value = false
+                }
+                .onFailure {
+                    _detailLoading.value = false
+                }
+        }
+    }
+
+    suspend fun loadVisual(
+        kind: String,
+        sessionId: String?,
+        file: String?,
+        src: String?,
+        theme: String,
+        visualId: String,
+    ): Result<VisualDocument> {
+        val key = "$kind|${sessionId.orEmpty()}|${file.orEmpty()}|${src.orEmpty()}|$theme"
+        synchronized(visualCache) { visualCache[key] }?.let { return Result.success(it) }
+        val res = callPc { h, pref, port, tok ->
+            remote.readVisual(h, pref, port, tok, kind, sessionId, file, src, theme, visualId)
+        }
+        res.onSuccess { doc ->
+            if (doc.html.isNotBlank()) synchronized(visualCache) { visualCache[key] = doc }
+        }
+        return res
+    }
+
+    suspend fun loadChatImage(
+        sessionId: String?,
+        src: String,
+        workspacePath: String?,
+    ): Result<ChatImageData> {
+        val key = "${sessionId.orEmpty()}|${workspacePath.orEmpty()}|$src"
+        synchronized(imageCache) { imageCache[key] }?.let { return Result.success(it) }
+        val res = callPc { h, pref, port, tok ->
+            remote.readChatImage(h, pref, port, tok, sessionId, src, workspacePath)
+        }
+        res.onSuccess { data ->
+            if (data.dataUrl.isNotBlank()) synchronized(imageCache) { imageCache[key] = data }
+        }
+        return res
     }
 
     fun clearDetail() {
@@ -597,10 +707,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun emitError(err: Throwable) {
-        val msg = when (err) {
+        val raw = when (err) {
             is RemoteUnauthorizedException -> "UNAUTHORIZED"
             is RemoteApiException -> err.code
             else -> err.message ?: "ERROR"
+        }
+        val lower = raw.lowercase()
+        val msg = when {
+            raw == "UNAUTHORIZED" -> app.getString(R.string.connect_err_unauthorized)
+            lower.contains("orca_not_running") -> app.getString(R.string.err_orca_down)
+            lower.contains("orca_timeout") -> app.getString(R.string.err_orca_timeout)
+            lower.contains("unreachable") || lower.contains("failed to connect") || lower.contains("timeout") ->
+                app.getString(R.string.status_offline)
+            lower.contains("journal") && lower.contains("closed") -> app.getString(R.string.err_chat_reloading)
+            else -> app.getString(R.string.err_action_failed)
         }
         _toast.tryEmit(msg)
     }

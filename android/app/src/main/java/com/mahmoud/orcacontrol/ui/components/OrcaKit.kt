@@ -44,6 +44,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
@@ -77,6 +78,8 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.mahmoud.orcacontrol.R
+import com.mahmoud.orcacontrol.core.model.ChatImageData
+import com.mahmoud.orcacontrol.core.model.VisualDocument
 import com.mahmoud.orcacontrol.ui.theme.LocalOrcaColors
 import com.mahmoud.orcacontrol.ui.theme.OrcaColors
 import com.mahmoud.orcacontrol.ui.theme.OrcaType
@@ -527,94 +530,93 @@ fun LimitMeter(percent: Int, modifier: Modifier = Modifier) {
     }
 }
 
-/** Lightweight clean markdown renderer supporting code fences, headings, bullets, bold, inline code. */
+/** Lightweight clean markdown renderer supporting code fences, headings, bullets, bold, inline code,
+ *  interactive visuals (`::orca-visual`, `<agent-embed>`), and inline images. */
 @Composable
-fun MarkdownBlock(text: String, textColor: Color = LocalOrcaColors.current.text, onCopied: () -> Unit = {}) {
+fun MarkdownBlock(
+    text: String,
+    textColor: Color = LocalOrcaColors.current.text,
+    sessionId: String? = null,
+    workspacePath: String? = null,
+    onLoadVisual: (suspend (kind: String, sessionId: String?, file: String?, src: String?, theme: String, visualId: String) -> Result<VisualDocument>)? = null,
+    onLoadChatImage: (suspend (sessionId: String?, src: String, workspacePath: String?) -> Result<ChatImageData>)? = null,
+    onCopied: () -> Unit = {},
+) {
     val colors = LocalOrcaColors.current
     val clipboard = LocalClipboardManager.current
-    val blocks = splitCodeBlocks(text)
+    val blocks = remember(text) { ChatContentParser.split(text) }
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         blocks.forEach { block ->
-            if (block.isCode) {
-                Column(
-                    Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp))
-                        .background(colors.background)
-                        .border(0.6.dp, colors.separator, RoundedCornerShape(10.dp)),
-                ) {
-                    Row(
-                        Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 5.dp),
-                        verticalAlignment = Alignment.CenterVertically,
+            when (block) {
+                is ChatContentBlock.Code -> {
+                    Column(
+                        Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp))
+                            .background(colors.background)
+                            .border(0.6.dp, colors.separator, RoundedCornerShape(10.dp)),
                     ) {
-                        Text(
-                            block.lang.ifBlank { "code" },
-                            style = OrcaType.caption.copy(fontFamily = FontFamily.Monospace, textDirection = TextDirection.Ltr),
-                            color = colors.tertiary,
-                            modifier = Modifier.weight(1f),
-                        )
                         Row(
-                            Modifier.clip(RoundedCornerShape(6.dp)).clickable {
-                                clipboard.setText(AnnotatedString(block.content))
-                                onCopied()
-                            }.padding(horizontal = 6.dp, vertical = 2.dp),
+                            Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 5.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            Icon(Icons.Rounded.ContentCopy, null, tint = colors.secondary, modifier = Modifier.size(13.dp))
-                            Spacer(Modifier.width(4.dp))
-                            Text(stringResource(R.string.copy), style = OrcaType.caption, color = colors.secondary)
+                            Text(
+                                block.lang.ifBlank { "code" },
+                                style = OrcaType.caption.copy(fontFamily = FontFamily.Monospace, textDirection = TextDirection.Ltr),
+                                color = colors.tertiary,
+                                modifier = Modifier.weight(1f),
+                            )
+                            Row(
+                                Modifier.clip(RoundedCornerShape(6.dp)).clickable {
+                                    clipboard.setText(AnnotatedString(block.content))
+                                    onCopied()
+                                }.padding(horizontal = 6.dp, vertical = 2.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Icon(Icons.Rounded.ContentCopy, null, tint = colors.secondary, modifier = Modifier.size(13.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text(stringResource(R.string.copy), style = OrcaType.caption, color = colors.secondary)
+                            }
+                        }
+                        OrcaDivider(0.dp)
+                        Box(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(10.dp)) {
+                            Text(
+                                block.content,
+                                style = OrcaType.mono.copy(textDirection = TextDirection.Ltr),
+                                color = colors.text,
+                            )
                         }
                     }
-                    OrcaDivider(0.dp)
-                    Box(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(10.dp)) {
-                        Text(
-                            block.content,
-                            style = OrcaType.mono.copy(textDirection = TextDirection.Ltr),
-                            color = colors.text,
+                }
+                is ChatContentBlock.Visual -> {
+                    if (onLoadVisual != null) {
+                        VisualEmbedCard(
+                            visual = block,
+                            sessionId = sessionId,
+                            onLoadVisual = onLoadVisual,
                         )
                     }
                 }
-            } else {
-                val annotated = formatInlineMarkdown(block.content, colors.raised, colors.text)
-                Text(
-                    annotated,
-                    style = OrcaType.callout.copy(textDirection = TextDirection.Content),
-                    color = textColor,
-                )
+                is ChatContentBlock.Image -> {
+                    if (onLoadChatImage != null) {
+                        ChatImageCard(
+                            src = block.src,
+                            alt = block.alt,
+                            sessionId = sessionId,
+                            workspacePath = workspacePath,
+                            onLoadChatImage = onLoadChatImage,
+                        )
+                    }
+                }
+                is ChatContentBlock.Text -> {
+                    val annotated = formatInlineMarkdown(block.content, colors.raised, colors.text)
+                    Text(
+                        annotated,
+                        style = OrcaType.callout.copy(textDirection = TextDirection.Content),
+                        color = textColor,
+                    )
+                }
             }
         }
     }
-}
-
-private data class MdBlock(val isCode: Boolean, val lang: String, val content: String)
-
-private fun splitCodeBlocks(raw: String): List<MdBlock> {
-    val lines = raw.replace("\r\n", "\n").split("\n")
-    val out = mutableListOf<MdBlock>()
-    val buf = StringBuilder()
-    var inCode = false
-    var lang = ""
-    for (line in lines) {
-        val trimmed = line.trimStart()
-        if (trimmed.startsWith("```")) {
-            if (!inCode) {
-                if (buf.isNotBlank()) out += MdBlock(false, "", buf.toString().trimEnd())
-                buf.clear()
-                inCode = true
-                lang = trimmed.removePrefix("```").trim()
-            } else {
-                out += MdBlock(true, lang, buf.toString().trimEnd())
-                buf.clear()
-                inCode = false
-                lang = ""
-            }
-        } else {
-            if (buf.isNotEmpty()) buf.append('\n')
-            buf.append(line)
-        }
-    }
-    if (buf.isNotBlank()) {
-        out += MdBlock(inCode, lang, buf.toString().trimEnd())
-    }
-    return out
 }
 
 private fun formatInlineMarkdown(text: String, codeBg: Color, ink: Color): AnnotatedString {

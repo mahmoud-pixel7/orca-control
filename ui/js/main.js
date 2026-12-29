@@ -114,6 +114,7 @@ const ACTIONS = {
   'toggle-theme': () => {
     S.theme = S.theme === 'dark' ? 'light' : 'dark';
     renderChrome();
+    syncVisualThemes(S.theme);
     savePrefs({ theme: S.theme });
   },
   'toggle-lang': () => {
@@ -258,10 +259,25 @@ function pickAgent(id) {
 }
 
 document.addEventListener('click', async (e) => {
+  const imgHit = e.target.closest('img.chat-img');
+  if (imgHit && imgHit.src) return openImageLightbox(imgHit);
   const el = e.target.closest('button, a, #popBack');
   if (!el) return;
   const d = el.dataset;
   if (el.id === 'popBack') return closePopover();
+  if ('visualExpand' in d) return openVisualModal(el.closest('.visual-box'));
+  if ('visualBrowser' in d) {
+    const box = el.closest('.visual-box');
+    if (!box) return;
+    return attempt(() =>
+      invoke('open_visual_in_browser', {
+        kind: box.dataset.visualKind || 'orca',
+        sessionId: box.dataset.sessionId || (S.detail && S.detail.sessionId) || null,
+        file: box.dataset.visualFile || null,
+        src: box.dataset.visualSrc || null,
+      })
+    );
+  }
   if (el.tagName === 'A') {
     e.preventDefault();
     return attempt(() => invoke('open_link', { url: el.href }));

@@ -180,6 +180,21 @@ function showWarnings(res) {
   for (const w of res.warnings || []) toast(warningText(String(w)), true);
 }
 
+function renderItemImages(images) {
+  if (!Array.isArray(images) || !images.length) return '';
+  return `<div class="chat-imgs">${images
+    .map((im) => {
+      const src = String((im && im.src) || '').trim();
+      if (!src) return '';
+      const alt = String((im && im.alt) || '');
+      if (/^(https?:\/\/|data:image\/)/i.test(src)) {
+        return `<span class="chat-img-wrap"><img class="chat-img" src="${esc(src)}" alt="${esc(alt)}" loading="lazy"></span>`;
+      }
+      return `<span class="chat-img-wrap" data-local-img="${esc(src)}"><img class="chat-img" alt="${esc(alt)}" loading="lazy"></span>`;
+    })
+    .join('')}</div>`;
+}
+
 /** One member's words: one message, or several it wrote in a row, under a single header. */
 function saidHtml(group, speaker) {
   const it = group[group.length - 1];
@@ -195,7 +210,12 @@ function saidHtml(group, speaker) {
       : it.plan
         ? tag('plan', 'thePlan')
         : '';
-  const text = group.map((x) => `<div class="md">${window.MD.render(x.text, t('copy'))}</div>`).join('');
+  const text = group
+    .map(
+      (x) =>
+        `<div class="md"${x.sessionId ? ` data-session-id="${esc(x.sessionId)}"` : ''}>${window.MD.render(x.text, t('copy'))}${renderItemImages(x.images)}</div>`
+    )
+    .join('');
   return (
     `<div class="said who${it.plan ? ' plan' : ''}" data-agent="${agentKey(id)}"><header>${mark(id, 's')}<b>${esc(it.agentName || agentName(id))}</b>${verdict}<small><bdi>${esc(info)}</bdi></small>` +
     `<button class="icon-btn" data-copy-msg title="${esc(t('copy'))}" aria-label="${esc(t('copy'))}" type="button">${svg('<rect x="8.5" y="8.5" width="11" height="11" rx="2"/><path d="M15.5 8.5v-2a2 2 0 0 0-2-2h-7a2 2 0 0 0-2 2v7a2 2 0 0 0 2 2h2"/>', 14)}</button></header>` +
@@ -241,7 +261,7 @@ function groupItems(items) {
       out.push(it);
       continue;
     }
-    if (!String(it.text || '').trim()) continue;
+    if (!String(it.text || '').trim() && !(Array.isArray(it.images) && it.images.length)) continue;
     const key = `${it.agent || ''}${it.vote ? ':vote' : it.plan ? ':plan' : ''}`;
     if (!open.has(key)) {
       open.set(key, []);
@@ -253,7 +273,9 @@ function groupItems(items) {
 }
 
 function itemHtml(it, speaker) {
-  if (it.type === 'message') return `<div class="said me"><div class="md">${window.MD.render(it.text, t('copy'))}</div></div>`;
+  if (it.type === 'message') {
+    return `<div class="said me"><div class="md">${window.MD.render(it.text, t('copy'))}${renderItemImages(it.images)}</div></div>`;
+  }
   if (it.type === 'said') return saidHtml(it.group, speaker);
   if (it.type === 'switch') return `<div class="event"><span>${esc(t('switched', agentName(it.from), agentName(it.to)))}</span></div>`;
   // The Lead's opinions show in the offer itself
@@ -370,9 +392,146 @@ function renderMessages(toEnd) {
   for (const pr of d.pendingPrompts || []) blocks.push(askHtml(pr));
   if (!blocks.length) blocks.push(`<div class="blank"><p>${esc(t('emptyChat'))}</p></div>`);
   paintList($('#msgs'), blocks);
+  hydrateVisuals($('#msgs'));
   if (toEnd || nearEnd) box.scrollTop = box.scrollHeight;
   syncJump();
 }
+
+/* ---------- Interactive visuals & local chat images ---------- */
+let visualSeq = 0;
+const localImageCache = new Map();
+
+function buildVisualUrl({ kind, sessionId, file, src, theme, vid }) {
+  const q = new URLSearchParams();
+  q.set('kind', kind || 'orca');
+  if (sessionId) q.set('sessionId', sessionId);
+  if (file) q.set('file', file);
+  if (src) q.set('src', src);
+  q.set('theme', theme === 'light' ? 'light' : 'dark');
+  q.set('id', vid);
+  return `http://orcavisual.localhost/render?${q.toString()}`;
+}
+
+function hydrateVisuals(root) {
+  if (!root) return;
+  const detailSid = (S.detail && S.detail.sessionId) || '';
+  const workspacePath = (S.detail && S.detail.workspacePath) || '';
+
+  for (const box of $$('.visual-box:not([data-visual-ready])', root)) {
+    box.dataset.visualReady = '1';
+    const mdHost = box.closest('[data-session-id]');
+    const sid = (mdHost && mdHost.dataset.sessionId) || detailSid;
+    const kind = box.dataset.visualKind || 'orca';
+    const file = box.dataset.visualFile || '';
+    const src = box.dataset.visualSrc || '';
+    const title = box.dataset.visualTitle || t('visualTitle');
+    const vid = `vis-${++visualSeq}`;
+    box.dataset.sessionId = sid;
+    const url = buildVisualUrl({ kind, sessionId: sid, file, src, theme: S.theme, vid });
+
+    box.innerHTML =
+      `<div class="visual-head">` +
+      `<span class="visual-title any">${esc(title)}</span>` +
+      `<div class="visual-actions">` +
+      `<button class="btn sm quiet" data-visual-expand type="button">${esc(t('visualExpand'))}</button>` +
+      `<button class="btn sm quiet" data-visual-browser type="button">${esc(t('visualOpenBrowser'))}</button>` +
+      `</div></div>` +
+      `<iframe class="visual-frame" data-vid="${esc(vid)}" src="${esc(url)}" sandbox="allow-scripts" loading="lazy" title="${esc(title)}"></iframe>`;
+  }
+
+  for (const wrap of $$('.chat-img-wrap[data-local-img]:not([data-img-ready])', root)) {
+    wrap.dataset.imgReady = '1';
+    const mdHost = wrap.closest('[data-session-id]');
+    const sid = (mdHost && mdHost.dataset.sessionId) || detailSid;
+    const src = wrap.dataset.localImg || '';
+    const img = $('img', wrap);
+    if (!img || !src) continue;
+    const key = `${sid}|${workspacePath}|${src}`;
+    if (localImageCache.has(key)) {
+      const hit = localImageCache.get(key);
+      if (hit) img.src = hit;
+      else wrap.classList.add('img-broken');
+      continue;
+    }
+    invoke('read_chat_image', { sessionId: sid || null, src, workspacePath: workspacePath || null })
+      .then((res) => {
+        const dataUrl = res && res.dataUrl;
+        localImageCache.set(key, dataUrl || '');
+        if (dataUrl && img.isConnected) img.src = dataUrl;
+        else if (wrap.isConnected) wrap.classList.add('img-broken');
+      })
+      .catch(() => {
+        localImageCache.set(key, '');
+        if (wrap.isConnected) wrap.classList.add('img-broken');
+      });
+  }
+}
+
+function syncVisualThemes(theme) {
+  const mode = theme === 'light' ? 'light' : 'dark';
+  for (const frame of $$('iframe.visual-frame')) {
+    try {
+      frame.contentWindow && frame.contentWindow.postMessage({ type: 'orca-theme', theme: mode }, '*');
+    } catch (_) {}
+  }
+}
+
+function openVisualModal(box) {
+  if (!box) return;
+  const kind = box.dataset.visualKind || 'orca';
+  const file = box.dataset.visualFile || '';
+  const src = box.dataset.visualSrc || '';
+  const sid = box.dataset.sessionId || (S.detail && S.detail.sessionId) || '';
+  const title = box.dataset.visualTitle || t('visualTitle');
+  const vid = `vis-modal-${++visualSeq}`;
+  const url = buildVisualUrl({ kind, sessionId: sid, file, src, theme: S.theme, vid });
+
+  const dlg = document.createElement('dialog');
+  dlg.className = 'visual-modal';
+  dlg.innerHTML =
+    `<header class="visual-modal-head">` +
+    `<strong class="any">${esc(title)}</strong>` +
+    `<div class="row">` +
+    `<button class="btn sm quiet" data-modal-browser type="button">${esc(t('visualOpenBrowser'))}</button>` +
+    `<button class="btn sm" data-modal-close type="button">${esc(t('visualClose'))}</button>` +
+    `</div></header>` +
+    `<iframe class="visual-frame visual-modal-frame" data-vid="${esc(vid)}" src="${esc(url)}" sandbox="allow-scripts" title="${esc(title)}"></iframe>`;
+  document.body.appendChild(dlg);
+  dlg.addEventListener('close', () => dlg.remove());
+  dlg.addEventListener('click', (ev) => {
+    if (ev.target === dlg || ev.target.closest('[data-modal-close]')) dlg.close();
+    else if (ev.target.closest('[data-modal-browser]')) {
+      attempt(() => invoke('open_visual_in_browser', { kind, sessionId: sid || null, file: file || null, src: src || null }));
+    }
+  });
+  dlg.showModal();
+}
+
+function openImageLightbox(imgEl) {
+  if (!imgEl || !imgEl.src) return;
+  const dlg = document.createElement('dialog');
+  dlg.className = 'img-modal';
+  dlg.innerHTML =
+    `<div class="img-modal-bar"><button class="btn sm" data-modal-close type="button">${esc(t('visualClose'))}</button></div>` +
+    `<img src="${esc(imgEl.src)}" alt="${esc(imgEl.alt || '')}">`;
+  document.body.appendChild(dlg);
+  dlg.addEventListener('close', () => dlg.remove());
+  dlg.addEventListener('click', (ev) => {
+    if (ev.target === dlg || ev.target.closest('[data-modal-close]')) dlg.close();
+  });
+  dlg.showModal();
+}
+
+window.addEventListener('message', (ev) => {
+  const data = ev && ev.data;
+  if (!data || data.type !== 'orca-visual-height' || !data.id) return;
+  const h = Number(data.height);
+  if (!Number.isFinite(h) || h < 40) return;
+  const frame = $(`iframe.visual-frame[data-vid="${CSS.escape(String(data.id))}"]`);
+  if (!frame || frame.classList.contains('visual-modal-frame')) return;
+  const clamped = Math.max(140, Math.min(760, Math.ceil(h) + 8));
+  frame.style.height = `${clamped}px`;
+});
 
 function syncJump() {
   const box = $('#messages');

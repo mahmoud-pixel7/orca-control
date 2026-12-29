@@ -1006,28 +1006,56 @@ pub fn parse_orca_history(page: &Value) -> (Vec<Value>, Vec<Value>) {
                     continue;
                 }
                 let mut texts = Vec::new();
+                let mut images: Vec<Value> = Vec::new();
                 if let Some(blocks) = body.get("blocks").and_then(|v| v.as_array()) {
                     for b in blocks {
-                        if b.get("type").and_then(|v| v.as_str()) == Some("text") {
-                            if let Some(t) = b.get("text").and_then(|v| v.as_str()) {
-                                if !t.trim().is_empty() {
-                                    texts.push(t.to_string());
+                        let btype = b.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                        match btype {
+                            "text" => {
+                                if let Some(t) = b.get("text").and_then(|v| v.as_str()) {
+                                    if !t.trim().is_empty() {
+                                        texts.push(t.to_string());
+                                    }
                                 }
                             }
+                            "image" | "image-ref" | "localImage" | "local_image" | "input_image" => {
+                                let src = b
+                                    .get("path")
+                                    .or_else(|| b.get("url"))
+                                    .or_else(|| b.get("image_url"))
+                                    .or_else(|| b.get("src"))
+                                    .and_then(|v| v.as_str())
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty());
+                                if let Some(src) = src {
+                                    let alt = b
+                                        .get("alt")
+                                        .or_else(|| b.get("label"))
+                                        .or_else(|| b.get("name"))
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or("");
+                                    images.push(json!({ "src": src, "alt": alt }));
+                                }
+                            }
+                            _ => {}
                         }
                     }
                 }
                 let joined = texts.join("\n\n").trim().to_string();
-                if joined.is_empty() {
+                if joined.is_empty() && images.is_empty() {
                     continue;
                 }
-                items.push(json!({
+                let mut msg = json!({
                     "type": "message",
                     "role": role,
                     "text": joined,
                     "itemId": item_id,
                     "at": observed,
-                }));
+                });
+                if !images.is_empty() {
+                    msg["images"] = Value::Array(images);
+                }
+                items.push(msg);
             }
             "status" => {
                 let tone = body.get("tone").and_then(|v| v.as_str()).unwrap_or("");
@@ -1318,7 +1346,24 @@ pub fn build_orca_detail(session_id: &str) -> Result<Value, String> {
         return Err(live_error.unwrap_or_else(|| "ORCA_NOT_RUNNING".to_string()));
     }
 
-    let page = orca_rpc::history_back_to(session_id, 8, 8_000, |entries| count_messages(entries) >= 60)?;
+    let page = match orca_rpc::history_back_to(session_id, 8, 8_000, |entries| count_messages(entries) >= 60) {
+        Ok(p) => p,
+        Err(err) => {
+            let lower = err.to_ascii_lowercase();
+            let is_journal_closed = lower.contains("journal")
+                && (lower.contains("closed") || lower.contains("replaced"));
+            if !is_journal_closed {
+                return Err(err);
+            }
+            // Brief retry for transient journal replacement, then fall back to cached history
+            std::thread::sleep(Duration::from_millis(250));
+            match orca_rpc::history_back_to(session_id, 8, 8_000, |entries| count_messages(entries) >= 60) {
+                Ok(p) => p,
+                Err(_) => orca_rpc::cached_history_page(session_id)
+                    .unwrap_or_else(|| json!({ "items": [], "working": false, "hasOlder": false })),
+            }
+        }
+    };
     let (items, pending_prompts) = parse_orca_history(&page);
 
     let options = orca_rpc::runtime_rpc(
@@ -2668,6 +2713,7 @@ pub fn build_app_state(force: bool) -> Value {
         "pendingPrompts": pending_prompts,
         "autoContinue": crate::auto_continue::all_rules_value(),
         "prefs": prefs,
+        "mobileHosts": crate::mobile_bridge::clean_candidate_hosts(),
     })
 }
 

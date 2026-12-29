@@ -16,6 +16,7 @@ mod sessions;
 mod sqlite_win;
 mod storage;
 mod turns;
+mod visuals;
 
 use crate::auto_continue::AutoContinueInput;
 use crate::orca_rpc::CREATE_NO_WINDOW;
@@ -580,6 +581,124 @@ async fn mobile_open_tailscale() -> Result<Value, String> {
         .map_err(|e| e.to_string())?
 }
 
+#[tauri::command]
+async fn read_visual(
+    kind: Option<String>,
+    session_id: Option<String>,
+    file: Option<String>,
+    src: Option<String>,
+    theme: Option<String>,
+    id: Option<String>,
+) -> Result<Value, String> {
+    tokio::task::spawn_blocking(move || {
+        visuals::read_visual_json(
+            kind.as_deref().unwrap_or("orca"),
+            session_id.as_deref(),
+            file.as_deref(),
+            src.as_deref(),
+            theme.as_deref().unwrap_or("dark"),
+            id.as_deref().unwrap_or("v"),
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn read_chat_image(
+    session_id: Option<String>,
+    src: String,
+    workspace_path: Option<String>,
+) -> Result<Value, String> {
+    tokio::task::spawn_blocking(move || {
+        visuals::read_chat_image_json(session_id.as_deref(), &src, workspace_path.as_deref())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn open_visual_in_browser(
+    kind: Option<String>,
+    session_id: Option<String>,
+    file: Option<String>,
+    src: Option<String>,
+) -> Result<(), String> {
+    let path = tokio::task::spawn_blocking(move || {
+        visuals::resolve_visual_file_for_browser(
+            kind.as_deref().unwrap_or("orca"),
+            session_id.as_deref(),
+            file.as_deref(),
+            src.as_deref(),
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    let url = format!(
+        "file:///{}",
+        path.to_string_lossy().replace('\\', "/").trim_start_matches('/')
+    );
+    Command::new("rundll32.exe")
+        .args(["url.dll,FileProtocolHandler", &url])
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
+fn parse_query_params(query: &str) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    for pair in query.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        let dk = percent_encoding::percent_decode_str(&k.replace('+', " "))
+            .decode_utf8_lossy()
+            .into_owned();
+        let dv = percent_encoding::percent_decode_str(&v.replace('+', " "))
+            .decode_utf8_lossy()
+            .into_owned();
+        map.insert(dk, dv);
+    }
+    map
+}
+
+fn handle_visual_protocol_request(
+    request: tauri::http::Request<Vec<u8>>,
+) -> tauri::http::Response<Vec<u8>> {
+    let query = request.uri().query().unwrap_or("");
+    let params = parse_query_params(query);
+    let kind = params.get("kind").map(String::as_str).unwrap_or("orca");
+    let session_id = params.get("sessionId").map(String::as_str);
+    let file = params.get("file").map(String::as_str);
+    let src = params.get("src").map(String::as_str);
+    let theme = params.get("theme").map(String::as_str).unwrap_or("dark");
+    let vid = params.get("id").map(String::as_str).unwrap_or("v");
+
+    match visuals::load_prepared_visual(kind, session_id, file, src, theme, vid, false) {
+        Ok((html, _)) => tauri::http::Response::builder()
+            .status(tauri::http::StatusCode::OK)
+            .header("Content-Type", "text/html; charset=utf-8")
+            .header("Content-Security-Policy", visuals::VISUAL_CSP)
+            .header("Cache-Control", "no-store")
+            .body(html.into_bytes())
+            .unwrap_or_else(|_| tauri::http::Response::new(Vec::new())),
+        Err(err) => {
+            let body = format!(
+                "<!DOCTYPE html><html><body style=\"margin:0;padding:16px;font:14px system-ui,sans-serif;color:#b0b8c0;background:#14171c;\">{}</body></html>",
+                err
+            );
+            tauri::http::Response::builder()
+                .status(tauri::http::StatusCode::NOT_FOUND)
+                .header("Content-Type", "text/html; charset=utf-8")
+                .header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'")
+                .body(body.into_bytes())
+                .unwrap_or_else(|_| tauri::http::Response::new(Vec::new()))
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Background Watcher: Approvals and Finished Chats (Native Windows Notifications)
 // ---------------------------------------------------------------------------
@@ -1011,6 +1130,9 @@ fn show_main_window(app: &AppHandle) {
 
 pub fn run() {
     tauri::Builder::default()
+        .register_uri_scheme_protocol("orcavisual", |_ctx, request| {
+            handle_visual_protocol_request(request)
+        })
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_window_state::Builder::default().build())
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
@@ -1138,6 +1260,9 @@ pub fn run() {
             mobile_create_offer,
             mobile_revoke_device,
             mobile_open_tailscale,
+            read_visual,
+            read_chat_image,
+            open_visual_in_browser,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Orca Control");

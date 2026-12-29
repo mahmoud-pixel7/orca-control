@@ -169,6 +169,7 @@ data class AppStateSnapshot(
     val autoContinue: Map<String, AutoContinueRule> = emptyMap(),
     val recentWorkspaces: List<String> = emptyList(),
     val lastWorkspace: String = "",
+    val mobileHosts: List<String> = emptyList(),
 )
 
 data class SessionSummary(
@@ -234,12 +235,28 @@ data class ImprovementIdea(
     val taken: Boolean,
 )
 
+data class ChatImageAttachment(
+    val src: String,
+    val alt: String = "",
+)
+
+data class VisualDocument(
+    val html: String,
+    val hasLocalFile: Boolean = false,
+)
+
+data class ChatImageData(
+    val dataUrl: String,
+    val mime: String = "",
+)
+
 data class ChatItem(
     val id: String,
     val type: String, // "message" | "stage" | "note" | "divider"
     val role: String, // "user" | "assistant" | "stage" | "note"
     val agent: String?,
     val agentName: String?,
+    val sessionId: String? = null,
     val model: String?,
     val effort: String?,
     val stage: String?,
@@ -251,6 +268,7 @@ data class ChatItem(
     val isVote: Boolean,
     val ideas: List<ImprovementIdea>,
     val hiddenCount: Int,
+    val images: List<ChatImageAttachment> = emptyList(),
 )
 
 data class QueuedMessage(
@@ -385,6 +403,7 @@ object OrcaParsers {
             autoContinue = autoMap,
             recentWorkspaces = recent,
             lastWorkspace = lastWs,
+            mobileHosts = obj.optJSONArray("mobileHosts").toStringList(),
         )
     }
 
@@ -468,12 +487,22 @@ object OrcaParsers {
                     taken = idea.optBoolean("taken", false),
                 )
             }
+            val images = it.optJSONArray("images").mapObjects { im ->
+                ChatImageAttachment(
+                    src = im.optString("src", "").trim(),
+                    alt = im.optString("alt", ""),
+                )
+            }.filter { im -> im.src.isNotEmpty() }
+            val resolvedId = it.optString("id")
+                .ifBlank { it.optString("itemId") }
+                .ifBlank { "${it.optLong("at")}_${it.optString("type")}" }
             ChatItem(
-                id = it.optString("id", "${it.optLong("at")}_${it.optString("type")}"),
+                id = resolvedId,
                 type = it.optString("type", "message"),
                 role = it.optString("role", "assistant"),
                 agent = it.optString("agent").takeIf { s -> s.isNotBlank() && s != "null" },
                 agentName = it.optString("agentName").takeIf { s -> s.isNotBlank() && s != "null" },
+                sessionId = it.optString("sessionId").takeIf { s -> s.isNotBlank() && s != "null" },
                 model = it.optString("model").takeIf { s -> s.isNotBlank() && s != "null" },
                 effort = it.optString("effort").takeIf { s -> s.isNotBlank() && s != "null" },
                 stage = it.optString("stage").takeIf { s -> s.isNotBlank() && s != "null" },
@@ -485,6 +514,7 @@ object OrcaParsers {
                 isVote = it.optBoolean("vote", false),
                 ideas = ideas,
                 hiddenCount = it.optInt("hiddenCount", 0),
+                images = images,
             )
         }
         val queued = obj.optJSONArray("queuedMessages").mapObjects { q ->

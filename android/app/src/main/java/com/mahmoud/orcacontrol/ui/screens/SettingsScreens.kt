@@ -80,7 +80,7 @@ enum class PermissionKind(@StringRes val label: Int, @StringRes val use: Int) {
         fun missingCount(s: PermissionSnapshot, prefs: AppPreferences): Int = entries.count {
             !it.granted(s) &&
                 it != MICROPHONE &&
-                (it != BATTERY || prefs.backgroundMonitorEnabled) &&
+                (it != BATTERY || (prefs.notificationsEnabled && prefs.backgroundMonitorEnabled)) &&
                 (it != NOTIFICATIONS || prefs.notificationsEnabled)
         }
     }
@@ -170,6 +170,7 @@ fun SettingsTabScreen(
                     OrcaDivider()
                     OrcaSwitchRow(
                         label = stringResource(R.string.background_monitor),
+                        subtitle = stringResource(R.string.background_monitor_desc),
                         checked = prefs.backgroundMonitorEnabled,
                         icon = Icons.Rounded.Sync,
                         onChange = onBackgroundMonitor,

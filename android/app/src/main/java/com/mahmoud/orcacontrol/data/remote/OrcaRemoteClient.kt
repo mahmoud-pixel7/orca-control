@@ -4,12 +4,14 @@ import android.os.Build
 import android.util.Base64
 import com.mahmoud.orcacontrol.core.model.AgentModelsCatalog
 import com.mahmoud.orcacontrol.core.model.AppStateSnapshot
+import com.mahmoud.orcacontrol.core.model.ChatImageData
 import com.mahmoud.orcacontrol.core.model.FolderListing
 import com.mahmoud.orcacontrol.core.model.OrcaParsers
 import com.mahmoud.orcacontrol.core.model.PcTranscribeResult
 import com.mahmoud.orcacontrol.core.model.PcVoiceStatus
 import com.mahmoud.orcacontrol.core.model.SessionDetail
 import com.mahmoud.orcacontrol.core.model.SessionSummary
+import com.mahmoud.orcacontrol.core.model.VisualDocument
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
@@ -48,6 +50,57 @@ class OrcaRemoteClient(
 ) {
     @Volatile var lastRoute: RouteInfo? = null
         private set
+
+    private val diagLock = Any()
+    private var offlineSinceMs: Long = 0L
+    private var lastOfflineLogMs: Long = 0L
+    private var suppressedOfflineCount: Int = 0
+
+    private fun noteOnline(host: String) {
+        val logFields: Map<String, String>? = synchronized(diagLock) {
+            if (offlineSinceMs > 0L) {
+                val secs = ((System.currentTimeMillis() - offlineSinceMs) / 1000L).coerceAtLeast(0L)
+                val suppressed = suppressedOfflineCount
+                offlineSinceMs = 0L
+                lastOfflineLogMs = 0L
+                suppressedOfflineCount = 0
+                mapOf(
+                    "route" to routeType(host),
+                    "offlineSec" to secs.toString(),
+                    "suppressed" to suppressed.toString(),
+                )
+            } else null
+        }
+        if (logFields != null) onDiagnostic("rpc_reconnected", logFields)
+    }
+
+    private fun noteUnreachable(cmd: String, hostCount: Int) {
+        val now = System.currentTimeMillis()
+        var eventType: String? = null
+        var fields: Map<String, String>? = null
+        synchronized(diagLock) {
+            if (offlineSinceMs == 0L) {
+                offlineSinceMs = now
+                lastOfflineLogMs = now
+                suppressedOfflineCount = 0
+                eventType = "rpc_unreachable"
+                fields = mapOf("cmd" to cmd, "hostCount" to hostCount.toString())
+            } else if (now - lastOfflineLogMs >= 15 * 60 * 1000L) {
+                val suppressed = suppressedOfflineCount
+                lastOfflineLogMs = now
+                suppressedOfflineCount = 0
+                eventType = "rpc_offline_still"
+                fields = mapOf(
+                    "cmd" to cmd,
+                    "hostCount" to hostCount.toString(),
+                    "suppressed" to suppressed.toString(),
+                )
+            } else {
+                suppressedOfflineCount++
+            }
+        }
+        if (eventType != null && fields != null) onDiagnostic(eventType!!, fields!!)
+    }
 
     fun isTailscaleIp(host: String): Boolean {
         val parts = host.trim().split('.')
@@ -149,7 +202,9 @@ class OrcaRemoteClient(
         var lastErr: Exception = IOException("UNREACHABLE")
         for (host in ordered) {
             if (!isAllowedHost(host)) continue
-            val connectTimeout = if (ordered.size > 1 && host == ordered.first()) 3_500 else 5_500
+            val connectTimeout = if (ordered.size > 1) {
+                if (host == ordered.first()) 2_500 else 1_800
+            } else 4_500
             try {
                 val start = System.currentTimeMillis()
                 val (status, respBody) = postJson(host, port, "/api/v1/invoke", payload, token, timeoutMs, connectTimeout)
@@ -163,6 +218,7 @@ class OrcaRemoteClient(
                 }
                 if (status == 200 && json.optBoolean("ok", false)) {
                     lastRoute = RouteInfo(host, isTailscaleIp(host), latency)
+                    noteOnline(host)
                     return json
                 }
                 val err = json.optString("error", "HTTP_$status")
@@ -176,7 +232,7 @@ class OrcaRemoteClient(
                 lastErr = e
             }
         }
-        onDiagnostic("rpc_unreachable", mapOf("cmd" to cmd, "hostCount" to ordered.size.toString()))
+        noteUnreachable(cmd, ordered.size)
         throw lastErr
     }
 
@@ -306,6 +362,58 @@ class OrcaRemoteClient(
             transcript = obj.optString("transcript", "").trim(),
             noSpeech = obj.optBoolean("noSpeech", false),
             engine = obj.optString("engine", "hex"),
+        )
+    }
+
+    fun readVisual(
+        hosts: List<String>,
+        preferred: String,
+        port: Int,
+        token: String,
+        kind: String,
+        sessionId: String?,
+        file: String?,
+        src: String?,
+        theme: String,
+        visualId: String,
+    ): VisualDocument {
+        val args = JSONObject()
+            .put("kind", kind)
+            .put("theme", theme)
+            .put("id", visualId)
+            .apply {
+                if (!sessionId.isNullOrBlank()) put("sessionId", sessionId)
+                if (!file.isNullOrBlank()) put("file", file)
+                if (!src.isNullOrBlank()) put("src", src)
+            }
+        val res = invokeRaw(hosts, preferred, port, token, "read_visual", args, timeoutMs = 20_000)
+        val obj = res.optJSONObject("result") ?: JSONObject()
+        return VisualDocument(
+            html = obj.optString("html", ""),
+            hasLocalFile = obj.optBoolean("hasLocalFile", false),
+        )
+    }
+
+    fun readChatImage(
+        hosts: List<String>,
+        preferred: String,
+        port: Int,
+        token: String,
+        sessionId: String?,
+        src: String,
+        workspacePath: String?,
+    ): ChatImageData {
+        val args = JSONObject()
+            .put("src", src)
+            .apply {
+                if (!sessionId.isNullOrBlank()) put("sessionId", sessionId)
+                if (!workspacePath.isNullOrBlank()) put("workspacePath", workspacePath)
+            }
+        val res = invokeRaw(hosts, preferred, port, token, "read_chat_image", args, timeoutMs = 20_000)
+        val obj = res.optJSONObject("result") ?: JSONObject()
+        return ChatImageData(
+            dataUrl = obj.optString("dataUrl", ""),
+            mime = obj.optString("mime", ""),
         )
     }
 

@@ -356,6 +356,11 @@ window.I18N = {
     mobileNoDevices: 'مفيش موبايلات مربوطة لسه.',
     mobileRevoke: 'فصل',
     mobileRevoked: 'تم فصل الموبايل.',
+    visualTitle: 'معاينة تفاعلية',
+    visualExpand: 'تكبير',
+    visualOpenBrowser: 'افتح في المتصفح',
+    visualClose: 'إغلاق',
+    visualUnavailable: 'المعاينة مش متاحة دلوقتي.',
   },
   en: {
     brand: 'Orca Control',
@@ -698,5 +703,10 @@ window.I18N = {
     mobileNoDevices: 'No phones paired yet.',
     mobileRevoke: 'Disconnect',
     mobileRevoked: 'Phone disconnected.',
+    visualTitle: 'Interactive preview',
+    visualExpand: 'Expand',
+    visualOpenBrowser: 'Open in browser',
+    visualClose: 'Close',
+    visualUnavailable: 'Preview is unavailable right now.',
   },
 };
