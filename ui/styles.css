@@ -432,6 +432,12 @@ label.pop-line { cursor: pointer; }
 .lim small { color: var(--text-3); }
 .order { display: flex; align-items: center; gap: 8px; min-height: 34px; }
 .order .icon-btn { width: 26px; height: 26px; }
+.mobile-btn.on { color: var(--ok); }
+.qr-box { display: grid; place-items: center; padding: 12px; border-radius: var(--r-m); background: #fff; }
+.qr-box svg { width: 184px; height: 184px; display: block; }
+.pair-code { display: grid; justify-items: center; gap: 2px; padding: 6px 10px; border-radius: var(--r-s); background: var(--raised); }
+.pair-code small { color: var(--text-3); font-size: 11.5px; text-align: center; }
+.pair-code strong { font: 700 22px/1.3 var(--mono); letter-spacing: 3px; }
 
 dialog.confirm { margin: auto; width: min(420px, calc(100vw - 40px)); padding: 20px; border: 1px solid var(--line-2); border-radius: 16px; background: var(--card); color: var(--text); box-shadow: var(--shadow); }
 dialog.confirm h2 { font-size: 16.5px; font-weight: 600; }

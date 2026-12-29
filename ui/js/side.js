@@ -173,9 +173,11 @@ function renderFoot() {
   const opening = !o.running && orcaStarting();
   const mode = !S.state ? 'loading' : opening ? 'orcaOpening' : !o.running ? 'engineStopped' : o.mode === 'desktop' ? 'engineDesktop' : 'engineHeadless';
   const cls = !S.state || opening ? '' : !o.running ? 'bad' : stale || o.reachable === false ? 'warn' : 'ok';
+  const mobileOn = S.mobile ? S.mobile.running : !!(S.prefs && S.prefs.mobileRemoteEnabled);
   paint(
     $('#sideFoot'),
     `<button class="engine" data-pop="engine" data-focus="engine" type="button"><span class="dot ${cls}"></span><span>${esc(t(mode))}</span></button>` +
+      `<button class="icon-btn mobile-btn${mobileOn ? ' on' : ''}" data-pop="mobile" data-focus="mobile" title="${esc(t('mobileTitle'))}" aria-label="${esc(t('mobileTitle'))}" type="button">${IC.phone}</button>` +
       `<button class="icon-btn" data-pop="settings" data-focus="settings" title="${esc(t('settingsTitle'))}" aria-label="${esc(t('settingsTitle'))}" type="button">${IC.gear}</button>`
   );
 }

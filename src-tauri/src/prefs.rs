@@ -34,6 +34,11 @@ pub struct UserPrefs {
     pub orca_preferred_mode: String,
     #[serde(default)]
     pub last_session_id: Option<String>,
+    /// Allows paired Android phones on Wi-Fi or Tailscale to control Orca Control.
+    #[serde(default = "default_true")]
+    pub mobile_remote_enabled: bool,
+    #[serde(default = "default_mobile_port")]
+    pub mobile_port: u16,
 }
 
 fn default_theme() -> String {
@@ -47,6 +52,9 @@ fn default_true() -> bool {
 }
 fn default_orca_mode() -> String {
     "headless".to_string()
+}
+fn default_mobile_port() -> u16 {
+    38471
 }
 
 impl Default for UserPrefs {
@@ -64,6 +72,8 @@ impl Default for UserPrefs {
             notifications: true,
             orca_preferred_mode: default_orca_mode(),
             last_session_id: None,
+            mobile_remote_enabled: true,
+            mobile_port: default_mobile_port(),
         }
     }
 }
@@ -100,12 +110,25 @@ pub fn save_prefs(next: UserPrefs) -> Result<UserPrefs, String> {
     if cleaned.orca_preferred_mode != "headless" && cleaned.orca_preferred_mode != "desktop" {
         cleaned.orca_preferred_mode = default_orca_mode();
     }
+    if cleaned.mobile_port < 1024 {
+        cleaned.mobile_port = default_mobile_port();
+    }
     let mut guard = store().write();
     cleaned.recent_workspaces = guard.recent_workspaces.clone();
     cleaned.last_workspace = guard.last_workspace.clone();
+    cleaned.mobile_remote_enabled = guard.mobile_remote_enabled;
+    cleaned.mobile_port = guard.mobile_port;
     *guard = cleaned.clone();
     save_locked(&cleaned)?;
     Ok(cleaned)
+}
+
+pub fn set_mobile_remote_enabled(enabled: bool) -> Result<u16, String> {
+    let mut guard = store().write();
+    guard.mobile_remote_enabled = enabled;
+    let port = guard.mobile_port;
+    save_locked(&guard)?;
+    Ok(port)
 }
 
 pub fn remember_workspace(workspace: &str) {

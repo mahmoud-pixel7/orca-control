@@ -95,6 +95,11 @@ There are three kinds of room:
 - Parts of Orca the app does not need are turned off, and idle agents are closed until your next message.
 - The full Orca window is still one click away.
 
+### Android companion app
+
+- Control live chats, multi-agent rooms, plan approvals, permission prompts, improvement ideas, usage limits, and the Orca engine from Android (`android/`).
+- Pair with one QR scan from the phone button at the bottom of the side list. Works on local Wi-Fi and remotely over Tailscale, rejecting public internet addresses.
+
 The interface is available in English and Arabic, with dark and light themes.
 
 ## Install

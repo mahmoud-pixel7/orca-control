@@ -30,6 +30,7 @@ const IC = {
   search: svg('<circle cx="11" cy="11" r="6.5"/><path d="M20 20l-4.2-4.2"/>', 15),
   down: svg('<path d="M6 9.5l6 6 6-6"/>', 14),
   more: svg('<circle cx="5.5" cy="12" r="1.2" fill="currentColor"/><circle cx="12" cy="12" r="1.2" fill="currentColor"/><circle cx="18.5" cy="12" r="1.2" fill="currentColor"/>'),
+  phone: svg('<rect x="7" y="2.5" width="10" height="19" rx="2.3"/><path d="M11 18.2h2"/>', 15),
 };
 
 /* ---------- Things remembered on this computer ---------- */
@@ -82,6 +83,7 @@ const S = {
   stopping: new Set(),
   fresh: new Set(Memo.get('fresh', [])), // chats that finished while the person was elsewhere
   hex: { state: 'idle', targetId: null, chatId: null, startedAt: 0, timer: null, level: 0 },
+  mobile: null,
   popover: null,
 };
 

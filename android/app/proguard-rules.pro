@@ -1,0 +1,3 @@
+-keepattributes *Annotation*
+-dontwarn org.json.**
+-keep class com.mahmoud.orcacontrol.core.reporting.DiagnosticUploadWorker { *; }

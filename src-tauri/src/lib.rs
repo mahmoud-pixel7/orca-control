@@ -4,6 +4,7 @@ mod hex_dictation;
 mod limits;
 #[cfg(test)]
 mod live_tests;
+mod mobile_bridge;
 mod notifications;
 mod orca_control;
 mod orca_rpc;
@@ -544,6 +545,41 @@ async fn test_notification() -> Result<Value, String> {
         .map_err(|e| e.to_string())
 }
 
+#[tauri::command]
+async fn mobile_status() -> Result<Value, String> {
+    tokio::task::spawn_blocking(mobile_bridge::get_status)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn mobile_set_enabled(enabled: bool) -> Result<Value, String> {
+    tokio::task::spawn_blocking(move || mobile_bridge::set_enabled(enabled))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn mobile_create_offer() -> Result<Value, String> {
+    tokio::task::spawn_blocking(mobile_bridge::create_offer)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn mobile_revoke_device(device_id: String) -> Result<Value, String> {
+    tokio::task::spawn_blocking(move || mobile_bridge::revoke_device(&device_id))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn mobile_open_tailscale() -> Result<Value, String> {
+    tokio::task::spawn_blocking(mobile_bridge::open_tailscale_gui)
+        .await
+        .map_err(|e| e.to_string())?
+}
+
 // ---------------------------------------------------------------------------
 // Background Watcher: Approvals and Finished Chats (Native Windows Notifications)
 // ---------------------------------------------------------------------------
@@ -940,6 +976,7 @@ fn quit(app: AppHandle) {
         let _ = win.hide();
     }
     std::thread::spawn(move || {
+        mobile_bridge::stop_server();
         let _ = hex_dictation::cancel_dictation();
         orca_control::stop_with_app();
         let handle = app.clone();
@@ -1037,6 +1074,7 @@ pub fn run() {
                 let _ = win.set_theme(Some(theme));
             }
             notifications::init_on_startup();
+            mobile_bridge::start_with_app(app.handle().clone());
             orca_control::start_with_app(app.handle().clone());
             spawn_chat_watcher(app.handle().clone());
             auto_continue::spawn_watcher(app.handle().clone());
@@ -1095,6 +1133,11 @@ pub fn run() {
             pick_folder,
             set_active_chat,
             test_notification,
+            mobile_status,
+            mobile_set_enabled,
+            mobile_create_offer,
+            mobile_revoke_device,
+            mobile_open_tailscale,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Orca Control");

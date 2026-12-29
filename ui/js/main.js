@@ -448,6 +448,11 @@ function listen() {
     refreshState(true);
     if (agents && agents.length) toast(t('agentsUpdated', joinNames(agents.map(agentName))));
   });
+  on('mobile-changed', async () => {
+    S.mobile = await invoke('mobile_status').catch(() => S.mobile);
+    renderFoot();
+    if (S.popover && S.popover.kind === 'mobile') renderPopover();
+  });
 }
 
 window.addEventListener('focus', () => {

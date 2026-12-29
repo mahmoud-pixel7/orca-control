@@ -3,6 +3,17 @@
 /src-tauri/gen/
 /dist/
 
+# Android build artifacts & local config
+/android/.gradle/
+/android/.kotlin/
+/android/build/
+/android/app/build/
+/android/local.properties
+*.apk
+*.aab
+*.jks
+*.keystore
+
 # Local runtime state & logs
 *.log
 __pycache__/

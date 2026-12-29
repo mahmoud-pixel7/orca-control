@@ -93,6 +93,72 @@ const PANELS = {
     );
   },
 
+  mobile(p) {
+    if (!p.draft) {
+      p.draft = { loaded: false };
+      invoke('mobile_status')
+        .then((st) => {
+          S.mobile = st;
+          if (st.enabled && !st.offer) {
+            return invoke('mobile_create_offer').then((st2) => {
+              S.mobile = st2;
+            });
+          }
+        })
+        .then(() => {
+          p.draft.loaded = true;
+          renderFoot();
+          if (S.popover === p) renderPopover();
+        })
+        .catch(() => {
+          p.draft.loaded = true;
+          if (S.popover === p) renderPopover();
+        });
+    }
+    const m = S.mobile;
+    if (!m) return `<h2>${esc(t('mobileTitle'))}</h2><div class="row"><span class="spin s"></span><p>${esc(t('loading'))}</p></div>`;
+    const ts = m.tailscale || {};
+    const tsState = !ts.installed
+      ? t('mobileTsMissing')
+      : ts.running && ts.ip
+        ? `${t('mobileTsReady')} · ${ts.ip}`
+        : ts.needsLogin
+          ? t('mobileTsLogin')
+          : t('mobileTsOff');
+    const tsCls = ts.running && ts.ip ? 'ok' : ts.installed ? 'warn' : '';
+    const offer = m.offer;
+    const codeSpaced = offer && offer.code ? `${offer.code.slice(0, 3)} ${offer.code.slice(3)}` : '';
+    const qrBlock =
+      m.enabled && offer && offer.qrSvg
+        ? `<div class="qr-box">${offer.qrSvg}</div>` +
+          `<div class="pair-code"><small>${esc(t('mobilePairCode'))}</small><strong dir="ltr">${esc(codeSpaced)}</strong></div>` +
+          `<button class="btn sm" data-act="mobile-new-code" type="button">${IC.refresh} ${esc(t('mobileNewCode'))}</button>`
+        : m.enabled
+          ? `<button class="btn sm primary" data-act="mobile-new-code" type="button">${esc(t('mobileShowQr'))}</button>`
+          : '';
+    const devices = m.devices || [];
+    const devRows = devices.length
+      ? devices
+          .map(
+            (d) =>
+              `<div class="pop-line"><span class="grow"><b>${esc(d.name)}</b><br><small class="hint">${esc(relTime(d.lastSeenAt || d.pairedAt))}</small></span>` +
+              `<button class="btn sm danger" data-act="mobile-revoke" data-arg="${esc(d.id)}" type="button">${esc(t('mobileRevoke'))}</button></div>`
+          )
+          .join('')
+      : `<p class="hint">${esc(t('mobileNoDevices'))}</p>`;
+    const lanText = (m.lanIps || []).join(', ') || '—';
+    return (
+      `<h2>${esc(t('mobileTitle'))}</h2>` +
+      toggle('mobileRemote', t('mobileEnable'), !!m.enabled) +
+      (m.bindError ? `<p class="fault">${esc(m.bindError)}</p>` : '') +
+      `<div class="pop-line"><span class="row"><span class="dot ${tsCls}"></span><span>Tailscale</span></span><small class="hint" dir="ltr">${esc(tsState)}</small></div>` +
+      (ts.installed && !ts.running ? `<button class="btn sm" data-act="mobile-open-ts" type="button">${esc(t('mobileOpenTs'))}</button>` : '') +
+      `<div class="pop-line"><span>${esc(t('mobileWifi'))}</span><small class="hint" dir="ltr">${esc(lanText)}</small></div>` +
+      (m.enabled ? `<hr>${qrBlock}` : '') +
+      `<hr><h3>${esc(t('mobileDevices'))}</h3><div>${devRows}</div>`
+    );
+  },
+
   engine() {
     const o = (S.state && S.state.orca) || {};
     const diag = (S.state && S.state.diagnostics) || {};
@@ -285,6 +351,14 @@ async function panelChange(el) {
     if (S.mode === 'chat') renderTools();
   } else if (d.toggle === 'keepInTray' || d.toggle === 'notifications') {
     return savePrefs({ [d.toggle]: el.checked });
+  } else if (d.toggle === 'mobileRemote') {
+    const st = await attempt(() => invoke('mobile_set_enabled', { enabled: el.checked }));
+    if (st) {
+      S.mobile = st.enabled && !st.offer ? (await invoke('mobile_create_offer').catch(() => st)) : st;
+      renderFoot();
+      renderPopover();
+    }
+    return;
   } else if (d.toggle === 'awake') {
     p.draft.awake = el.checked;
     return;
@@ -309,6 +383,22 @@ const PANEL_ACTIONS = {
   'hide-provider': (el) => {
     closePopover();
     setProvider(el.dataset.arg, false);
+  },
+  'mobile-new-code': async (el) => {
+    const st = await attempt(() => invoke('mobile_create_offer'), el);
+    if (st) {
+      S.mobile = st;
+      renderPopover();
+    }
+  },
+  'mobile-revoke': async (el) => {
+    if (!(await attempt(() => invoke('mobile_revoke_device', { deviceId: el.dataset.arg }), el))) return;
+    S.mobile = await invoke('mobile_status').catch(() => S.mobile);
+    renderPopover();
+    toast(t('mobileRevoked'));
+  },
+  'mobile-open-ts': async (el) => {
+    await attempt(() => invoke('mobile_open_tailscale'), el);
   },
   'member-save': (el) => {
     const { arg, draft } = S.popover;
