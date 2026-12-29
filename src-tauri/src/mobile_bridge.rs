@@ -6,6 +6,7 @@
 //! - Paired devices authenticate with a 256-bit random bearer token; only SHA-256(token) is stored on disk.
 
 use crate::auto_continue::{self, AutoContinueInput};
+use crate::hex_dictation;
 use crate::notifications;
 use crate::orca_control;
 use crate::orca_rpc::{self, now_ms, CREATE_NO_WINDOW};
@@ -14,6 +15,7 @@ use crate::prefs;
 use crate::rooms::{self, ParticipantSpec};
 use crate::sessions;
 use crate::storage;
+use base64::Engine;
 use parking_lot::{Mutex, RwLock};
 use qrcode::{render::svg, QrCode};
 use serde::{Deserialize, Serialize};
@@ -36,7 +38,7 @@ use uuid::Uuid;
 const OFFER_TTL_MS: i64 = 10 * 60 * 1000;
 const PAIR_WINDOW_MS: i64 = 5 * 60 * 1000;
 const MAX_PAIR_FAILURES: u32 = 5;
-const MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
+const MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
 const LAST_SEEN_PERSIST_MS: i64 = 60_000;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -747,6 +749,7 @@ async fn write_json(stream: &mut TcpStream, status: u16, body: &Value) {
         408 => "Request Timeout",
         413 => "Payload Too Large",
         429 => "Too Many Requests",
+        503 => "Service Unavailable",
         _ => "Internal Server Error",
     };
     let payload = serde_json::to_vec(body).unwrap_or_else(|_| b"{\"ok\":false}".to_vec());
@@ -1209,6 +1212,17 @@ fn dispatch_command(cmd: &str, args: &Value) -> Result<Value, (u16, String)> {
         "clear_auto_continue" => {
             let id = req_str(args, "id")?;
             auto_continue::clear_rule(id).map_err(map_err)
+        }
+        "voice_status" => Ok(hex_dictation::get_mobile_voice_status()),
+        "transcribe_audio" => {
+            let b64 = req_str(args, "audioBase64")?;
+            let ext = arg_str(args, "ext").unwrap_or("m4a");
+            let lang = arg_str(args, "language");
+            let audio_bytes = base64::engine::general_purpose::STANDARD
+                .decode(b64.trim())
+                .map_err(|_| (400, "INVALID_AUDIO_BASE64".to_string()))?;
+            hex_dictation::transcribe_audio_bytes(&audio_bytes, ext, lang)
+                .map_err(|e| (503, e))
         }
         _ => Err((404, format!("Unknown command: {cmd}"))),
     }

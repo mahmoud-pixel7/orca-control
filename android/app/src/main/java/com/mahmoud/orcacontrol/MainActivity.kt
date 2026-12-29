@@ -95,6 +95,10 @@ class MainActivity : AppCompatActivity() {
                 lastRequestedPerm = Manifest.permission.CAMERA
                 permissionLauncher.launch(Manifest.permission.CAMERA)
             }
+            PermissionKind.MICROPHONE -> {
+                lastRequestedPerm = Manifest.permission.RECORD_AUDIO
+                permissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+            }
             PermissionKind.BATTERY -> requestBatteryExemption()
         }
     }

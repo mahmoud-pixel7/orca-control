@@ -52,10 +52,15 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.mahmoud.orcacontrol.R
 import com.mahmoud.orcacontrol.core.model.AgentModelsCatalog
+import com.mahmoud.orcacontrol.core.model.AppPreferences
 import com.mahmoud.orcacontrol.core.model.AppStateSnapshot
+import com.mahmoud.orcacontrol.core.model.ConnectionState
 import com.mahmoud.orcacontrol.core.model.FolderListing
+import com.mahmoud.orcacontrol.core.model.PcTranscribeResult
+import com.mahmoud.orcacontrol.core.model.PcVoiceStatus
 import com.mahmoud.orcacontrol.core.model.SessionSummary
 import com.mahmoud.orcacontrol.ui.components.AgentMark
 import com.mahmoud.orcacontrol.ui.components.OrcaAlertPanel
@@ -66,8 +71,13 @@ import com.mahmoud.orcacontrol.ui.components.OrcaPage
 import com.mahmoud.orcacontrol.ui.components.OrcaPrimaryButton
 import com.mahmoud.orcacontrol.ui.components.OrcaSegmentedControl
 import com.mahmoud.orcacontrol.ui.components.OrcaSwitchRow
+import com.mahmoud.orcacontrol.ui.components.VoiceMicButton
+import com.mahmoud.orcacontrol.ui.components.VoiceStatusBanner
+import com.mahmoud.orcacontrol.ui.components.rememberVoiceBinding
 import com.mahmoud.orcacontrol.ui.theme.LocalOrcaColors
 import com.mahmoud.orcacontrol.ui.theme.OrcaType
+import com.mahmoud.orcacontrol.voice.VoiceRouting
+import com.mahmoud.orcacontrol.voice.VoiceUiState
 
 private data class PickedAgent(
     val id: String,
@@ -83,12 +93,18 @@ fun NewSessionScreen(
     sessions: List<SessionSummary>,
     models: Map<String, AgentModelsCatalog>,
     folders: FolderListing?,
+    prefs: AppPreferences,
+    connection: ConnectionState,
+    pcVoiceStatus: PcVoiceStatus,
     busy: Boolean,
     initialDraft: Triple<String, String?, String?>?,
     onEnsureModels: (String) -> Unit,
     onBrowseFolders: (String?) -> Unit,
     onLaunchSingle: (agent: String, workspace: String?, prompt: String, model: String?, effort: String?) -> Unit,
     onCreateRoom: (participants: List<Triple<String, String?, Pair<String?, String>>>, workspace: String?, prompt: String, mode: String, autoExecute: Boolean) -> Unit,
+    onTranscribePc: suspend (ByteArray, String, String?) -> Result<PcTranscribeResult>,
+    onVoiceToast: (String) -> Unit,
+    onRefreshPermissions: () -> Unit,
     onBack: () -> Unit,
 ) {
     val colors = LocalOrcaColors.current
@@ -100,6 +116,17 @@ fun NewSessionScreen(
     var prompt by rememberSaveable { mutableStateOf(initialDraft?.first.orEmpty()) }
     var showFolderBrowser by rememberSaveable { mutableStateOf(false) }
     var confirmBusyFolder by remember { mutableStateOf(false) }
+
+    val voice = rememberVoiceBinding(
+        prefs = prefs,
+        connection = connection,
+        pcVoiceStatus = pcVoiceStatus,
+        onTranscribePc = onTranscribePc,
+        onTextReady = { spoken -> prompt = VoiceRouting.mergeDictatedText(prompt, spoken) },
+        onToast = onVoiceToast,
+        onPermissionChanged = onRefreshPermissions,
+    )
+    val voiceState by voice.controller.state.collectAsStateWithLifecycle()
 
     LaunchedEffect(availableAgents) {
         if (picked.isEmpty() && availableAgents.isNotEmpty()) {
@@ -288,21 +315,42 @@ fun NewSessionScreen(
         item {
             OrcaGroup {
                 Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                    OutlinedTextField(
-                        value = prompt,
-                        onValueChange = { prompt = it },
-                        placeholder = { Text(stringResource(R.string.prompt_hint)) },
-                        minLines = 3,
-                        maxLines = 8,
-                        textStyle = OrcaType.body.copy(textDirection = TextDirection.Content),
-                        colors = OutlinedTextFieldDefaults.colors(
-                            focusedBorderColor = colors.live,
-                            unfocusedBorderColor = colors.separator,
-                            focusedTextColor = colors.text,
-                            unfocusedTextColor = colors.text,
-                        ),
-                        modifier = Modifier.fillMaxWidth(),
-                    )
+                    if (voiceState !is VoiceUiState.Idle) {
+                        VoiceStatusBanner(
+                            state = voiceState,
+                            onStop = voice.controller::stop,
+                            onCancel = voice.controller::cancel,
+                            onRetryPc = voice.controller::retryPcTranscription,
+                            onUseAndroid = { voice.controller.startAndroidDirectly(isBackup = true) },
+                            onDiscard = voice.controller::discardKeptRecording,
+                        )
+                    }
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.Bottom,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        OutlinedTextField(
+                            value = prompt,
+                            onValueChange = { prompt = it },
+                            placeholder = { Text(stringResource(R.string.prompt_hint)) },
+                            minLines = 3,
+                            maxLines = 8,
+                            textStyle = OrcaType.body.copy(textDirection = TextDirection.Content),
+                            colors = OutlinedTextFieldDefaults.colors(
+                                focusedBorderColor = colors.live,
+                                unfocusedBorderColor = colors.separator,
+                                focusedTextColor = colors.text,
+                                unfocusedTextColor = colors.text,
+                            ),
+                            modifier = Modifier.weight(1f),
+                        )
+                        VoiceMicButton(
+                            state = voiceState,
+                            enabled = !busy,
+                            onClick = voice.onMicTap,
+                        )
+                    }
                     OrcaPrimaryButton(
                         label = stringResource(R.string.start_button),
                         icon = Icons.Rounded.PlayArrow,

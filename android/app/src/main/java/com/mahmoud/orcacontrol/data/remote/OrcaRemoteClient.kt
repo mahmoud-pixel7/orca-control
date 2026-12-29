@@ -1,10 +1,13 @@
 package com.mahmoud.orcacontrol.data.remote
 
 import android.os.Build
+import android.util.Base64
 import com.mahmoud.orcacontrol.core.model.AgentModelsCatalog
 import com.mahmoud.orcacontrol.core.model.AppStateSnapshot
 import com.mahmoud.orcacontrol.core.model.FolderListing
 import com.mahmoud.orcacontrol.core.model.OrcaParsers
+import com.mahmoud.orcacontrol.core.model.PcTranscribeResult
+import com.mahmoud.orcacontrol.core.model.PcVoiceStatus
 import com.mahmoud.orcacontrol.core.model.SessionDetail
 import com.mahmoud.orcacontrol.core.model.SessionSummary
 import org.json.JSONArray
@@ -263,6 +266,47 @@ class OrcaRemoteClient(
             if (!targetAgents.isNullOrEmpty()) put("targetAgents", JSONArray(targetAgents))
         }
         invokeRaw(hosts, preferred, port, token, "send_room_message", args, timeoutMs = 30_000)
+    }
+
+    fun getVoiceStatus(
+        hosts: List<String>,
+        preferred: String,
+        port: Int,
+        token: String,
+    ): PcVoiceStatus {
+        val res = invokeRaw(hosts, preferred, port, token, "voice_status", JSONObject(), timeoutMs = 6_000)
+        val obj = res.optJSONObject("result") ?: JSONObject()
+        return PcVoiceStatus(
+            available = obj.optBoolean("available", false),
+            hexRunning = obj.optBoolean("hexRunning", false),
+            model = obj.optString("model", ""),
+            checked = true,
+        )
+    }
+
+    fun transcribeAudio(
+        hosts: List<String>,
+        preferred: String,
+        port: Int,
+        token: String,
+        audioBytes: ByteArray,
+        ext: String = "m4a",
+        language: String? = null,
+    ): PcTranscribeResult {
+        val b64 = Base64.encodeToString(audioBytes, Base64.NO_WRAP)
+        val args = JSONObject()
+            .put("audioBase64", b64)
+            .put("ext", ext)
+            .apply {
+                if (!language.isNullOrBlank()) put("language", language)
+            }
+        val res = invokeRaw(hosts, preferred, port, token, "transcribe_audio", args, timeoutMs = 95_000)
+        val obj = res.optJSONObject("result") ?: JSONObject()
+        return PcTranscribeResult(
+            transcript = obj.optString("transcript", "").trim(),
+            noSpeech = obj.optBoolean("noSpeech", false),
+            engine = obj.optString("engine", "hex"),
+        )
     }
 
     private fun orderHosts(hosts: List<String>, preferred: String): List<String> = buildList {

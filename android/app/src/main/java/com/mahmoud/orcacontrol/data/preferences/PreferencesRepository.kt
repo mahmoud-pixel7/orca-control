@@ -9,6 +9,7 @@ import androidx.datastore.preferences.preferencesDataStore
 import com.mahmoud.orcacontrol.core.model.AppLanguage
 import com.mahmoud.orcacontrol.core.model.AppPreferences
 import com.mahmoud.orcacontrol.core.model.AppearanceMode
+import com.mahmoud.orcacontrol.core.model.VoiceEngine
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 
@@ -25,6 +26,8 @@ class PreferencesRepository(private val context: Context) {
         val PC_HOSTS = stringPreferencesKey("pc_hosts")
         val LAST_HOST = stringPreferencesKey("last_host")
         val DIAG_RANGE = stringPreferencesKey("diag_range")
+        val VOICE_PRIMARY = stringPreferencesKey("voice_primary")
+        val VOICE_AUTO_FALLBACK = booleanPreferencesKey("voice_auto_fallback")
     }
 
     val preferences: Flow<AppPreferences> = context.dataStore.data.map { p ->
@@ -38,6 +41,8 @@ class PreferencesRepository(private val context: Context) {
             pcHosts = p[Keys.PC_HOSTS].orEmpty().split(",").map(String::trim).filter(String::isNotEmpty).distinct(),
             lastWorkingHost = p[Keys.LAST_HOST].orEmpty(),
             diagnosticTimeRange = p[Keys.DIAG_RANGE] ?: "LAST_7_DAYS",
+            voicePrimary = runCatching { VoiceEngine.valueOf(p[Keys.VOICE_PRIMARY] ?: "") }.getOrDefault(VoiceEngine.ANDROID),
+            voiceAutoFallback = p[Keys.VOICE_AUTO_FALLBACK] ?: true,
         )
     }
 
@@ -59,6 +64,14 @@ class PreferencesRepository(private val context: Context) {
 
     suspend fun setDiagnosticTimeRange(rangeName: String) {
         context.dataStore.edit { it[Keys.DIAG_RANGE] = rangeName }
+    }
+
+    suspend fun setVoicePrimary(engine: VoiceEngine) {
+        context.dataStore.edit { it[Keys.VOICE_PRIMARY] = engine.name }
+    }
+
+    suspend fun setVoiceAutoFallback(enabled: Boolean) {
+        context.dataStore.edit { it[Keys.VOICE_AUTO_FALLBACK] = enabled }
     }
 
     suspend fun savePcConnection(pcName: String, port: Int, hosts: List<String>, activeHost: String, token: String) {

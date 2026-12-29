@@ -16,9 +16,12 @@ import com.mahmoud.orcacontrol.core.model.AppStateSnapshot
 import com.mahmoud.orcacontrol.core.model.AppearanceMode
 import com.mahmoud.orcacontrol.core.model.ConnectionState
 import com.mahmoud.orcacontrol.core.model.FolderListing
+import com.mahmoud.orcacontrol.core.model.PcTranscribeResult
+import com.mahmoud.orcacontrol.core.model.PcVoiceStatus
 import com.mahmoud.orcacontrol.core.model.PermissionSnapshot
 import com.mahmoud.orcacontrol.core.model.SessionDetail
 import com.mahmoud.orcacontrol.core.model.SessionSummary
+import com.mahmoud.orcacontrol.core.model.VoiceEngine
 import com.mahmoud.orcacontrol.core.reporting.DiagnosticCenter
 import com.mahmoud.orcacontrol.core.reporting.DiagnosticTimeRange
 import com.mahmoud.orcacontrol.data.remote.RemoteApiException
@@ -82,6 +85,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _permissions = MutableStateFlow(PermissionSnapshot())
     val permissions: StateFlow<PermissionSnapshot> = _permissions.asStateFlow()
+
+    private val _pcVoiceStatus = MutableStateFlow(PcVoiceStatus())
+    val pcVoiceStatus: StateFlow<PcVoiceStatus> = _pcVoiceStatus.asStateFlow()
 
     private val _pairingBusy = MutableStateFlow(false)
     val pairingBusy: StateFlow<Boolean> = _pairingBusy.asStateFlow()
@@ -150,9 +156,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             ContextCompat.checkSelfPermission(app, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
         } else true
         val cam = ContextCompat.checkSelfPermission(app, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+        val mic = ContextCompat.checkSelfPermission(app, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
         val pm = app.getSystemService(PowerManager::class.java)
         val battery = pm?.isIgnoringBatteryOptimizations(app.packageName) ?: true
-        _permissions.value = PermissionSnapshot(notifications = notif, camera = cam, batteryUnrestricted = battery)
+        _permissions.value = PermissionSnapshot(notifications = notif, camera = cam, microphone = mic, batteryUnrestricted = battery)
     }
 
     fun syncMonitorService(p: AppPreferences = _prefs.value) {
@@ -173,6 +180,34 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun setNotifications(enabled: Boolean) = viewModelScope.launch { prefsRepo.setNotificationsEnabled(enabled) }
     fun setBackgroundMonitor(enabled: Boolean) = viewModelScope.launch { prefsRepo.setBackgroundMonitorEnabled(enabled) }
     fun setDiagnosticRange(range: DiagnosticTimeRange) = viewModelScope.launch { prefsRepo.setDiagnosticTimeRange(range.name) }
+    fun setVoicePrimary(engine: VoiceEngine) = viewModelScope.launch { prefsRepo.setVoicePrimary(engine) }
+    fun setVoiceAutoFallback(enabled: Boolean) = viewModelScope.launch { prefsRepo.setVoiceAutoFallback(enabled) }
+
+    fun refreshVoiceStatus() = viewModelScope.launch {
+        if (!isPaired()) {
+            _pcVoiceStatus.value = PcVoiceStatus()
+            return@launch
+        }
+        callPc { h, pref, port, tok -> remote.getVoiceStatus(h, pref, port, tok) }
+            .onSuccess { _pcVoiceStatus.value = it }
+            .onFailure { _pcVoiceStatus.value = PcVoiceStatus(available = false, checked = true) }
+    }
+
+    suspend fun transcribeAudioOnPc(
+        audioBytes: ByteArray,
+        ext: String = "m4a",
+        language: String? = null,
+    ): Result<PcTranscribeResult> {
+        val result = callPc { h, pref, port, tok ->
+            remote.transcribeAudio(h, pref, port, tok, audioBytes, ext, language)
+        }
+        result.onFailure { err ->
+            if (err is RemoteApiException && err.code == "PC_STT_UNAVAILABLE") {
+                _pcVoiceStatus.value = PcVoiceStatus(available = false, checked = true)
+            }
+        }
+        return result
+    }
 
     fun clearPairingError() {
         _pairingError.value = null
@@ -215,6 +250,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _sessions.value = emptyList()
         _detail.value = null
         _appState.value = AppStateSnapshot()
+        _pcVoiceStatus.value = PcVoiceStatus()
         _connection.value = ConnectionState.UNPAIRED
     }
 
@@ -258,6 +294,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 _sessions.value = it
                 _sessionsLoaded.value = true
             }
+        if (force || !_pcVoiceStatus.value.checked) {
+            callPc { h, pref, port, tok -> remote.getVoiceStatus(h, pref, port, tok) }
+                .onSuccess { _pcVoiceStatus.value = it }
+        }
     }
 
     fun refreshSessionsOnly(force: Boolean = false) = viewModelScope.launch {
@@ -548,6 +588,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         "connectionState" to _connection.value.name,
         "hostCount" to _prefs.value.pcHosts.size.toString(),
         "desktopVersion" to _appState.value.desktopVersion,
+        "voicePrimary" to _prefs.value.voicePrimary.name,
+        "voiceAutoFallback" to _prefs.value.voiceAutoFallback.toString(),
     )
 
     fun showToast(msg: String) {

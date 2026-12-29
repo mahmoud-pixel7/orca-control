@@ -54,13 +54,14 @@ import com.mahmoud.orcacontrol.ui.screens.PermissionKind
 import com.mahmoud.orcacontrol.ui.screens.PermissionsScreen
 import com.mahmoud.orcacontrol.ui.screens.SessionsScreen
 import com.mahmoud.orcacontrol.ui.screens.SettingsTabScreen
+import com.mahmoud.orcacontrol.ui.screens.VoiceSettingsScreen
 import com.mahmoud.orcacontrol.ui.theme.LocalOrcaColors
 import com.mahmoud.orcacontrol.ui.theme.OrcaType
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
 
 enum class MainTab { CHATS, LIMITS, SETTINGS }
-enum class SubRoute { NONE, CONNECT, NEW_SESSION, CHAT, PERMISSIONS, LANGUAGE, APPEARANCE, DIAGNOSTICS, ABOUT }
+enum class SubRoute { NONE, CONNECT, NEW_SESSION, CHAT, VOICE, PERMISSIONS, LANGUAGE, APPEARANCE, DIAGNOSTICS, ABOUT }
 
 @Composable
 fun OrcaApp(
@@ -81,6 +82,7 @@ fun OrcaApp(
     val models by viewModel.models.collectAsStateWithLifecycle()
     val folders by viewModel.folders.collectAsStateWithLifecycle()
     val permissions by viewModel.permissions.collectAsStateWithLifecycle()
+    val pcVoiceStatus by viewModel.pcVoiceStatus.collectAsStateWithLifecycle()
     val pairingBusy by viewModel.pairingBusy.collectAsStateWithLifecycle()
     val pairingError by viewModel.pairingError.collectAsStateWithLifecycle()
     val busyAction by viewModel.busyAction.collectAsStateWithLifecycle()
@@ -171,6 +173,9 @@ fun OrcaApp(
                     loading = detailLoading,
                     appState = appState,
                     models = models,
+                    prefs = prefs,
+                    connection = connection,
+                    pcVoiceStatus = pcVoiceStatus,
                     busy = busyAction,
                     onBack = { viewModel.clearDetail(); subRoute = SubRoute.NONE },
                     onEnsureModels = { viewModel.ensureModels(it) },
@@ -196,6 +201,9 @@ fun OrcaApp(
                         subRoute = SubRoute.NEW_SESSION
                     },
                     onCopied = { viewModel.showToast(copiedText) },
+                    onTranscribePc = viewModel::transcribeAudioOnPc,
+                    onVoiceToast = viewModel::showToast,
+                    onRefreshPermissions = viewModel::refreshPermissions,
                 )
                 SubRoute.NEW_SESSION -> {
                     val draft = remember { viewModel.consumeContinueDraft() }
@@ -204,15 +212,32 @@ fun OrcaApp(
                         sessions = sessions,
                         models = models,
                         folders = folders,
+                        prefs = prefs,
+                        connection = connection,
+                        pcVoiceStatus = pcVoiceStatus,
                         busy = busyAction,
                         initialDraft = draft,
                         onEnsureModels = { viewModel.ensureModels(it) },
                         onBrowseFolders = { viewModel.browseFolders(it) },
                         onLaunchSingle = { a, ws, pr, m, e -> viewModel.launchNewSession(a, ws, pr, m, e, ::openChat) },
                         onCreateRoom = { p, ws, pr, mode, auto -> viewModel.createNewRoom(p, ws, pr, mode, auto, ::openChat) },
+                        onTranscribePc = viewModel::transcribeAudioOnPc,
+                        onVoiceToast = viewModel::showToast,
+                        onRefreshPermissions = viewModel::refreshPermissions,
                         onBack = { subRoute = SubRoute.NONE },
                     )
                 }
+                SubRoute.VOICE -> VoiceSettingsScreen(
+                    prefs = prefs,
+                    permissions = permissions,
+                    connection = connection,
+                    pcVoiceStatus = pcVoiceStatus,
+                    onSelectPrimary = viewModel::setVoicePrimary,
+                    onToggleAutoFallback = viewModel::setVoiceAutoFallback,
+                    onRequestMic = { onRequestPermission(PermissionKind.MICROPHONE) },
+                    onRefreshPcVoice = viewModel::refreshVoiceStatus,
+                    onBack = { subRoute = SubRoute.NONE },
+                )
                 SubRoute.PERMISSIONS -> PermissionsScreen(permissions, onRequestPermission, onOpenAppInfo) { subRoute = SubRoute.NONE }
                 SubRoute.LANGUAGE -> LanguageScreen(prefs.language, viewModel::setLanguage) { subRoute = SubRoute.NONE }
                 SubRoute.APPEARANCE -> AppearanceScreen(prefs.appearance, viewModel::setAppearance) { subRoute = SubRoute.NONE }
@@ -252,6 +277,7 @@ fun OrcaApp(
                                 onDisconnectPc = viewModel::disconnectPc,
                                 onNotifications = viewModel::setNotifications,
                                 onBackgroundMonitor = viewModel::setBackgroundMonitor,
+                                onVoiceSettings = { subRoute = SubRoute.VOICE },
                                 onPermissions = { subRoute = SubRoute.PERMISSIONS },
                                 onLanguage = { subRoute = SubRoute.LANGUAGE },
                                 onAppearance = { subRoute = SubRoute.APPEARANCE },

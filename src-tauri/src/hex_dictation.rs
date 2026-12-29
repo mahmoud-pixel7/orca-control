@@ -5,19 +5,26 @@
 //!   without touching the clipboard or global pasting.
 //! - Maintains a 3-second heartbeat and streams live audio levels for UI feedback.
 
+use crate::orca_rpc::CREATE_NO_WINDOW;
 use crate::paths;
 use parking_lot::Mutex;
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
+use std::os::windows::process::CommandExt;
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter};
+use uuid::Uuid;
 
 const HEARTBEAT_SECS: u64 = 3;
 const TAIL_MS: u64 = 250;
 const DEFAULT_CONTROL_VERSION: i64 = 6;
+const MAX_AUDIO_UPLOAD_BYTES: usize = 6 * 1024 * 1024;
+const TRANSCRIBE_TIMEOUT_SECS: u64 = 90;
 
 struct ActiveRecording {
     id: i64,
@@ -485,4 +492,264 @@ pub fn cancel_dictation() -> Result<Value, String> {
         4,
     );
     Ok(json!({ "ok": true }))
+}
+
+// ---------------------------------------------------------------------------
+// Mobile Audio File Transcription via Hex CLI (works with Hex running or idle)
+// ---------------------------------------------------------------------------
+
+struct TempFileGuard(PathBuf);
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+pub fn find_hex_cli() -> Option<PathBuf> {
+    let hex_dir = paths::roaming_app_data().join("hex");
+    for rel in [r"bin\hex.com", r"bin\hex.exe"] {
+        let p = hex_dir.join(rel);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    let versions_dir = hex_dir.join("versions");
+    if let Ok(entries) = std::fs::read_dir(&versions_dir) {
+        let mut dirs: Vec<PathBuf> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_dir())
+            .collect();
+        dirs.sort();
+        dirs.reverse();
+        for dir in dirs {
+            for exe in ["hex.com", "hex.exe"] {
+                let p = dir.join(exe);
+                if p.is_file() {
+                    return Some(p);
+                }
+            }
+        }
+    }
+    paths::find_on_path("hex.com").or_else(|| paths::find_on_path("hex.exe"))
+}
+
+pub fn sanitize_audio_ext(ext: &str) -> &'static str {
+    match ext.trim().trim_start_matches('.').to_ascii_lowercase().as_str() {
+        "wav" => "wav",
+        "m4a" => "m4a",
+        "mp4" => "mp4",
+        "ogg" => "ogg",
+        "webm" => "webm",
+        "mp3" => "mp3",
+        "flac" => "flac",
+        _ => "m4a",
+    }
+}
+
+fn sanitize_language_code(lang: Option<&str>) -> Option<String> {
+    let raw = lang?.trim();
+    if raw.is_empty() || raw.eq_ignore_ascii_case("auto") {
+        return None;
+    }
+    let primary = raw.split(['-', '_']).next().unwrap_or("").trim();
+    if (2..=5).contains(&primary.len()) && primary.chars().all(|c| c.is_ascii_alphabetic()) {
+        Some(primary.to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
+pub fn get_mobile_voice_status() -> Value {
+    let cli_found = find_hex_cli().is_some();
+    let st = get_status();
+    let hex_running = st.get("available").and_then(|v| v.as_bool()).unwrap_or(false);
+    let model = st
+        .get("model")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    json!({
+        "available": cli_found,
+        "hexRunning": hex_running,
+        "model": model,
+    })
+}
+
+pub fn parse_hex_transcribe_stdout(stdout: &str) -> Result<Value, String> {
+    let trimmed = stdout.trim();
+    if trimmed.is_empty() {
+        return Err("PC_STT_EMPTY_RESPONSE".to_string());
+    }
+    let val: Value = serde_json::from_str(trimmed)
+        .or_else(|_| {
+            let start = trimmed.find('{').ok_or("no-json")?;
+            let end = trimmed.rfind('}').ok_or("no-json")?;
+            serde_json::from_str(&trimmed[start..=end]).map_err(|_| "bad-json")
+        })
+        .map_err(|_| "PC_STT_BAD_RESPONSE".to_string())?;
+
+    let status = val.get("status").and_then(|v| v.as_str()).unwrap_or("");
+    if status == "transcript" {
+        let text = val
+            .get("text")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let no_speech = text.is_empty();
+        return Ok(json!({
+            "ok": true,
+            "transcript": text,
+            "noSpeech": no_speech,
+            "engine": "hex",
+        }));
+    }
+    if status == "error" {
+        let code = val
+            .get("code")
+            .and_then(|v| v.as_str())
+            .unwrap_or("transcribe-failed");
+        if code == "no-speech" {
+            return Ok(json!({
+                "ok": true,
+                "transcript": "",
+                "noSpeech": true,
+                "engine": "hex",
+            }));
+        }
+        return Err(format!("PC_STT_{}", code.to_ascii_uppercase().replace('-', "_")));
+    }
+    Err("PC_STT_BAD_RESPONSE".to_string())
+}
+
+pub fn transcribe_audio_bytes(
+    audio: &[u8],
+    ext: &str,
+    language: Option<&str>,
+) -> Result<Value, String> {
+    if audio.is_empty() {
+        return Err("EMPTY_AUDIO".to_string());
+    }
+    if audio.len() > MAX_AUDIO_UPLOAD_BYTES {
+        return Err("AUDIO_TOO_LARGE".to_string());
+    }
+    let hex_cli = find_hex_cli().ok_or_else(|| "PC_STT_UNAVAILABLE".to_string())?;
+    let safe_ext = sanitize_audio_ext(ext);
+    let tmp_path = std::env::temp_dir().join(format!(
+        "orca_mobile_voice_{}.{}",
+        Uuid::new_v4(),
+        safe_ext
+    ));
+    std::fs::write(&tmp_path, audio).map_err(|e| format!("PC_STT_IO: {e}"))?;
+    let _guard = TempFileGuard(tmp_path.clone());
+
+    let mut cmd = Command::new(&hex_cli);
+    cmd.arg("transcribe").arg("--json");
+    if let Some(lang) = sanitize_language_code(language) {
+        cmd.arg("--language").arg(lang);
+    }
+    cmd.arg(&tmp_path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .creation_flags(CREATE_NO_WINDOW);
+
+    let mut child = cmd.spawn().map_err(|_| "PC_STT_UNAVAILABLE".to_string())?;
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+
+    let out_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut r) = stdout_pipe {
+            let _ = r.read_to_end(&mut buf);
+        }
+        String::from_utf8_lossy(&buf).to_string()
+    });
+    let err_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut r) = stderr_pipe {
+            let _ = r.read_to_end(&mut buf);
+        }
+        String::from_utf8_lossy(&buf).to_string()
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(TRANSCRIBE_TIMEOUT_SECS);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err("PC_STT_TIMEOUT".to_string());
+                }
+                std::thread::sleep(Duration::from_millis(40));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                return Err("PC_STT_FAILED".to_string());
+            }
+        }
+    }
+
+    let stdout_str = out_handle.join().unwrap_or_default();
+    let _stderr_str = err_handle.join().unwrap_or_default();
+    parse_hex_transcribe_stdout(&stdout_str)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_audio_ext_whitelists_known_formats() {
+        assert_eq!(sanitize_audio_ext("m4a"), "m4a");
+        assert_eq!(sanitize_audio_ext(".WAV"), "wav");
+        assert_eq!(sanitize_audio_ext("ogg"), "ogg");
+        assert_eq!(sanitize_audio_ext("../evil.exe"), "m4a");
+        assert_eq!(sanitize_audio_ext(""), "m4a");
+    }
+
+    #[test]
+    fn sanitize_language_code_extracts_primary_tag() {
+        assert_eq!(sanitize_language_code(None), None);
+        assert_eq!(sanitize_language_code(Some("auto")), None);
+        assert_eq!(sanitize_language_code(Some("ar-EG")), Some("ar".to_string()));
+        assert_eq!(sanitize_language_code(Some("EN_us")), Some("en".to_string()));
+        assert_eq!(sanitize_language_code(Some("--bad")), None);
+    }
+
+    #[test]
+    fn parse_hex_transcribe_stdout_handles_transcript_and_no_speech() {
+        let ok = parse_hex_transcribe_stdout(
+            r#"{"version":6,"status":"transcript","text":"  أهلاً يا أوركا  "}"#,
+        )
+        .unwrap();
+        assert_eq!(ok["ok"], json!(true));
+        assert_eq!(ok["transcript"], json!("أهلاً يا أوركا"));
+        assert_eq!(ok["noSpeech"], json!(false));
+
+        let silent = parse_hex_transcribe_stdout(
+            r#"{"version":6,"status":"error","code":"no-speech","message":"no speech"}"#,
+        )
+        .unwrap();
+        assert_eq!(silent["ok"], json!(true));
+        assert_eq!(silent["transcript"], json!(""));
+        assert_eq!(silent["noSpeech"], json!(true));
+
+        let err = parse_hex_transcribe_stdout(
+            r#"{"version":6,"status":"error","code":"model-missing","message":"missing"}"#,
+        );
+        assert_eq!(err.unwrap_err(), "PC_STT_MODEL_MISSING");
+    }
+
+    #[test]
+    fn transcribe_audio_bytes_rejects_empty_payload() {
+        assert_eq!(
+            transcribe_audio_bytes(&[], "m4a", None).unwrap_err(),
+            "EMPTY_AUDIO"
+        );
+    }
 }

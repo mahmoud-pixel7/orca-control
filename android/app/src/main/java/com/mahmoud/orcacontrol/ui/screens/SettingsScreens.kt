@@ -1,5 +1,6 @@
 package com.mahmoud.orcacontrol.ui.screens
 
+import android.speech.SpeechRecognizer
 import androidx.annotation.StringRes
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.Arrangement
@@ -20,20 +21,25 @@ import androidx.compose.material.icons.rounded.Contrast
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material.icons.rounded.LinkOff
+import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.Notifications
 import androidx.compose.material.icons.rounded.PowerSettingsNew
 import androidx.compose.material.icons.rounded.QrCodeScanner
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Security
 import androidx.compose.material.icons.rounded.Sync
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextAlign
@@ -43,7 +49,10 @@ import com.mahmoud.orcacontrol.R
 import com.mahmoud.orcacontrol.core.model.AppLanguage
 import com.mahmoud.orcacontrol.core.model.AppPreferences
 import com.mahmoud.orcacontrol.core.model.AppearanceMode
+import com.mahmoud.orcacontrol.core.model.ConnectionState
+import com.mahmoud.orcacontrol.core.model.PcVoiceStatus
 import com.mahmoud.orcacontrol.core.model.PermissionSnapshot
+import com.mahmoud.orcacontrol.core.model.VoiceEngine
 import com.mahmoud.orcacontrol.ui.components.OrcaAlertPanel
 import com.mahmoud.orcacontrol.ui.components.OrcaCheckRow
 import com.mahmoud.orcacontrol.ui.components.OrcaDivider
@@ -57,19 +66,30 @@ import com.mahmoud.orcacontrol.ui.theme.OrcaType
 enum class PermissionKind(@StringRes val label: Int, @StringRes val use: Int) {
     NOTIFICATIONS(R.string.perm_notifications, R.string.perm_notifications_use),
     CAMERA(R.string.perm_camera, R.string.perm_camera_use),
+    MICROPHONE(R.string.perm_microphone, R.string.perm_microphone_use),
     BATTERY(R.string.perm_battery, R.string.perm_battery_use);
 
     fun granted(s: PermissionSnapshot): Boolean = when (this) {
         NOTIFICATIONS -> s.notifications
         CAMERA -> s.camera
+        MICROPHONE -> s.microphone
         BATTERY -> s.batteryUnrestricted
     }
 
     companion object {
         fun missingCount(s: PermissionSnapshot, prefs: AppPreferences): Int = entries.count {
-            !it.granted(s) && (it != BATTERY || prefs.backgroundMonitorEnabled) && (it != NOTIFICATIONS || prefs.notificationsEnabled)
+            !it.granted(s) &&
+                it != MICROPHONE &&
+                (it != BATTERY || prefs.backgroundMonitorEnabled) &&
+                (it != NOTIFICATIONS || prefs.notificationsEnabled)
         }
     }
+}
+
+@StringRes
+private fun VoiceEngine.shortLabel(): Int = when (this) {
+    VoiceEngine.ANDROID -> R.string.voice_engine_android_short
+    VoiceEngine.PC -> R.string.voice_engine_pc_short
 }
 
 @StringRes
@@ -94,6 +114,7 @@ fun SettingsTabScreen(
     onDisconnectPc: () -> Unit,
     onNotifications: (Boolean) -> Unit,
     onBackgroundMonitor: (Boolean) -> Unit,
+    onVoiceSettings: () -> Unit,
     onPermissions: () -> Unit,
     onLanguage: () -> Unit,
     onAppearance: () -> Unit,
@@ -157,6 +178,14 @@ fun SettingsTabScreen(
             }
             item {
                 OrcaGroup(title = stringResource(R.string.section_general)) {
+                    OrcaNavRow(
+                        label = stringResource(R.string.voice_settings),
+                        value = stringResource(prefs.voicePrimary.shortLabel()),
+                        icon = Icons.Rounded.Mic,
+                        iconTint = colors.live,
+                        onClick = onVoiceSettings,
+                    )
+                    OrcaDivider()
                     OrcaNavRow(
                         label = stringResource(R.string.permissions),
                         icon = Icons.Rounded.Security,
@@ -280,6 +309,94 @@ fun AppearanceScreen(current: AppearanceMode, onSelect: (AppearanceMode) -> Unit
                     if (idx > 0) OrcaDivider()
                     OrcaCheckRow(stringResource(mode.label()), mode == current) { onSelect(mode) }
                 }
+            }
+        }
+    }
+}
+
+@Composable
+fun VoiceSettingsScreen(
+    prefs: AppPreferences,
+    permissions: PermissionSnapshot,
+    connection: ConnectionState,
+    pcVoiceStatus: PcVoiceStatus,
+    onSelectPrimary: (VoiceEngine) -> Unit,
+    onToggleAutoFallback: (Boolean) -> Unit,
+    onRequestMic: () -> Unit,
+    onRefreshPcVoice: () -> Unit,
+    onBack: () -> Unit,
+) {
+    val colors = LocalOrcaColors.current
+    val context = LocalContext.current
+    val androidAvailable = remember(context) { SpeechRecognizer.isRecognitionAvailable(context) }
+    val pcConnected = connection == ConnectionState.CONNECTED_WIFI || connection == ConnectionState.CONNECTED_TAILSCALE
+
+    LaunchedEffect(pcConnected) {
+        if (pcConnected) onRefreshPcVoice()
+    }
+
+    OrcaPage(stringResource(R.string.voice_settings), "voice_settings_page", onBack = onBack) {
+        item {
+            OrcaGroup(title = stringResource(R.string.voice_primary_section)) {
+                OrcaCheckRow(
+                    label = stringResource(R.string.voice_engine_android),
+                    checked = prefs.voicePrimary == VoiceEngine.ANDROID,
+                    subtitle = stringResource(R.string.voice_engine_android_desc),
+                    onClick = { onSelectPrimary(VoiceEngine.ANDROID) },
+                )
+                OrcaDivider()
+                OrcaCheckRow(
+                    label = stringResource(R.string.voice_engine_pc),
+                    checked = prefs.voicePrimary == VoiceEngine.PC,
+                    subtitle = stringResource(R.string.voice_engine_pc_desc),
+                    onClick = { onSelectPrimary(VoiceEngine.PC) },
+                )
+            }
+        }
+        item {
+            val backupHint = stringResource(
+                if (prefs.voicePrimary == VoiceEngine.ANDROID) R.string.voice_backup_hint_pc
+                else R.string.voice_backup_hint_android,
+            )
+            OrcaGroup(title = stringResource(R.string.voice_backup_section)) {
+                OrcaSwitchRow(
+                    label = stringResource(R.string.voice_auto_fallback),
+                    subtitle = backupHint,
+                    checked = prefs.voiceAutoFallback,
+                    onChange = onToggleAutoFallback,
+                )
+            }
+        }
+        item {
+            val pcValue = when {
+                !pcConnected -> stringResource(R.string.voice_status_pc_offline)
+                !pcVoiceStatus.checked -> stringResource(R.string.voice_status_checking)
+                pcVoiceStatus.available -> pcVoiceStatus.model.ifBlank { stringResource(R.string.voice_status_ready) }
+                else -> stringResource(R.string.voice_status_unavailable)
+            }
+            OrcaGroup(title = stringResource(R.string.voice_status_section)) {
+                OrcaNavRow(
+                    label = stringResource(R.string.perm_microphone),
+                    value = stringResource(if (permissions.microphone) R.string.enabled else R.string.enable),
+                    showChevron = !permissions.microphone,
+                    onClick = { if (!permissions.microphone) onRequestMic() },
+                )
+                OrcaDivider()
+                OrcaNavRow(
+                    label = stringResource(R.string.voice_status_android_label),
+                    value = stringResource(if (androidAvailable) R.string.voice_status_ready else R.string.voice_status_unavailable),
+                    showChevron = false,
+                    onClick = {},
+                )
+                OrcaDivider()
+                OrcaNavRow(
+                    label = stringResource(R.string.voice_status_pc_label),
+                    value = pcValue,
+                    icon = Icons.Rounded.Refresh,
+                    iconTint = if (pcConnected && pcVoiceStatus.available) colors.ok else colors.secondary,
+                    showChevron = false,
+                    onClick = onRefreshPcVoice,
+                )
             }
         }
     }

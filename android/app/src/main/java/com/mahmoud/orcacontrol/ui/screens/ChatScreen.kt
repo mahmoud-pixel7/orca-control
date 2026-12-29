@@ -71,10 +71,15 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.mahmoud.orcacontrol.R
 import com.mahmoud.orcacontrol.core.model.AgentModelsCatalog
+import com.mahmoud.orcacontrol.core.model.AppPreferences
 import com.mahmoud.orcacontrol.core.model.AppStateSnapshot
 import com.mahmoud.orcacontrol.core.model.ChatItem
+import com.mahmoud.orcacontrol.core.model.ConnectionState
+import com.mahmoud.orcacontrol.core.model.PcTranscribeResult
+import com.mahmoud.orcacontrol.core.model.PcVoiceStatus
 import com.mahmoud.orcacontrol.core.model.PendingPrompt
 import com.mahmoud.orcacontrol.core.model.RoomParticipant
 import com.mahmoud.orcacontrol.core.model.SessionDetail
@@ -88,8 +93,13 @@ import com.mahmoud.orcacontrol.ui.components.OrcaPrimaryButton
 import com.mahmoud.orcacontrol.ui.components.OrcaSegmentedControl
 import com.mahmoud.orcacontrol.ui.components.OrcaSwitchRow
 import com.mahmoud.orcacontrol.ui.components.StatusDot
+import com.mahmoud.orcacontrol.ui.components.VoiceMicButton
+import com.mahmoud.orcacontrol.ui.components.VoiceStatusBanner
+import com.mahmoud.orcacontrol.ui.components.rememberVoiceBinding
 import com.mahmoud.orcacontrol.ui.theme.LocalOrcaColors
 import com.mahmoud.orcacontrol.ui.theme.OrcaType
+import com.mahmoud.orcacontrol.voice.VoiceRouting
+import com.mahmoud.orcacontrol.voice.VoiceUiState
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -99,6 +109,9 @@ fun ChatScreen(
     loading: Boolean,
     appState: AppStateSnapshot,
     models: Map<String, AgentModelsCatalog>,
+    prefs: AppPreferences,
+    connection: ConnectionState,
+    pcVoiceStatus: PcVoiceStatus,
     busy: Boolean,
     onBack: () -> Unit,
     onEnsureModels: (String) -> Unit,
@@ -121,10 +134,23 @@ fun ChatScreen(
     onClearAutoContinue: () -> Unit,
     onContinueArchive: (prompt: String, workspace: String?, agent: String?) -> Unit,
     onCopied: () -> Unit,
+    onTranscribePc: suspend (ByteArray, String, String?) -> Result<PcTranscribeResult>,
+    onVoiceToast: (String) -> Unit,
+    onRefreshPermissions: () -> Unit,
 ) {
     val colors = LocalOrcaColors.current
     val listState = rememberLazyListState()
     var inputText by rememberSaveable(detail?.id) { mutableStateOf("") }
+    val voice = rememberVoiceBinding(
+        prefs = prefs,
+        connection = connection,
+        pcVoiceStatus = pcVoiceStatus,
+        onTranscribePc = onTranscribePc,
+        onTextReady = { spoken -> inputText = VoiceRouting.mergeDictatedText(inputText, spoken) },
+        onToast = onVoiceToast,
+        onPermissionChanged = onRefreshPermissions,
+    )
+    val voiceState by voice.controller.state.collectAsStateWithLifecycle()
     var menuExpanded by remember { mutableStateOf(false) }
     var showRename by remember { mutableStateOf(false) }
     var showDelete by remember { mutableStateOf(false) }
@@ -388,7 +414,20 @@ fun ChatScreen(
                         }
                     }
 
-                    // Text Input + Send / Stop
+                    // Active voice status banner (Android live or PC recording / fallback)
+                    if (voiceState !is VoiceUiState.Idle) {
+                        VoiceStatusBanner(
+                            state = voiceState,
+                            onStop = voice.controller::stop,
+                            onCancel = voice.controller::cancel,
+                            onRetryPc = voice.controller::retryPcTranscription,
+                            onUseAndroid = { voice.controller.startAndroidDirectly(isBackup = true) },
+                            onDiscard = voice.controller::discardKeptRecording,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
+                        )
+                    }
+
+                    // Text Input + Mic + Send / Stop
                     Row(
                         Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
                         verticalAlignment = Alignment.Bottom,
@@ -423,6 +462,11 @@ fun ChatScreen(
                                 modifier = Modifier.fillMaxWidth(),
                             )
                         }
+                        VoiceMicButton(
+                            state = voiceState,
+                            enabled = !busy,
+                            onClick = voice.onMicTap,
+                        )
                         val canSend = inputText.isNotBlank() && !busy
                         Box(
                             Modifier.size(40.dp).clip(CircleShape)

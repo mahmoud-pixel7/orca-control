@@ -11,6 +11,26 @@ enum class AppLanguage(val languageTags: String) {
 
 enum class AppearanceMode { SYSTEM, LIGHT, DARK }
 
+enum class VoiceEngine {
+    ANDROID,
+    PC;
+
+    fun backup(): VoiceEngine = if (this == ANDROID) PC else ANDROID
+}
+
+data class PcVoiceStatus(
+    val available: Boolean = false,
+    val hexRunning: Boolean = false,
+    val model: String = "",
+    val checked: Boolean = false,
+)
+
+data class PcTranscribeResult(
+    val transcript: String,
+    val noSpeech: Boolean,
+    val engine: String,
+)
+
 data class AppPreferences(
     val language: AppLanguage = AppLanguage.SYSTEM,
     val appearance: AppearanceMode = AppearanceMode.SYSTEM,
@@ -21,6 +41,8 @@ data class AppPreferences(
     val pcHosts: List<String> = emptyList(),
     val lastWorkingHost: String = "",
     val diagnosticTimeRange: String = "LAST_7_DAYS",
+    val voicePrimary: VoiceEngine = VoiceEngine.ANDROID,
+    val voiceAutoFallback: Boolean = true,
 )
 
 data class PairingQrPayload(
@@ -36,6 +58,7 @@ enum class ConnectionState { UNPAIRED, CONNECTING, CONNECTED_WIFI, CONNECTED_TAI
 data class PermissionSnapshot(
     val notifications: Boolean = false,
     val camera: Boolean = false,
+    val microphone: Boolean = false,
     val batteryUnrestricted: Boolean = false,
 )
 
