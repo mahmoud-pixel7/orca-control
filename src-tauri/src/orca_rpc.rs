@@ -434,21 +434,29 @@ fn operation_envelope_with_id(
     })
 }
 
+fn build_target_selection(agent: &str, model: Option<&str>, effort: Option<&str>) -> Value {
+    let mut sel = Map::new();
+    sel.insert("agent".to_string(), json!(agent));
+    let mut opts = Map::new();
+    if let Some(m) = model.filter(|s| !s.trim().is_empty()) {
+        opts.insert("model".to_string(), json!(m.trim()));
+    }
+    if let Some(e) = effort.filter(|s| !s.trim().is_empty()) {
+        opts.insert("effort".to_string(), json!(e.trim()));
+    }
+    if !opts.is_empty() {
+        sel.insert("options".to_string(), Value::Object(opts));
+    }
+    Value::Object(sel)
+}
+
 pub fn set_target_selection(
     session_id: &str,
     agent: &str,
     model: Option<&str>,
     effort: Option<&str>,
 ) -> Result<Value, String> {
-    let mut sel = Map::new();
-    sel.insert("agent".to_string(), json!(agent));
-    if let Some(m) = model.filter(|s| !s.trim().is_empty()) {
-        sel.insert("model".to_string(), json!(m.trim()));
-    }
-    if let Some(e) = effort.filter(|s| !s.trim().is_empty()) {
-        sel.insert("effort".to_string(), json!(e.trim()));
-    }
-    let target_val = Value::Object(sel);
+    let target_val = build_target_selection(agent, model, effort);
     let fields = json!({ "targetSelection": target_val });
     let envelope = operation_envelope(session_id, "agentSession.setTargetSelection", fields);
     runtime_action(
@@ -781,6 +789,28 @@ pub fn clip_middle(s: &str, max_chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn target_selection_nests_model_and_effort_under_options() {
+        assert_eq!(
+            build_target_selection("antigravity", None, None),
+            json!({ "agent": "antigravity" })
+        );
+        assert_eq!(
+            build_target_selection("antigravity", Some("gemini-4-neon"), Some("xhigh")),
+            json!({
+                "agent": "antigravity",
+                "options": { "model": "gemini-4-neon", "effort": "xhigh" }
+            })
+        );
+        assert_eq!(
+            build_target_selection("antigravity", Some("  "), Some("xhigh")),
+            json!({
+                "agent": "antigravity",
+                "options": { "effort": "xhigh" }
+            })
+        );
+    }
 
     #[test]
     fn clip_keeps_layout_and_both_ends() {

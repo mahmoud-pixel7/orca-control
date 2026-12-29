@@ -1615,6 +1615,22 @@ fn require_orca() -> Result<(), String> {
     Err("ORCA_NOT_RUNNING".to_string())
 }
 
+fn prefers_post_launch_options(agent: &str) -> bool {
+    matches!(agent, "opencode2" | "opencode" | "antigravity")
+}
+
+fn is_launch_option_rejection(err: &str) -> bool {
+    let low = err.to_ascii_lowercase();
+    [
+        "does not support effort",
+        "cannot apply the requested launch preferences",
+        "does not support launch-time model selection",
+        "does not support --model",
+    ]
+    .iter()
+    .any(|needle| low.contains(needle))
+}
+
 /// Opens an empty chat with the chosen model, then posts the first message under `message_id`.
 pub fn launch_orca_session(
     agent: &str,
@@ -1641,17 +1657,13 @@ pub fn launch_orca_session(
     let ws_path = paths::clean_windows_path(&ws_raw);
     let ws_arg = ensure_orca_workspace(&ws_path)?;
 
-    let mut effective_model: Option<String> = model
+    let explicit_model: Option<String> = model
         .map(|s| s.trim())
         .filter(|s| !s.is_empty())
         .map(|s| s.to_string());
     let effort_clean = effort.map(|s| s.trim()).filter(|s| !s.is_empty());
-    // Orca requires `--model` whenever `--effort` is passed
-    if effort_clean.is_some() && effective_model.is_none() {
-        effective_model = resolve_default_model_id(agent);
-    }
 
-    let mut args: Vec<String> = vec![
+    let base_args: Vec<String> = vec![
         "agent".into(),
         "launch".into(),
         "--agent".into(),
@@ -1662,17 +1674,38 @@ pub fn launch_orca_session(
         "chat".into(),
         "--json".into(),
     ];
-    // OpenCode only takes its model and effort once the chat exists
-    let options_after = agent == "opencode2" || agent == "opencode";
-    if !options_after {
-        if let Some(ref m) = effective_model {
-            args.extend(["--model".into(), m.clone()]);
-            if let Some(e) = effort_clean {
-                args.extend(["--effort".into(), e.to_string()]);
-            }
+
+    // OpenCode refuses `--model` at launch, and Orca CLI's static validator for Antigravity
+    // lags behind the live ACP catalog (e.g. rejecting `xhigh`). Setting options on the
+    // created chat applies them against the live provider session instead.
+    let mut options_after = prefers_post_launch_options(agent);
+    let launch_model = if !options_after {
+        // Orca CLI requires `--model` whenever `--effort` is passed at launch
+        explicit_model
+            .clone()
+            .or_else(|| effort_clean.and_then(|_| resolve_default_model_id(agent)))
+    } else {
+        None
+    };
+
+    let mut launch_args = base_args.clone();
+    if let Some(ref m) = launch_model {
+        launch_args.extend(["--model".into(), m.clone()]);
+        if let Some(e) = effort_clean {
+            launch_args.extend(["--effort".into(), e.to_string()]);
         }
     }
-    let res = orca_rpc::run_orca_json(&args, 50).and_then(orca_rpc::unwrap_cli_result)?;
+
+    let res = match orca_rpc::run_orca_json(&launch_args, 50).and_then(orca_rpc::unwrap_cli_result) {
+        Ok(v) => v,
+        Err(err) if launch_model.is_some() && is_launch_option_rejection(&err) => {
+            // Orca CLI's static validator rejected a model/effort that the live catalog offered;
+            // open the chat cleanly and apply the user's choices via session options instead.
+            options_after = true;
+            orca_rpc::run_orca_json(&base_args, 50).and_then(orca_rpc::unwrap_cli_result)?
+        }
+        Err(err) => return Err(err),
+    };
     let sid = res
         .pointer("/outcome/sessionId")
         .and_then(|v| v.as_str())
@@ -1686,13 +1719,13 @@ pub fn launch_orca_session(
 
     let mut warnings: Vec<&str> = Vec::new();
     if options_after {
-        if let Some(ref m) = effective_model {
+        if let Some(ref m) = explicit_model {
             if !set_session_option_with_retry(&sid, "model", json!(m)) {
                 warnings.push("MODEL_NOT_APPLIED");
             }
         }
     }
-    if options_after || effective_model.is_none() {
+    if options_after || launch_model.is_none() {
         if let Some(e) = effort_clean {
             if !set_session_option_with_retry(&sid, "effort", json!(e)) {
                 warnings.push("EFFORT_NOT_APPLIED");
@@ -2734,6 +2767,30 @@ mod tests {
         ];
         let state = OpenCodeDesktopState::default();
         assert_eq!(filter_opencode_models(&models, &state).len(), 2);
+    }
+
+    #[test]
+    fn post_launch_option_policy_covers_antigravity_and_cli_rejections() {
+        assert!(prefers_post_launch_options("antigravity"));
+        assert!(prefers_post_launch_options("opencode2"));
+        assert!(prefers_post_launch_options("opencode"));
+        assert!(!prefers_post_launch_options("codex"));
+        assert!(!prefers_post_launch_options("claude"));
+
+        assert!(is_launch_option_rejection(
+            "Agent antigravity model gemini-4-neon does not support effort xhigh."
+        ));
+        assert!(is_launch_option_rejection(
+            "Agent claude model haiku does not support effort xhigh."
+        ));
+        assert!(is_launch_option_rejection(
+            "Agent codex cannot apply the requested launch preferences."
+        ));
+        assert!(is_launch_option_rejection(
+            "Agent opencode2 does not support --model at launch."
+        ));
+        assert!(!is_launch_option_rejection("ORCA_NOT_RUNNING"));
+        assert!(!is_launch_option_rejection("WORKSPACE_NOT_FOUND"));
     }
 
     #[test]

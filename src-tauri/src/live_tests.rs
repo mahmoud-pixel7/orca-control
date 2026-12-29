@@ -90,6 +90,50 @@ fn live_agents_paths_and_models() {
 
 #[test]
 #[ignore]
+fn live_antigravity_xhigh_launch() {
+    let ws = workspace();
+    let id_of = orca_rpc::new_operation_id;
+    let chat = sessions::launch_orca_session(
+        "antigravity",
+        Some(&ws),
+        "Reply with only: ok",
+        None,
+        Some("xhigh"),
+        &id_of(),
+    )
+    .expect("Antigravity xhigh launch must succeed");
+    assert_eq!(chat["warnings"], json!([]), "warnings: {}", chat["warnings"]);
+    let id = text(&chat, "id");
+    let sid = text(&chat, "sessionId");
+    let detail = wait_chat(&id, 120);
+    println!(
+        "  antigravity xhigh -> model={:?}, effort={:?}, reply={:?}",
+        detail["model"],
+        detail["effort"],
+        last_reply(&detail)
+    );
+    let (records, _) = sessions::load_orca_session_records();
+    let cursor = records
+        .get(&sid)
+        .and_then(|r| r.get("providerHandleChain"))
+        .and_then(|v| v.as_array())
+        .and_then(|arr| arr.last())
+        .and_then(|link| link.pointer("/handle/resumeCursor"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    println!("  resumeCursor={cursor}");
+    // Clean up test chat before assertions so the sidebar stays tidy even on failure
+    let _ = orca_rpc::runtime_rpc("agentSession.delete", json!({ "sessionId": sid }), 8_000);
+    assert_eq!(detail["effort"], json!("xhigh"), "expected xhigh effort in detail");
+    assert!(
+        cursor.contains("gemini-4-neon-xhigh"),
+        "expected agy ACP resumeCursor to confirm gemini-4-neon-xhigh, got: {cursor}"
+    );
+}
+
+#[test]
+#[ignore]
 fn live_single_chat_continue_and_switch() {
     let ws = workspace();
     let id_of = orca_rpc::new_operation_id;
