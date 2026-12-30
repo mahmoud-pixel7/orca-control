@@ -250,10 +250,29 @@ data class ChatImageData(
     val mime: String = "",
 )
 
+data class ActivityCounts(
+    val commands: Int = 0,
+    val reads: Int = 0,
+    val edits: Int = 0,
+    val searches: Int = 0,
+    val stoppedTasks: Int = 0,
+    val agents: Int = 0,
+    val other: Int = 0,
+    val failed: Int = 0,
+)
+
+data class ActivityStep(
+    val kind: String,
+    val name: String,
+    val label: String,
+    val failed: Boolean = false,
+    val running: Boolean = false,
+)
+
 data class ChatItem(
     val id: String,
-    val type: String, // "message" | "stage" | "note" | "divider"
-    val role: String, // "user" | "assistant" | "stage" | "note"
+    val type: String, // "message" | "progress" | "activity" | "compaction" | "stage" | "note" | "divider"
+    val role: String, // "user" | "assistant" | "progress" | "stage" | "note"
     val agent: String?,
     val agentName: String?,
     val sessionId: String? = null,
@@ -269,6 +288,11 @@ data class ChatItem(
     val ideas: List<ImprovementIdea>,
     val hiddenCount: Int,
     val images: List<ChatImageAttachment> = emptyList(),
+    val idle: Boolean = false,
+    val running: Boolean = false,
+    val activityCounts: ActivityCounts? = null,
+    val activityFiles: List<String> = emptyList(),
+    val activitySteps: List<ActivityStep> = emptyList(),
 )
 
 data class QueuedMessage(
@@ -493,6 +517,29 @@ object OrcaParsers {
                     alt = im.optString("alt", ""),
                 )
             }.filter { im -> im.src.isNotEmpty() }
+            val countsObj = it.optJSONObject("counts")
+            val activityCounts = countsObj?.let { c ->
+                ActivityCounts(
+                    commands = c.optInt("commands", 0),
+                    reads = c.optInt("reads", 0),
+                    edits = c.optInt("edits", 0),
+                    searches = c.optInt("searches", 0),
+                    stoppedTasks = c.optInt("stoppedTasks", 0),
+                    agents = c.optInt("agents", 0),
+                    other = c.optInt("other", 0),
+                    failed = c.optInt("failed", 0),
+                )
+            }
+            val activityFiles = it.optJSONArray("files").toStringList()
+            val activitySteps = it.optJSONArray("steps").mapObjects { st ->
+                ActivityStep(
+                    kind = st.optString("kind", "other"),
+                    name = st.optString("name", ""),
+                    label = st.optString("label", st.optString("name", "")),
+                    failed = st.optBoolean("failed", false),
+                    running = st.optBoolean("running", false),
+                )
+            }
             val resolvedId = it.optString("id")
                 .ifBlank { it.optString("itemId") }
                 .ifBlank { "${it.optLong("at")}_${it.optString("type")}" }
@@ -515,6 +562,11 @@ object OrcaParsers {
                 ideas = ideas,
                 hiddenCount = it.optInt("hiddenCount", 0),
                 images = images,
+                idle = it.optBoolean("idle", false),
+                running = it.optBoolean("running", false),
+                activityCounts = activityCounts,
+                activityFiles = activityFiles,
+                activitySteps = activitySteps,
             )
         }
         val queued = obj.optJSONArray("queuedMessages").mapObjects { q ->

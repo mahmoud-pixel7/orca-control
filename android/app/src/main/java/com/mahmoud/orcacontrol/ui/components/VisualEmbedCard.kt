@@ -7,6 +7,7 @@ import android.net.Uri
 import android.os.Handler
 import android.os.Looper
 import android.util.Base64
+import android.util.LruCache
 import android.view.MotionEvent
 import android.webkit.JavascriptInterface
 import android.webkit.WebResourceRequest
@@ -54,6 +55,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextDirection
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
@@ -463,6 +465,123 @@ private fun SandboxedVisualWebView(
     )
 }
 
+private object ChatBitmapCache {
+    // Cache up to ~18 MiB of decoded chat & reviewed-tool thumbnails across LazyColumn scrolls.
+    private val cache = object : LruCache<String, Bitmap>(18 * 1024) {
+        override fun sizeOf(key: String, value: Bitmap): Int = (value.byteCount / 1024).coerceAtLeast(1)
+    }
+
+    fun get(key: String): Bitmap? = cache.get(key)
+    fun put(key: String, bmp: Bitmap) {
+        cache.put(key, bmp)
+    }
+}
+
+private suspend fun loadChatBitmapCached(
+    src: String,
+    sessionId: String?,
+    workspacePath: String?,
+    onLoadChatImage: suspend (sessionId: String?, src: String, workspacePath: String?) -> Result<ChatImageData>,
+): Bitmap? {
+    val key = "${sessionId.orEmpty()}|${workspacePath.orEmpty()}|$src"
+    ChatBitmapCache.get(key)?.let { return it }
+    val bmp = withContext(Dispatchers.IO) {
+        runCatching {
+            val lower = src.lowercase()
+            val bytes = when {
+                lower.startsWith("data:image/") -> decodeDataUrlBytes(src)
+                lower.startsWith("https://") || lower.startsWith("http://") -> downloadBoundedBytes(src)
+                else -> {
+                    val res = onLoadChatImage(sessionId, src, workspacePath).getOrNull()
+                    res?.dataUrl?.let(::decodeDataUrlBytes)
+                }
+            }
+            bytes?.let { decodeScaledBitmap(it, maxDim = 1400) }
+        }.getOrNull()
+    }
+    if (bmp != null) ChatBitmapCache.put(key, bmp)
+    return bmp
+}
+
+@Composable
+fun ChatImageThumb(
+    src: String,
+    alt: String,
+    sessionId: String?,
+    workspacePath: String?,
+    size: Dp = 34.dp,
+    onLoadChatImage: suspend (sessionId: String?, src: String, workspacePath: String?) -> Result<ChatImageData>,
+) {
+    val colors = LocalOrcaColors.current
+    val cacheKey = remember(src, sessionId, workspacePath) { "${sessionId.orEmpty()}|${workspacePath.orEmpty()}|$src" }
+    var bitmap by remember(cacheKey) { mutableStateOf(ChatBitmapCache.get(cacheKey)) }
+    var failed by remember(cacheKey) { mutableStateOf(false) }
+    var fullscreen by remember { mutableStateOf(false) }
+
+    LaunchedEffect(cacheKey) {
+        if (bitmap != null) return@LaunchedEffect
+        failed = false
+        val loaded = loadChatBitmapCached(src, sessionId, workspacePath, onLoadChatImage)
+        bitmap = loaded
+        failed = loaded == null
+    }
+
+    if (failed) return
+    val shape = RoundedCornerShape(if (size >= 44.dp) 8.dp else 6.dp)
+    if (bitmap == null) {
+        Box(
+            Modifier.size(size).clip(shape)
+                .background(colors.raised)
+                .border(0.6.dp, colors.separator, shape),
+        )
+        return
+    }
+    Image(
+        bitmap = bitmap!!.asImageBitmap(),
+        contentDescription = alt.ifBlank { null },
+        contentScale = ContentScale.Crop,
+        modifier = Modifier
+            .size(size)
+            .clip(shape)
+            .background(colors.background)
+            .border(0.6.dp, colors.separator, shape)
+            .clickable { fullscreen = true },
+    )
+    if (fullscreen) {
+        ImageLightboxDialog(bitmap = bitmap!!, alt = alt, onDismiss = { fullscreen = false })
+    }
+}
+
+@Composable
+private fun ImageLightboxDialog(bitmap: Bitmap, alt: String, onDismiss: () -> Unit) {
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false),
+    ) {
+        Box(
+            Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.94f))
+                .clickable(onClick = onDismiss),
+            contentAlignment = Alignment.Center,
+        ) {
+            Image(
+                bitmap = bitmap.asImageBitmap(),
+                contentDescription = alt.ifBlank { null },
+                contentScale = ContentScale.Fit,
+                modifier = Modifier.fillMaxSize().padding(16.dp),
+            )
+            Box(
+                Modifier.align(Alignment.TopEnd).padding(18.dp)
+                    .size(40.dp).clip(RoundedCornerShape(20.dp))
+                    .background(Color.White.copy(alpha = 0.18f))
+                    .clickable(onClick = onDismiss),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(Icons.Rounded.Close, stringResource(R.string.close), tint = Color.White, modifier = Modifier.size(22.dp))
+            }
+        }
+    }
+}
+
 @Composable
 fun ChatImageCard(
     src: String,
@@ -472,29 +591,23 @@ fun ChatImageCard(
     onLoadChatImage: suspend (sessionId: String?, src: String, workspacePath: String?) -> Result<ChatImageData>,
 ) {
     val colors = LocalOrcaColors.current
-    var bitmap by remember(src, sessionId) { mutableStateOf<Bitmap?>(null) }
-    var failed by remember(src, sessionId) { mutableStateOf(false) }
-    var loading by remember(src, sessionId) { mutableStateOf(true) }
+    val cacheKey = remember(src, sessionId, workspacePath) { "${sessionId.orEmpty()}|${workspacePath.orEmpty()}|$src" }
+    var bitmap by remember(cacheKey) { mutableStateOf(ChatBitmapCache.get(cacheKey)) }
+    var failed by remember(cacheKey) { mutableStateOf(false) }
+    var loading by remember(cacheKey) { mutableStateOf(bitmap == null) }
     var fullscreen by remember { mutableStateOf(false) }
 
-    LaunchedEffect(src, sessionId, workspacePath) {
+    LaunchedEffect(cacheKey) {
+        if (bitmap != null) {
+            loading = false
+            failed = false
+            return@LaunchedEffect
+        }
         loading = true
         failed = false
-        bitmap = withContext(Dispatchers.IO) {
-            runCatching {
-                val lower = src.lowercase()
-                val bytes = when {
-                    lower.startsWith("data:image/") -> decodeDataUrlBytes(src)
-                    lower.startsWith("https://") || lower.startsWith("http://") -> downloadBoundedBytes(src)
-                    else -> {
-                        val res = onLoadChatImage(sessionId, src, workspacePath).getOrNull()
-                        res?.dataUrl?.let(::decodeDataUrlBytes)
-                    }
-                }
-                bytes?.let(::decodeScaledBitmap)
-            }.getOrNull()
-        }
-        failed = bitmap == null
+        val loaded = loadChatBitmapCached(src, sessionId, workspacePath, onLoadChatImage)
+        bitmap = loaded
+        failed = loaded == null
         loading = false
     }
 
@@ -534,32 +647,7 @@ fun ChatImageCard(
                     .clickable { fullscreen = true },
             )
             if (fullscreen) {
-                Dialog(
-                    onDismissRequest = { fullscreen = false },
-                    properties = DialogProperties(usePlatformDefaultWidth = false),
-                ) {
-                    Box(
-                        Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.94f))
-                            .clickable { fullscreen = false },
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Image(
-                            bitmap = bitmap!!.asImageBitmap(),
-                            contentDescription = alt.ifBlank { null },
-                            contentScale = ContentScale.Fit,
-                            modifier = Modifier.fillMaxSize().padding(16.dp),
-                        )
-                        Box(
-                            Modifier.align(Alignment.TopEnd).padding(18.dp)
-                                .size(40.dp).clip(RoundedCornerShape(20.dp))
-                                .background(Color.White.copy(alpha = 0.18f))
-                                .clickable { fullscreen = false },
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Icon(Icons.Rounded.Close, stringResource(R.string.close), tint = Color.White, modifier = Modifier.size(22.dp))
-                        }
-                    }
-                }
+                ImageLightboxDialog(bitmap = bitmap!!, alt = alt, onDismiss = { fullscreen = false })
             }
         }
     }

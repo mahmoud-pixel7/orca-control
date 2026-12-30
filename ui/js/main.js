@@ -258,9 +258,24 @@ function pickAgent(id) {
   renderHome();
 }
 
+document.addEventListener('toggle', (e) => {
+  const det = e.target;
+  if (det && det.classList && det.classList.contains('act-group')) {
+    const id = det.dataset.actId;
+    if (id) {
+      if (det.open) openActivities.add(id);
+      else openActivities.delete(id);
+    }
+  }
+}, true);
+
 document.addEventListener('click', async (e) => {
   const imgHit = e.target.closest('img.chat-img');
-  if (imgHit && imgHit.src) return openImageLightbox(imgHit);
+  if (imgHit && imgHit.src) {
+    e.preventDefault();
+    e.stopPropagation();
+    return openImageLightbox(imgHit);
+  }
   const el = e.target.closest('button, a, #popBack');
   if (!el) return;
   const d = el.dataset;
@@ -285,7 +300,9 @@ document.addEventListener('click', async (e) => {
   if ('copy' in d) return copyText($('code', el.closest('.code')).textContent, el);
   if ('copyMsg' in d) {
     const node = el.closest('.said');
-    return copyText($$('.md', node).map((x) => x.innerText).join('\n\n'), el);
+    const bodies = $$('.md.msg-body', node);
+    const targets = bodies.length ? bodies : $$('.md', node);
+    return copyText(targets.map((x) => x.innerText).join('\n\n'), el);
   }
   if (d.pop) return openPopover(el, d.pop, d.arg);
   if (d.openId) return openChat(d.openId);

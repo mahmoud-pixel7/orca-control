@@ -3,9 +3,11 @@ use crate::orca_control::{get_accounts, get_installed_agents, get_status};
 use crate::orca_rpc::{self, cache_get_or_load, now_ms, truncate_clean};
 use crate::paths;
 use crate::sqlite_win::{SqlParam, SqliteConn};
+use crate::visuals::{self, ClaudeSidecar};
 use base64::Engine as _;
 use flate2::read::GzDecoder;
 use parking_lot::Mutex;
+use percent_encoding::percent_decode_str;
 use regex::Regex;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -947,10 +949,196 @@ pub fn load_orca_sessions() -> (Vec<Value>, Option<String>) {
     (items, live_error)
 }
 
+#[derive(Default)]
+struct ActivityAccumulator {
+    first_id: String,
+    at: Option<i64>,
+    running: bool,
+    commands: usize,
+    reads: usize,
+    edits: usize,
+    searches: usize,
+    stopped_tasks: usize,
+    agents: usize,
+    other: usize,
+    failed: usize,
+    read_files: Vec<String>,
+    steps: Vec<Value>,
+    images: Vec<Value>,
+    seen_image_srcs: HashSet<String>,
+}
+
+impl ActivityAccumulator {
+    fn is_empty(&self) -> bool {
+        self.commands == 0
+            && self.reads == 0
+            && self.edits == 0
+            && self.searches == 0
+            && self.stopped_tasks == 0
+            && self.agents == 0
+            && self.other == 0
+            && self.images.is_empty()
+    }
+
+    fn note_id_and_time(&mut self, item_id: &str, at: Option<i64>) {
+        if self.first_id.is_empty() && !item_id.is_empty() {
+            self.first_id = item_id.to_string();
+        }
+        if at.is_some() {
+            self.at = at;
+        }
+    }
+
+    fn push_read_file(&mut self, name: &str) {
+        let trimmed = name.trim();
+        if trimmed.is_empty() || self.read_files.len() >= 8 {
+            return;
+        }
+        if !self.read_files.iter().any(|x| x == trimmed) {
+            self.read_files.push(trimmed.to_string());
+        }
+    }
+
+    fn push_image(&mut self, src: String, alt: String) {
+        if src.is_empty() || !self.seen_image_srcs.insert(src.clone()) {
+            return;
+        }
+        self.images.push(json!({ "src": src, "alt": alt }));
+    }
+
+    fn push_step(&mut self, kind: &str, name: &str, label: &str, failed: bool, running: bool) {
+        if self.steps.len() >= 60 {
+            return;
+        }
+        self.steps.push(json!({
+            "kind": kind,
+            "name": name,
+            "label": truncate_clean(label, 120),
+            "failed": failed,
+            "running": running,
+        }));
+    }
+
+    fn finish(self) -> Option<Value> {
+        if self.is_empty() {
+            return None;
+        }
+        let id = if self.first_id.is_empty() {
+            format!("act-{}", self.at.unwrap_or(0))
+        } else {
+            format!("act-{}", self.first_id)
+        };
+        let mut obj = json!({
+            "type": "activity",
+            "id": id,
+            "itemId": id,
+            "at": self.at,
+            "running": self.running,
+            "counts": {
+                "commands": self.commands,
+                "reads": self.reads,
+                "edits": self.edits,
+                "searches": self.searches,
+                "stoppedTasks": self.stopped_tasks,
+                "agents": self.agents,
+                "other": self.other,
+                "failed": self.failed,
+            },
+            "files": self.read_files,
+            "steps": self.steps,
+        });
+        if !self.images.is_empty() {
+            obj["images"] = Value::Array(self.images);
+        }
+        Some(obj)
+    }
+}
+
+fn path_basename(raw: &str) -> String {
+    let trimmed = raw.trim().trim_end_matches(['\\', '/']);
+    trimmed
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(trimmed)
+        .to_string()
+}
+
+fn classify_tool_kind(name: &str, input: &Value) -> Option<&'static str> {
+    let low = name.trim().to_ascii_lowercase();
+    match low.as_str() {
+        "update_focus" | "update_steps" => None,
+        "bash" | "powershell" | "shell" | "execute" | "exec_command" | "run_command"
+        | "terminal" => Some("command"),
+        "read" | "read_file" | "view_file" | "view_file_outline" | "view_code_item"
+        | "view_image" | "list_dir" | "read_terminal" => Some("read"),
+        "edit" | "edit_file" | "write" | "write_file" | "write_to_file"
+        | "replace_file_content" | "multi_replace_file_content" | "apply_patch"
+        | "notebookedit" => Some("edit"),
+        "grep" | "glob" | "grep_search" | "find_by_name" | "search_web" | "websearch"
+        | "webfetch" | "read_url_content" => Some("search"),
+        "taskstop" => Some("task_stop"),
+        "manage_task" => {
+            let act = input
+                .get("Action")
+                .or_else(|| input.get("action"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            if act.eq_ignore_ascii_case("kill") {
+                Some("task_stop")
+            } else {
+                Some("other")
+            }
+        }
+        "agent" | "task" | "invoke_subagent" => Some("agent"),
+        _ => Some("other"),
+    }
+}
+
+fn extract_tool_path(input: &Value) -> Option<&str> {
+    ["file_path", "path", "AbsolutePath", "TargetFile", "Path", "DirectoryPath"]
+        .iter()
+        .find_map(|k| input.get(*k).and_then(|v| v.as_str()))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn extract_claude_narration_key(item_id: &str) -> Option<String> {
+    let decoded = percent_decode_str(item_id).decode_utf8_lossy();
+    let (_, rhs) = decoded.split_once(":block:")?;
+    (!rhs.is_empty()).then(|| rhs.to_string())
+}
+
+fn is_idle_system_command(body: &serde_json::Map<String, Value>) -> bool {
+    body.get("command")
+        .and_then(|c| c.get("idle"))
+        .and_then(|v| v.as_bool())
+        == Some(true)
+}
+
 /// Parses Orca history items, including messages, agent switches, errors, AND actionable approvals/questions!
 pub fn parse_orca_history(page: &Value) -> (Vec<Value>, Vec<Value>) {
+    parse_orca_history_detailed(page, None, false)
+}
+
+/// Rich parser for single-chat detail view: includes user-visible Claude progress narrations,
+/// compact grouped tool-activity rows with reviewed image thumbnails, and clean idle compaction events.
+pub fn parse_orca_history_detailed(
+    page: &Value,
+    claude_sidecar: Option<&ClaudeSidecar>,
+    include_activity: bool,
+) -> (Vec<Value>, Vec<Value>) {
     let mut items = Vec::new();
     let mut pending_prompts = Vec::new();
+    let mut act = ActivityAccumulator::default();
+
+    let flush_act = |items: &mut Vec<Value>, act: &mut ActivityAccumulator| {
+        if include_activity {
+            let taken = std::mem::take(act);
+            if let Some(v) = taken.finish() {
+                items.push(v);
+            }
+        }
+    };
 
     let actionable_ids: HashSet<String> = page
         .get("actionablePromptIds")
@@ -966,6 +1154,7 @@ pub fn parse_orca_history(page: &Value) -> (Vec<Value>, Vec<Value>) {
         return (items, pending_prompts);
     };
     let page_working = page.get("working").and_then(|v| v.as_bool()).unwrap_or(false);
+    let turn_failed = crate::turns::latest_report(page).phase == crate::turns::TurnPhase::Failed;
 
     for entry in entries {
         let Some(body) = entry.get("body").and_then(|v| v.as_object()) else {
@@ -987,10 +1176,15 @@ pub fn parse_orca_history(page: &Value) -> (Vec<Value>, Vec<Value>) {
         if failure_kind == "cancelUnconfirmed" && !page_working {
             continue;
         }
+        // Transient provider retries that recovered cleanly shouldn't clutter finished turns
+        if failure_kind == "providerRetrying" && !page_working && !turn_failed {
+            continue;
+        }
 
         match kind {
             "turn" => {
                 if body.get("state").and_then(|v| v.as_str()) == Some("interrupted") {
+                    flush_act(&mut items, &mut act);
                     items.push(json!({
                         "type": "note",
                         "tone": "stopped",
@@ -1000,20 +1194,157 @@ pub fn parse_orca_history(page: &Value) -> (Vec<Value>, Vec<Value>) {
                     }));
                 }
             }
+            "tool-call" if include_activity => {
+                let name = body
+                    .get("name")
+                    .or_else(|| body.get("toolName"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let input = body.get("input").unwrap_or(&Value::Null);
+                let Some(tkind) = classify_tool_kind(name, input) else {
+                    continue;
+                };
+                let state = body.get("state").and_then(|v| v.as_str()).unwrap_or("");
+                let failed = matches!(state, "failed" | "error");
+                let running = page_working
+                    && matches!(state, "running" | "pending" | "in_progress" | "started");
+                act.note_id_and_time(item_id, observed);
+                if running {
+                    act.running = true;
+                }
+                if failed {
+                    act.failed += 1;
+                }
+                match tkind {
+                    "command" => act.commands += 1,
+                    "read" => act.reads += 1,
+                    "edit" => act.edits += 1,
+                    "search" => act.searches += 1,
+                    "task_stop" => act.stopped_tasks += 1,
+                    "agent" => act.agents += 1,
+                    _ => act.other += 1,
+                }
+
+                let file_path = extract_tool_path(input);
+                let basename = file_path.map(path_basename).unwrap_or_default();
+                if tkind == "read" && !basename.is_empty() {
+                    act.push_read_file(&basename);
+                }
+
+                let label = match tkind {
+                    "command" => input
+                        .get("description")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.trim().is_empty())
+                        .map(str::to_string)
+                        .unwrap_or_else(|| {
+                            let cmd = input
+                                .get("command")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or(name);
+                            bare_command(cmd).to_string()
+                        }),
+                    "read" | "edit" => {
+                        if !basename.is_empty() {
+                            basename.clone()
+                        } else {
+                            name.to_string()
+                        }
+                    }
+                    "search" => ["query", "pattern", "url"]
+                        .iter()
+                        .find_map(|k| input.get(*k).and_then(|v| v.as_str()))
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or(name)
+                        .to_string(),
+                    _ => input
+                        .get("description")
+                        .or_else(|| input.get("prompt"))
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or(name)
+                        .to_string(),
+                };
+                act.push_step(tkind, name, &label, failed, running);
+
+                // Extract reviewed image thumbnails (prefer Claude's embedded tool-result image so
+                // thumbnails survive temp-folder cleanup; otherwise use local file path if it's an image).
+                let call_id = body.get("callId").and_then(|v| v.as_str()).unwrap_or("");
+                if let Some(nid) = claude_sidecar
+                    .and_then(|sc| (!call_id.is_empty()).then(|| sc.tool_image_sessions.get(call_id)).flatten())
+                {
+                    act.push_image(
+                        format!("claude-tool-img:{nid}:{call_id}"),
+                        if !basename.is_empty() { basename } else { "image".to_string() },
+                    );
+                } else if tkind == "read" {
+                    if let Some(fp) = file_path {
+                        if visuals::image_mime_for_path(Path::new(fp)).is_some() {
+                            act.push_image(fp.to_string(), basename);
+                        }
+                    }
+                }
+            }
             "message" => {
                 let role = body.get("role").and_then(|v| v.as_str()).unwrap_or("");
+                if role == "user" && is_idle_system_command(body) {
+                    continue;
+                }
+                if role == "reasoning" {
+                    if !include_activity {
+                        continue;
+                    }
+                    let is_narration = claude_sidecar.map_or(false, |sc| {
+                        extract_claude_narration_key(item_id)
+                            .map_or(false, |k| sc.narration_keys.contains(&k))
+                    });
+                    if !is_narration {
+                        continue;
+                    }
+                    let mut texts = Vec::new();
+                    if let Some(blocks) = body.get("blocks").and_then(|v| v.as_array()) {
+                        for b in blocks {
+                            if b.get("type").and_then(|v| v.as_str()) == Some("text") {
+                                if let Some(t) = b.get("text").and_then(|v| v.as_str()) {
+                                    if !t.trim().is_empty() {
+                                        texts.push(t.trim().to_string());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let joined = texts.join("\n\n").trim().to_string();
+                    if joined.is_empty() {
+                        continue;
+                    }
+                    flush_act(&mut items, &mut act);
+                    items.push(json!({
+                        "type": "progress",
+                        "role": "progress",
+                        "text": joined,
+                        "itemId": item_id,
+                        "at": observed,
+                    }));
+                    continue;
+                }
                 if role != "user" && role != "assistant" {
                     continue;
                 }
                 let mut texts = Vec::new();
                 let mut images: Vec<Value> = Vec::new();
+                let mut only_image_op = true;
                 if let Some(blocks) = body.get("blocks").and_then(|v| v.as_array()) {
                     for b in blocks {
                         let btype = b.get("type").and_then(|v| v.as_str()).unwrap_or("");
                         match btype {
                             "text" => {
+                                let is_img_op = b.get("presentation").and_then(|v| v.as_str())
+                                    == Some("image-operation");
                                 if let Some(t) = b.get("text").and_then(|v| v.as_str()) {
                                     if !t.trim().is_empty() {
+                                        if !is_img_op {
+                                            only_image_op = false;
+                                        }
                                         texts.push(t.to_string());
                                     }
                                 }
@@ -1041,10 +1372,32 @@ pub fn parse_orca_history(page: &Value) -> (Vec<Value>, Vec<Value>) {
                         }
                     }
                 }
+                // Fold Codex's bare "Viewed image" image-operation rows into the compact activity strip
+                if include_activity && role == "assistant" && only_image_op && !images.is_empty() {
+                    act.note_id_and_time(item_id, observed);
+                    for im in images {
+                        let src = im.get("src").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                        let base = path_basename(&src);
+                        let alt = im
+                            .get("alt")
+                            .and_then(|v| v.as_str())
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                            .unwrap_or_else(|| base.clone());
+                        act.reads += 1;
+                        if !base.is_empty() {
+                            act.push_read_file(&base);
+                        }
+                        act.push_step("read", "image", &alt, false, false);
+                        act.push_image(src, alt);
+                    }
+                    continue;
+                }
                 let joined = texts.join("\n\n").trim().to_string();
                 if joined.is_empty() && images.is_empty() {
                     continue;
                 }
+                flush_act(&mut items, &mut act);
                 let mut msg = json!({
                     "type": "message",
                     "role": role,
@@ -1060,7 +1413,23 @@ pub fn parse_orca_history(page: &Value) -> (Vec<Value>, Vec<Value>) {
             "status" => {
                 let tone = body.get("tone").and_then(|v| v.as_str()).unwrap_or("");
                 let text = body.get("text").and_then(|v| v.as_str()).unwrap_or("");
-                if let Some(sw) = body.get("harnessSwitch").and_then(|v| v.as_object()) {
+                let is_compaction = body.get("presentation").and_then(|v| v.as_str())
+                    == Some("compaction")
+                    || body.get("compaction").is_some();
+                if is_compaction {
+                    flush_act(&mut items, &mut act);
+                    let comp = body.get("compaction").unwrap_or(&Value::Null);
+                    items.push(json!({
+                        "type": "compaction",
+                        "idle": comp.get("idle").and_then(|v| v.as_bool()).unwrap_or(false),
+                        "tokensBefore": comp.get("tokensBefore").and_then(|v| v.as_i64()),
+                        "tokensAfter": comp.get("tokensAfter").and_then(|v| v.as_i64()),
+                        "text": text.trim(),
+                        "itemId": item_id,
+                        "at": observed,
+                    }));
+                } else if let Some(sw) = body.get("harnessSwitch").and_then(|v| v.as_object()) {
+                    flush_act(&mut items, &mut act);
                     items.push(json!({
                         "type": "switch",
                         "text": text,
@@ -1069,6 +1438,7 @@ pub fn parse_orca_history(page: &Value) -> (Vec<Value>, Vec<Value>) {
                         "at": observed,
                     }));
                 } else if !text.trim().is_empty() {
+                    flush_act(&mut items, &mut act);
                     items.push(json!({
                         "type": "note",
                         "tone": tone,
@@ -1087,6 +1457,7 @@ pub fn parse_orca_history(page: &Value) -> (Vec<Value>, Vec<Value>) {
                     .unwrap_or("")
                     .trim();
                 if !text.is_empty() {
+                    flush_act(&mut items, &mut act);
                     items.push(json!({
                         "type": "note",
                         "tone": if kind == "error" { "error" } else { "" },
@@ -1140,6 +1511,7 @@ pub fn parse_orca_history(page: &Value) -> (Vec<Value>, Vec<Value>) {
         }
     }
 
+    flush_act(&mut items, &mut act);
     (items, pending_prompts)
 }
 
@@ -1235,7 +1607,13 @@ fn queued_messages(page: &Value) -> Vec<Value> {
 pub fn count_messages(entries: &[Value]) -> usize {
     entries
         .iter()
-        .filter(|it| it.pointer("/body/kind").and_then(|v| v.as_str()) == Some("message"))
+        .filter(|it| {
+            it.pointer("/body/kind").and_then(|v| v.as_str()) == Some("message")
+                && matches!(
+                    it.pointer("/body/role").and_then(|v| v.as_str()),
+                    Some("user" | "assistant")
+                )
+        })
         .count()
 }
 
@@ -1346,7 +1724,7 @@ pub fn build_orca_detail(session_id: &str) -> Result<Value, String> {
         return Err(live_error.unwrap_or_else(|| "ORCA_NOT_RUNNING".to_string()));
     }
 
-    let page = match orca_rpc::history_back_to(session_id, 8, 8_000, |entries| count_messages(entries) >= 60) {
+    let page = match orca_rpc::history_back_to(session_id, 12, 8_000, |entries| count_messages(entries) >= 60) {
         Ok(p) => p,
         Err(err) => {
             let lower = err.to_ascii_lowercase();
@@ -1357,14 +1735,21 @@ pub fn build_orca_detail(session_id: &str) -> Result<Value, String> {
             }
             // Brief retry for transient journal replacement, then fall back to cached history
             std::thread::sleep(Duration::from_millis(250));
-            match orca_rpc::history_back_to(session_id, 8, 8_000, |entries| count_messages(entries) >= 60) {
+            match orca_rpc::history_back_to(session_id, 12, 8_000, |entries| count_messages(entries) >= 60) {
                 Ok(p) => p,
                 Err(_) => orca_rpc::cached_history_page(session_id)
                     .unwrap_or_else(|| json!({ "items": [], "working": false, "hasOlder": false })),
             }
         }
     };
-    let (items, pending_prompts) = parse_orca_history(&page);
+    let nids = native_ids(&rec);
+    let claude_home = rec.pointer("/accountHome/path").and_then(|v| v.as_str());
+    let claude_sidecar = visuals::load_claude_sidecar_for_ids(&nids, claude_home);
+    let (items, pending_prompts) = parse_orca_history_detailed(
+        &page,
+        (!claude_sidecar.is_empty()).then_some(&claude_sidecar),
+        true,
+    );
 
     let options = orca_rpc::runtime_rpc(
         "agentSession.options",
@@ -2460,6 +2845,23 @@ fn build_claude_transcript(path: &Path) -> (Vec<Value>, bool) {
         {
             continue;
         }
+        if role == "assistant"
+            && obj.get("staysIfReplyIsCut").and_then(|v| v.as_bool()) == Some(true)
+        {
+            if let Some(arr) = obj.pointer("/message/content").and_then(|v| v.as_array()) {
+                let nar = arr
+                    .iter()
+                    .filter_map(|b| b.get("thinking").or_else(|| b.get("text")).and_then(|v| v.as_str()))
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>()
+                    .join("\n\n");
+                if !nar.is_empty() {
+                    items.push(json!({ "type": "progress", "role": "progress", "text": nar }));
+                    continue;
+                }
+            }
+        }
         let text = content_text(obj.get("message").and_then(|m| m.get("content")))
             .trim()
             .to_string();
@@ -2851,6 +3253,86 @@ mod tests {
         let ver = info["version"].as_str().unwrap_or("");
         assert!(ver.starts_with("v1.1."), "unexpected version: {ver}");
         assert!(info["builtAt"].as_i64().unwrap_or(0) > 0);
+    }
+
+    #[test]
+    fn detailed_history_extracts_narrations_grouped_activities_images_and_clean_compaction() {
+        let mut sidecar = ClaudeSidecar::default();
+        sidecar.narration_keys.insert("msg_1:1".into());
+        sidecar
+            .tool_image_sessions
+            .insert("toolu_read_img".into(), "native-sess-1".into());
+
+        let page = json!({
+            "working": false,
+            "items": [
+                {
+                    "itemId": "orca:u1",
+                    "observedAt": 1000,
+                    "body": { "kind": "message", "role": "user", "blocks": [{ "type": "text", "text": "راجع اللعبة" }] }
+                },
+                {
+                    "itemId": "claude:native-sess-1:block%3Amsg_0%3A0",
+                    "observedAt": 1010,
+                    "body": { "kind": "message", "role": "reasoning", "blocks": [{ "type": "text", "text": "Internal English thought" }] }
+                },
+                {
+                    "itemId": "orca:tool1",
+                    "observedAt": 1020,
+                    "body": { "kind": "tool-call", "name": "Bash", "callId": "toolu_bash1", "state": "completed", "input": { "command": "ls", "description": "List files" } }
+                },
+                {
+                    "itemId": "orca:tool2",
+                    "observedAt": 1030,
+                    "body": { "kind": "tool-call", "name": "Read", "callId": "toolu_read_img", "state": "completed", "input": { "file_path": "C:\\Temp\\seen-olives.jpg" } }
+                },
+                {
+                    "itemId": "claude:native-sess-1:block%3Amsg_1%3A1",
+                    "observedAt": 1040,
+                    "body": { "kind": "message", "role": "reasoning", "blocks": [{ "type": "text", "text": "الفحص كشف مشكلتين." }] }
+                },
+                {
+                    "itemId": "claude:native-sess-1:block%3Amsg_2%3A0",
+                    "observedAt": 1050,
+                    "body": { "kind": "message", "role": "assistant", "blocks": [{ "type": "text", "text": "كله تمام." }] }
+                },
+                {
+                    "itemId": "orca:idle-compact-cmd",
+                    "observedAt": 2000,
+                    "body": { "kind": "message", "role": "user", "blocks": [{ "type": "text", "text": "/compact" }], "command": { "name": "compact", "idle": true } }
+                },
+                {
+                    "itemId": "claude:native-sess-1:compact-1",
+                    "observedAt": 2010,
+                    "body": { "kind": "status", "text": "Context compacted", "presentation": "compaction", "compaction": { "tokensBefore": 700000, "tokensAfter": 12000, "idle": true } }
+                }
+            ]
+        });
+
+        let (items, _) = parse_orca_history_detailed(&page, Some(&sidecar), true);
+        let types: Vec<&str> = items.iter().filter_map(|x| x["type"].as_str()).collect();
+        assert_eq!(types, vec!["message", "activity", "progress", "message", "compaction"]);
+
+        // Internal thinking is excluded; user-visible narration is preserved
+        assert_eq!(items[2]["text"].as_str(), Some("الفحص كشف مشكلتين."));
+        // Activity summarizes commands + reads + embedded Claude tool image
+        assert_eq!(items[1]["counts"]["commands"].as_u64(), Some(1));
+        assert_eq!(items[1]["counts"]["reads"].as_u64(), Some(1));
+        assert_eq!(items[1]["files"][0].as_str(), Some("seen-olives.jpg"));
+        assert_eq!(
+            items[1]["images"][0]["src"].as_str(),
+            Some("claude-tool-img:native-sess-1:toolu_read_img")
+        );
+        // Idle /compact bubble is hidden, and compaction status is structured with idle=true
+        assert_eq!(items[4]["idle"].as_bool(), Some(true));
+
+        // count_messages ignores reasoning messages so pagination reaches real chat turns
+        assert_eq!(count_messages(page["items"].as_array().unwrap()), 3);
+
+        // Plain parse_orca_history (used by rooms) excludes activity & progress items
+        let (plain, _) = parse_orca_history(&page);
+        let plain_types: Vec<&str> = plain.iter().filter_map(|x| x["type"].as_str()).collect();
+        assert_eq!(plain_types, vec!["message", "message", "compaction"]);
     }
 
     #[test]

@@ -4,13 +4,17 @@
 use crate::orca_rpc;
 use crate::paths;
 use base64::Engine as _;
+use parking_lot::Mutex;
 use percent_encoding::percent_decode_str;
 use regex::Regex;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::fs::File;
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Component, Path, PathBuf};
 use std::sync::OnceLock;
+use std::time::SystemTime;
 
 const MAX_HTML_BYTES: usize = 1024 * 1024; // 1 MiB (Orca spec is 512 KiB; allow headroom)
 const MAX_IMAGE_BYTES: usize = 8 * 1024 * 1024; // 8 MiB per image
@@ -680,13 +684,318 @@ pub fn resolve_visual_file_for_browser(
     path.ok_or_else(|| "VISUAL_NOT_FOUND".to_string())
 }
 
-/// Reads a local image referenced inside a chat reply (markdown image or structured image block)
-/// and returns a `data:<mime>;base64,...` URI for safe rendering on desktop and mobile.
+// ---------------------------------------------------------------------------
+// Incremental Claude JSONL Sidecar (user-facing narrations + embedded images)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+struct ClaudeImageLoc {
+    offset: u64,
+    len: usize,
+    media_type: String,
+}
+
+#[derive(Debug, Default)]
+struct ClaudeFileIndex {
+    scanned_bytes: u64,
+    mtime: Option<SystemTime>,
+    narration_keys: HashSet<String>,
+    tool_images: HashMap<String, ClaudeImageLoc>,
+}
+
+/// Merged Claude sidecar metadata for one Orca session (across its native Claude session handles).
+#[derive(Debug, Default, Clone)]
+pub struct ClaudeSidecar {
+    /// Set of `"<message_id>:<apiBlockIndex>"` blocks Claude marked as user-visible progress updates.
+    pub narration_keys: HashSet<String>,
+    /// Map of `tool_use_id -> native_session_id` for tool calls whose image result is embedded in Claude's JSONL.
+    pub tool_image_sessions: HashMap<String, String>,
+}
+
+impl ClaudeSidecar {
+    pub fn is_empty(&self) -> bool {
+        self.narration_keys.is_empty() && self.tool_image_sessions.is_empty()
+    }
+}
+
+fn is_safe_claude_token(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 128
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+fn claude_jsonl_path_cache() -> &'static Mutex<HashMap<String, PathBuf>> {
+    static PATHS: OnceLock<Mutex<HashMap<String, PathBuf>>> = OnceLock::new();
+    PATHS.get_or_init(Default::default)
+}
+
+fn claude_index_cache() -> &'static Mutex<HashMap<PathBuf, ClaudeFileIndex>> {
+    static INDEX: OnceLock<Mutex<HashMap<PathBuf, ClaudeFileIndex>>> = OnceLock::new();
+    INDEX.get_or_init(Default::default)
+}
+
+fn find_claude_jsonl(native_id: &str, account_home: Option<&str>) -> Option<PathBuf> {
+    if !is_safe_claude_token(native_id) {
+        return None;
+    }
+    if let Some(hit) = claude_jsonl_path_cache().lock().get(native_id).cloned() {
+        if hit.is_file() {
+            return Some(hit);
+        }
+    }
+    let filename = format!("{native_id}.jsonl");
+    let mut roots: Vec<PathBuf> = Vec::new();
+    if let Some(home) = account_home.map(str::trim).filter(|s| !s.is_empty()) {
+        roots.push(PathBuf::from(home).join("projects"));
+    }
+    let default_root = paths::claude_projects_dir();
+    if !roots.iter().any(|r| r == &default_root) {
+        roots.push(default_root);
+    }
+    for root in roots {
+        let Ok(dirs) = std::fs::read_dir(&root) else {
+            continue;
+        };
+        for entry in dirs.flatten() {
+            let p = entry.path();
+            if !p.is_dir() {
+                continue;
+            }
+            let cand = p.join(&filename);
+            if cand.is_file() {
+                claude_jsonl_path_cache()
+                    .lock()
+                    .insert(native_id.to_string(), cand.clone());
+                return Some(cand);
+            }
+        }
+    }
+    None
+}
+
+fn index_claude_jsonl_lines(
+    path: &Path,
+    idx: &mut ClaudeFileIndex,
+) -> std::io::Result<()> {
+    let meta = std::fs::metadata(path)?;
+    let file_len = meta.len();
+    let mtime = meta.modified().ok();
+    if file_len == idx.scanned_bytes && mtime == idx.mtime {
+        return Ok(());
+    }
+    if file_len < idx.scanned_bytes {
+        *idx = ClaudeFileIndex::default();
+    }
+
+    let mut fh = File::open(path)?;
+    fh.seek(SeekFrom::Start(idx.scanned_bytes))?;
+    let mut reader = BufReader::with_capacity(64 * 1024, fh);
+    let mut offset = idx.scanned_bytes;
+    let mut raw = Vec::with_capacity(4096);
+
+    loop {
+        raw.clear();
+        let n = reader.read_until(b'\n', &mut raw)?;
+        if n == 0 {
+            break;
+        }
+        // Only commit a complete line (terminated by '\n') so a mid-write trailing line is re-read next tick.
+        if *raw.last().unwrap_or(&0) != b'\n' {
+            break;
+        }
+        let line_start = offset;
+        offset += n as u64;
+
+        if let Ok(line) = std::str::from_utf8(&raw) {
+            if line.contains("\"staysIfReplyIsCut\"") {
+                if let Ok(val) = serde_json::from_str::<Value>(line) {
+                    if val.get("type").and_then(|v| v.as_str()) == Some("assistant")
+                        && val.get("staysIfReplyIsCut").and_then(|v| v.as_bool()) == Some(true)
+                    {
+                        if let (Some(mid), Some(bi)) = (
+                            val.pointer("/message/id").and_then(|v| v.as_str()),
+                            val.get("apiBlockIndex").and_then(|v| v.as_i64()),
+                        ) {
+                            idx.narration_keys.insert(format!("{mid}:{bi}"));
+                        }
+                    }
+                }
+            } else if line.contains("\"tool_result\"")
+                && (line.contains("\"media_type\":\"image/")
+                    || line.contains("\"media_type\": \"image/"))
+            {
+                if let Ok(val) = serde_json::from_str::<Value>(line) {
+                    if val.get("type").and_then(|v| v.as_str()) == Some("user") {
+                        if let Some(arr) =
+                            val.pointer("/message/content").and_then(|v| v.as_array())
+                        {
+                            for block in arr {
+                                if block.get("type").and_then(|v| v.as_str())
+                                    != Some("tool_result")
+                                {
+                                    continue;
+                                }
+                                let Some(tid) =
+                                    block.get("tool_use_id").and_then(|v| v.as_str())
+                                else {
+                                    continue;
+                                };
+                                let Some(subs) =
+                                    block.get("content").and_then(|v| v.as_array())
+                                else {
+                                    continue;
+                                };
+                                for sub in subs {
+                                    if sub.get("type").and_then(|v| v.as_str()) != Some("image") {
+                                        continue;
+                                    }
+                                    let Some(src) = sub.get("source") else {
+                                        continue;
+                                    };
+                                    if src.get("type").and_then(|v| v.as_str()) == Some("base64") {
+                                        let mime = src
+                                            .get("media_type")
+                                            .and_then(|v| v.as_str())
+                                            .unwrap_or("image/jpeg");
+                                        if mime.starts_with("image/") {
+                                            idx.tool_images.insert(
+                                                tid.to_string(),
+                                                ClaudeImageLoc {
+                                                    offset: line_start,
+                                                    len: n,
+                                                    media_type: mime.to_string(),
+                                                },
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    idx.scanned_bytes = offset;
+    idx.mtime = mtime;
+    Ok(())
+}
+
+/// Loads (incrementally cached) Claude user-visible narrations and embedded tool image ids
+/// for the given native Claude session IDs.
+pub fn load_claude_sidecar_for_ids(
+    native_ids: &[String],
+    account_home: Option<&str>,
+) -> ClaudeSidecar {
+    let mut out = ClaudeSidecar::default();
+    if native_ids.is_empty() {
+        return out;
+    }
+    for nid in native_ids {
+        let Some(path) = find_claude_jsonl(nid, account_home) else {
+            continue;
+        };
+        let mut guard = claude_index_cache().lock();
+        let entry = guard.entry(path.clone()).or_default();
+        if index_claude_jsonl_lines(&path, entry).is_ok() {
+            for k in &entry.narration_keys {
+                out.narration_keys.insert(k.clone());
+            }
+            for tid in entry.tool_images.keys() {
+                out.tool_image_sessions.insert(tid.clone(), nid.clone());
+            }
+        }
+    }
+    out
+}
+
+fn read_claude_tool_image_from_path(path: &Path, tool_use_id: &str) -> Result<Value, String> {
+    let loc = {
+        let mut guard = claude_index_cache().lock();
+        let entry = guard.entry(path.to_path_buf()).or_default();
+        index_claude_jsonl_lines(path, entry).map_err(|_| "IMAGE_NOT_FOUND".to_string())?;
+        entry.tool_images.get(tool_use_id).cloned()
+    }
+    .ok_or_else(|| "IMAGE_NOT_FOUND".to_string())?;
+
+    if loc.len > MAX_IMAGE_BYTES * 2 {
+        return Err("IMAGE_TOO_LARGE".to_string());
+    }
+    let mut fh = File::open(path).map_err(|_| "IMAGE_NOT_FOUND".to_string())?;
+    fh.seek(SeekFrom::Start(loc.offset))
+        .map_err(|_| "IMAGE_READ_ERROR".to_string())?;
+    let mut buf = vec![0u8; loc.len];
+    fh.read_exact(&mut buf)
+        .map_err(|_| "IMAGE_READ_ERROR".to_string())?;
+    let val: Value =
+        serde_json::from_slice(&buf).map_err(|_| "IMAGE_READ_ERROR".to_string())?;
+    let arr = val
+        .pointer("/message/content")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| "IMAGE_NOT_FOUND".to_string())?;
+    for block in arr {
+        if block.get("type").and_then(|v| v.as_str()) == Some("tool_result")
+            && block.get("tool_use_id").and_then(|v| v.as_str()) == Some(tool_use_id)
+        {
+            if let Some(subs) = block.get("content").and_then(|v| v.as_array()) {
+                for sub in subs {
+                    if sub.get("type").and_then(|v| v.as_str()) == Some("image") {
+                        let Some(src) = sub.get("source") else {
+                            continue;
+                        };
+                        if let Some(b64) = src.get("data").and_then(|v| v.as_str()) {
+                            let approx_bytes = b64.len() * 3 / 4;
+                            if approx_bytes > MAX_IMAGE_BYTES {
+                                return Err("IMAGE_TOO_LARGE".to_string());
+                            }
+                            let mime = src
+                                .get("media_type")
+                                .and_then(|v| v.as_str())
+                                .filter(|m| m.starts_with("image/"))
+                                .unwrap_or(loc.media_type.as_str());
+                            return Ok(json!({
+                                "ok": true,
+                                "dataUrl": format!("data:{mime};base64,{b64}"),
+                                "mime": mime,
+                                "bytes": approx_bytes,
+                            }));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Err("IMAGE_NOT_FOUND".to_string())
+}
+
+fn read_claude_tool_image(src: &str) -> Result<Value, String> {
+    let rest = src
+        .strip_prefix("claude-tool-img:")
+        .ok_or_else(|| "IMAGE_NOT_FOUND".to_string())?;
+    let (native_id, tool_use_id) = rest
+        .split_once(':')
+        .ok_or_else(|| "IMAGE_NOT_FOUND".to_string())?;
+    if !is_safe_claude_token(native_id) || !is_safe_claude_token(tool_use_id) {
+        return Err("IMAGE_NOT_FOUND".to_string());
+    }
+    let path = find_claude_jsonl(native_id, None).ok_or_else(|| "IMAGE_NOT_FOUND".to_string())?;
+    read_claude_tool_image_from_path(&path, tool_use_id)
+}
+
+/// Reads a local image referenced inside a chat reply (markdown image, structured image block,
+/// or Claude embedded tool-result image) and returns a `data:<mime>;base64,...` URI for safe
+/// rendering on desktop and mobile.
 pub fn read_chat_image_json(
     session_id: Option<&str>,
     src: &str,
     workspace_path: Option<&str>,
 ) -> Result<Value, String> {
+    if src.starts_with("claude-tool-img:") {
+        return read_claude_tool_image(src);
+    }
+
     let scratch_dir = session_id
         .filter(|s| !s.trim().is_empty())
         .map(|s| orca_session_scratch_dir(s.trim()));
@@ -752,6 +1061,67 @@ mod tests {
         let out = inline_visual_images(html, Some(&dir));
         assert!(out.contains("data:image/png;base64,"));
         assert!(out.contains(r#"src="../escape.png""#));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn claude_sidecar_indexes_narrations_and_embedded_tool_images_incrementally() {
+        let dir = std::env::temp_dir().join(format!("orca-claude-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("sess-1.jsonl");
+        let line1 = json!({
+            "type": "assistant",
+            "staysIfReplyIsCut": true,
+            "apiBlockIndex": 1,
+            "message": { "id": "msg_abc", "content": [{ "type": "thinking", "thinking": "تحديث أول" }] }
+        });
+        let line2 = json!({
+            "type": "assistant",
+            "apiBlockIndex": 0,
+            "message": { "id": "msg_internal", "content": [{ "type": "thinking", "thinking": "private thought" }] }
+        });
+        let line3 = json!({
+            "type": "user",
+            "message": {
+                "role": "user",
+                "content": [{
+                    "type": "tool_result",
+                    "tool_use_id": "toolu_img1",
+                    "content": [{
+                        "type": "image",
+                        "source": { "type": "base64", "media_type": "image/png", "data": "iVBORw0KGgo=" }
+                    }]
+                }]
+            }
+        });
+        std::fs::write(&file, format!("{line1}\n{line2}\n{line3}\n")).unwrap();
+
+        let mut idx = ClaudeFileIndex::default();
+        index_claude_jsonl_lines(&file, &mut idx).unwrap();
+        assert!(idx.narration_keys.contains("msg_abc:1"));
+        assert!(!idx.narration_keys.contains("msg_internal:0"));
+        assert!(idx.tool_images.contains_key("toolu_img1"));
+
+        let res = read_claude_tool_image_from_path(&file, "toolu_img1").unwrap();
+        assert_eq!(res["dataUrl"].as_str(), Some("data:image/png;base64,iVBORw0KGgo="));
+        assert_eq!(res["mime"].as_str(), Some("image/png"));
+
+        // Append another narration line and ensure incremental indexing picks it up without losing prior entries
+        let line4 = json!({
+            "type": "assistant",
+            "staysIfReplyIsCut": true,
+            "apiBlockIndex": 0,
+            "message": { "id": "msg_def", "content": [{ "type": "thinking", "thinking": "تحديث تاني" }] }
+        });
+        use std::io::Write as _;
+        let mut f = std::fs::OpenOptions::new().append(true).open(&file).unwrap();
+        writeln!(f, "{line4}").unwrap();
+        drop(f);
+
+        index_claude_jsonl_lines(&file, &mut idx).unwrap();
+        assert!(idx.narration_keys.contains("msg_abc:1"));
+        assert!(idx.narration_keys.contains("msg_def:0"));
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

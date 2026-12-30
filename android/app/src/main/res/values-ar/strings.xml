@@ -132,6 +132,36 @@
     <string name="everyone">الكل</string>
     <string name="mention_who">تكلّم مين؟</string>
     <string name="dont_wait">متستناش</string>
+    <string name="compacted_idle">الوكيل خلّص — تم ضغط الذاكرة تلقائيًا أثناء التوقف</string>
+    <string name="compacted_idle_at">الوكيل خلّص — تم ضغط الذاكرة تلقائيًا أثناء التوقف · %1$s</string>
+    <string name="compacted_manual">تم ضغط ذاكرة المحادثة</string>
+    <string name="act_sep">، </string>
+    <string name="act_cmd_1">شغّل أمر واحد</string>
+    <string name="act_cmd_2">شغّل أمرين</string>
+    <string name="act_cmd_few">شغّل %1$d أوامر</string>
+    <string name="act_cmd_many">شغّل %1$d أمر</string>
+    <string name="act_read_one">قرأ %1$s</string>
+    <string name="act_read_1">قرأ ملف واحد</string>
+    <string name="act_read_2">قرأ ملفين</string>
+    <string name="act_read_few">قرأ %1$d ملفات</string>
+    <string name="act_read_many">قرأ %1$d ملف</string>
+    <string name="act_edit_1">عدّل ملف واحد</string>
+    <string name="act_edit_2">عدّل ملفين</string>
+    <string name="act_edit_few">عدّل %1$d ملفات</string>
+    <string name="act_edit_many">عدّل %1$d ملف</string>
+    <string name="act_search_1">بحث مرة</string>
+    <string name="act_search_2">بحث مرتين</string>
+    <string name="act_search_many">بحث %1$d مرات</string>
+    <string name="act_stopped_1">أوقف مهمة</string>
+    <string name="act_stopped_many">أوقف %1$d مهام</string>
+    <string name="act_agent_1">شغّل مساعد فرعي</string>
+    <string name="act_agent_many">شغّل %1$d مساعدين</string>
+    <string name="act_other_1">نفّذ خطوة</string>
+    <string name="act_other_2">نفّذ خطوتين</string>
+    <string name="act_other_few">نفّذ %1$d خطوات</string>
+    <string name="act_other_many">نفّذ %1$d خطوة</string>
+    <string name="act_failed">فشل %1$d</string>
+    <string name="act_working">بيشتغل دلوقتي…</string>
 
     <!-- New Chat / Room -->
     <string name="new_chat_title">محادثة جديدة</string>

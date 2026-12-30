@@ -3,6 +3,7 @@
 /* An open conversation: one agent, or a room of several. */
 
 const seenDetails = new Map(); // last known state of recent chats, so switching back is instant
+const openActivities = new Set(); // expanded tool-activity rows preserved across live polling
 
 /* ---------- Messages sent but not yet in the transcript ---------- */
 const sameText = (a, b) => String(a || '').trim() === String(b || '').trim();
@@ -195,31 +196,97 @@ function renderItemImages(images) {
     .join('')}</div>`;
 }
 
+function activitySummaryText(act) {
+  const c = act.counts || {};
+  const parts = [];
+  if (c.commands > 0) parts.push(t('actCmd', c.commands));
+  if (c.reads > 0) {
+    const files = Array.isArray(act.files) ? act.files : [];
+    if (c.reads === 1 && files.length === 1) parts.push(t('actReadOne', files[0]));
+    else parts.push(t('actRead', c.reads));
+  }
+  if (c.edits > 0) parts.push(t('actEdit', c.edits));
+  if (c.searches > 0) parts.push(t('actSearch', c.searches));
+  if (c.stoppedTasks > 0) parts.push(t('actStopped', c.stoppedTasks));
+  if (c.agents > 0) parts.push(t('actAgent', c.agents));
+  if (c.other > 0) parts.push(t('actOther', c.other));
+  if (c.failed > 0) parts.push(t('actFailed', c.failed));
+  if (!parts.length) return act.running ? t('actWorking') : '';
+  return parts.join(S.lang === 'ar' ? '، ' : ', ');
+}
+
+function renderThumbTag(im) {
+  const src = String((im && im.src) || '').trim();
+  if (!src) return '';
+  const alt = String((im && im.alt) || '');
+  if (/^(https?:\/\/|data:image\/)/i.test(src)) {
+    return `<span class="chat-img-wrap act-thumb-wrap"><img class="chat-img act-thumb" src="${esc(src)}" alt="${esc(alt)}" title="${esc(alt)}" loading="lazy"></span>`;
+  }
+  return `<span class="chat-img-wrap act-thumb-wrap" data-local-img="${esc(src)}"><img class="chat-img act-thumb" alt="${esc(alt)}" title="${esc(alt)}" loading="lazy"></span>`;
+}
+
+function activityHtml(act) {
+  const summary = activitySummaryText(act);
+  const imgs = Array.isArray(act.images) ? act.images : [];
+  const steps = Array.isArray(act.steps) ? act.steps : [];
+  const id = String(act.id || act.itemId || '');
+  const isOpen = id && openActivities.has(id);
+  const extra = imgs.length > 3 ? `<span class="act-more">+${imgs.length - 3}</span>` : '';
+  const preview = imgs.length
+    ? `<span class="act-thumbs">${extra}${imgs.slice(-3).map(renderThumbTag).join('')}</span>`
+    : '';
+  const stepRows = steps
+    .map((st) => {
+      const cls = st.failed ? ' fail' : st.running ? ' live' : '';
+      const dot = st.running ? '<span class="spin s live"></span>' : `<i class="act-dot${cls}"></i>`;
+      return `<li class="act-step${cls}">${dot}<span class="act-step-lbl any">${esc(st.label || st.name || '')}</span></li>`;
+    })
+    .join('');
+  const allImgs = imgs.length > 3
+    ? `<div class="act-all-thumbs">${imgs.map(renderThumbTag).join('')}</div>`
+    : '';
+  return (
+    `<details class="act-group${act.running ? ' is-live' : ''}" data-act-id="${esc(id)}"${isOpen ? ' open' : ''}>` +
+    `<summary class="act-summary">` +
+    `<span class="act-label">${act.running ? '<span class="spin s live"></span>' : ''}<span class="any">${esc(summary)}</span><span class="act-chev">${IC.chev}</span></span>` +
+    `${preview}</summary>` +
+    `<div class="act-body">${stepRows ? `<ul class="act-steps">${stepRows}</ul>` : ''}${allImgs}</div></details>`
+  );
+}
+
 /** One member's words: one message, or several it wrote in a row, under a single header. */
 function saidHtml(group, speaker) {
-  const it = group[group.length - 1];
-  const id = it.agent || speaker;
-  const known = it.model && modelList(id).find((m) => m.id === it.model);
-  const info = [known ? known.label || known.id : it.model, it.effort, fmtClock(it.at)].filter(Boolean).join(' · ');
+  const last = group[group.length - 1];
+  const meta = [...group].reverse().find((x) => x.type === 'message') || last;
+  const id = meta.agent || last.agent || speaker;
+  const known = meta.model && modelList(id).find((m) => m.id === meta.model);
+  const info = [known ? known.label || known.id : meta.model, meta.effort, fmtClock(last.at || meta.at)].filter(Boolean).join(' · ');
   const tag = (cls, key) => `<span class="verdict ${cls}">${esc(t(key))}</span>`;
   const checked = group.map((x) => x.planVerdict).filter(Boolean).pop();
-  const verdict = it.verdict
-    ? tag(it.verdict, 'verdict_' + it.verdict)
+  const verdict = meta.verdict
+    ? tag(meta.verdict, 'verdict_' + meta.verdict)
     : checked
       ? tag(checked === 'ok' ? '' : 'changes', checked === 'ok' ? 'planOk' : 'planChange')
-      : it.plan
+      : meta.plan
         ? tag('plan', 'thePlan')
         : '';
+  const hasCopyableText = group.some((x) => x.type === 'message' || x.type === 'progress');
   const text = group
-    .map(
-      (x) =>
-        `<div class="md"${x.sessionId ? ` data-session-id="${esc(x.sessionId)}"` : ''}>${window.MD.render(x.text, t('copy'))}${renderItemImages(x.images)}</div>`
-    )
+    .map((x) => {
+      if (x.type === 'activity') return activityHtml(x);
+      if (x.type === 'progress') {
+        return `<div class="md progress-note"${x.sessionId ? ` data-session-id="${esc(x.sessionId)}"` : ''}>${window.MD.render(x.text, t('copy'))}</div>`;
+      }
+      return `<div class="md msg-body"${x.sessionId ? ` data-session-id="${esc(x.sessionId)}"` : ''}>${window.MD.render(x.text, t('copy'))}${renderItemImages(x.images)}</div>`;
+    })
     .join('');
+  const copyBtn = hasCopyableText
+    ? `<button class="icon-btn" data-copy-msg title="${esc(t('copy'))}" aria-label="${esc(t('copy'))}" type="button">${IC.copy}</button>`
+    : '';
   return (
-    `<div class="said who${it.plan ? ' plan' : ''}" data-agent="${agentKey(id)}"><header>${mark(id, 's')}<b>${esc(it.agentName || agentName(id))}</b>${verdict}<small><bdi>${esc(info)}</bdi></small>` +
-    `<button class="icon-btn" data-copy-msg title="${esc(t('copy'))}" aria-label="${esc(t('copy'))}" type="button">${svg('<rect x="8.5" y="8.5" width="11" height="11" rx="2"/><path d="M15.5 8.5v-2a2 2 0 0 0-2-2h-7a2 2 0 0 0-2 2v7a2 2 0 0 0 2 2h2"/>', 14)}</button></header>` +
-    `${it.vote ? `<details class="vote"><summary>${esc(t('voteNotes'))}</summary>${text}</details>` : text}</div>`
+    `<div class="said who${meta.plan ? ' plan' : ''}" data-agent="${agentKey(id)}"><header>${mark(id, 's')}<b>${esc(meta.agentName || agentName(id))}</b>${verdict}<small><bdi>${esc(info)}</bdi></small>` +
+    `${copyBtn}</header>` +
+    `${meta.vote ? `<details class="vote"><summary>${esc(t('voteNotes'))}</summary>${text}</details>` : text}</div>`
   );
 }
 
@@ -256,6 +323,15 @@ function groupItems(items) {
   const out = [];
   let open = new Map();
   for (const it of items) {
+    if (it.type === 'progress' || it.type === 'activity') {
+      const key = `${it.agent || ''}`;
+      if (!open.has(key)) {
+        open.set(key, []);
+        out.push({ type: 'said', group: open.get(key) });
+      }
+      open.get(key).push(it);
+      continue;
+    }
     if (it.type !== 'message' || it.role === 'user') {
       open = new Map();
       out.push(it);
@@ -274,9 +350,15 @@ function groupItems(items) {
 
 function itemHtml(it, speaker) {
   if (it.type === 'message') {
-    return `<div class="said me"><div class="md">${window.MD.render(it.text, t('copy'))}${renderItemImages(it.images)}</div></div>`;
+    const copyBtn = String(it.text || '').trim()
+      ? `<button class="icon-btn me-copy" data-copy-msg title="${esc(t('copy'))}" aria-label="${esc(t('copy'))}" type="button">${IC.copy}</button>`
+      : '';
+    return `<div class="said me"><div class="md">${window.MD.render(it.text, t('copy'))}${renderItemImages(it.images)}</div>${copyBtn}</div>`;
   }
   if (it.type === 'said') return saidHtml(it.group, speaker);
+  if (it.type === 'compaction') {
+    return `<div class="event"><span>${esc(it.idle ? t('compactedIdle', fmtClock(it.at)) : t('compactedManual'))}</span></div>`;
+  }
   if (it.type === 'switch') return `<div class="event"><span>${esc(t('switched', agentName(it.from), agentName(it.to)))}</span></div>`;
   // The Lead's opinions show in the offer itself
   if (it.type === 'stage' && it.stage === 'ideas') return it.ideas && it.ideas.length ? ideasHtml(it) : '';

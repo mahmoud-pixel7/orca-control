@@ -443,6 +443,7 @@ fun AgentMark(agentId: String?, size: Dp = 28.dp) {
     val accent = colors.agentColor(agentId)
     val resId = when (key) {
         "codex" -> R.drawable.ic_agent_codex
+        "claude" -> R.drawable.ic_agent_claude
         "antigravity" -> R.drawable.ic_agent_antigravity
         "opencode" -> R.drawable.ic_agent_opencode
         "hermes" -> R.drawable.ic_agent_hermes
@@ -461,16 +462,17 @@ fun AgentMark(agentId: String?, size: Dp = 28.dp) {
                 ),
             ),
         ) else null
+        val isFlatLogo = key == "codex" || key == "claude"
         Box(
             Modifier.size(size).clip(RoundedCornerShape(radius))
-                .background(if (key == "codex") Color.Transparent else colors.raised)
-                .border(0.5.dp, colors.separator, RoundedCornerShape(radius)),
+                .background(if (isFlatLogo) Color.Transparent else colors.raised)
+                .let { if (isFlatLogo) it else it.border(0.5.dp, colors.separator, RoundedCornerShape(radius)) },
             contentAlignment = Alignment.Center,
         ) {
             Image(
                 painter = painterResource(resId),
                 contentDescription = null,
-                modifier = Modifier.fillMaxSize().padding(if (key == "codex") 2.dp else 0.dp),
+                modifier = Modifier.fillMaxSize().padding(if (isFlatLogo) 1.5.dp else 0.dp),
                 contentScale = ContentScale.Fit,
                 colorFilter = filter,
             )

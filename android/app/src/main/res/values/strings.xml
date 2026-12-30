@@ -132,6 +132,36 @@
     <string name="everyone">Everyone</string>
     <string name="mention_who">Address who?</string>
     <string name="dont_wait">Stop waiting</string>
+    <string name="compacted_idle">Assistant finished — memory compacted automatically while idle</string>
+    <string name="compacted_idle_at">Assistant finished — memory compacted automatically while idle · %1$s</string>
+    <string name="compacted_manual">Conversation memory compacted</string>
+    <string name="act_sep">, </string>
+    <string name="act_cmd_1">Ran 1 command</string>
+    <string name="act_cmd_2">Ran 2 commands</string>
+    <string name="act_cmd_few">Ran %1$d commands</string>
+    <string name="act_cmd_many">Ran %1$d commands</string>
+    <string name="act_read_one">read %1$s</string>
+    <string name="act_read_1">read 1 file</string>
+    <string name="act_read_2">read 2 files</string>
+    <string name="act_read_few">read %1$d files</string>
+    <string name="act_read_many">read %1$d files</string>
+    <string name="act_edit_1">edited 1 file</string>
+    <string name="act_edit_2">edited 2 files</string>
+    <string name="act_edit_few">edited %1$d files</string>
+    <string name="act_edit_many">edited %1$d files</string>
+    <string name="act_search_1">1 search</string>
+    <string name="act_search_2">2 searches</string>
+    <string name="act_search_many">%1$d searches</string>
+    <string name="act_stopped_1">stopped task</string>
+    <string name="act_stopped_many">stopped %1$d tasks</string>
+    <string name="act_agent_1">1 subagent</string>
+    <string name="act_agent_many">%1$d subagents</string>
+    <string name="act_other_1">1 step</string>
+    <string name="act_other_2">2 steps</string>
+    <string name="act_other_few">%1$d steps</string>
+    <string name="act_other_many">%1$d steps</string>
+    <string name="act_failed">%1$d failed</string>
+    <string name="act_working">Working…</string>
 
     <!-- New Chat / Room -->
     <string name="new_chat_title">New chat</string>

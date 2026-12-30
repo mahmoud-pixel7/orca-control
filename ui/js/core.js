@@ -29,6 +29,8 @@ const IC = {
   check: svg('<path d="M5 12.5l4.5 4.5L19 7.5"/>', 14),
   search: svg('<circle cx="11" cy="11" r="6.5"/><path d="M20 20l-4.2-4.2"/>', 15),
   down: svg('<path d="M6 9.5l6 6 6-6"/>', 14),
+  chev: svg('<path d="M9 6l6 6-6 6"/>', 13),
+  copy: svg('<rect x="8.5" y="8.5" width="11" height="11" rx="2"/><path d="M15.5 8.5v-2a2 2 0 0 0-2-2h-7a2 2 0 0 0-2 2v7a2 2 0 0 0 2 2h2"/>', 14),
   more: svg('<circle cx="5.5" cy="12" r="1.2" fill="currentColor"/><circle cx="12" cy="12" r="1.2" fill="currentColor"/><circle cx="18.5" cy="12" r="1.2" fill="currentColor"/>'),
   phone: svg('<rect x="7" y="2.5" width="10" height="19" rx="2.3"/><path d="M11 18.2h2"/>', 15),
 };

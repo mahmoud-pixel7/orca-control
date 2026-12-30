@@ -93,4 +93,68 @@ class ChatVisualAndAlertTest {
         assertFalse(OrcaAlertDispatcher.isActiveWorkState("error"))
         assertFalse(OrcaAlertDispatcher.isActiveWorkState("limit"))
     }
+
+    @Test
+    fun parsesProgressActivityAndCompactionItems() {
+        val itemsArr = JSONArray()
+            .put(
+                JSONObject()
+                    .put("id", "act-1")
+                    .put("type", "activity")
+                    .put("running", false)
+                    .put(
+                        "counts",
+                        JSONObject().put("commands", 6).put("reads", 1).put("failed", 1),
+                    )
+                    .put("files", JSONArray().put("seen-olives.jpg"))
+                    .put(
+                        "steps",
+                        JSONArray().put(
+                            JSONObject().put("kind", "read").put("name", "Read").put("label", "seen-olives.jpg"),
+                        ),
+                    )
+                    .put(
+                        "images",
+                        JSONArray().put(
+                            JSONObject().put("src", "claude-tool-img:s1:t1").put("alt", "seen-olives.jpg"),
+                        ),
+                    ),
+            )
+            .put(
+                JSONObject()
+                    .put("itemId", "prog-1")
+                    .put("type", "progress")
+                    .put("role", "progress")
+                    .put("text", "الفحص كشف مشكلتين."),
+            )
+            .put(
+                JSONObject()
+                    .put("itemId", "comp-1")
+                    .put("type", "compaction")
+                    .put("idle", true)
+                    .put("at", 1798603279731L),
+            )
+
+        val detail = OrcaParsers.parseSessionDetail(
+            JSONObject().put("id", "orca:abc").put("sessionId", "abc").put("items", itemsArr),
+        )
+        assertEquals(3, detail.items.size)
+
+        val act = detail.items[0]
+        assertEquals("activity", act.type)
+        assertEquals(6, act.activityCounts?.commands)
+        assertEquals(1, act.activityCounts?.reads)
+        assertEquals(1, act.activityCounts?.failed)
+        assertEquals(listOf("seen-olives.jpg"), act.activityFiles)
+        assertEquals(1, act.activitySteps.size)
+        assertEquals("claude-tool-img:s1:t1", act.images[0].src)
+
+        val prog = detail.items[1]
+        assertEquals("progress", prog.type)
+        assertEquals("الفحص كشف مشكلتين.", prog.text)
+
+        val comp = detail.items[2]
+        assertEquals("compaction", comp.type)
+        assertTrue(comp.idle)
+    }
 }

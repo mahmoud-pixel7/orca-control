@@ -28,6 +28,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowLeft
+import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.rounded.AlternateEmail
 import androidx.compose.material.icons.rounded.ArrowUpward
 import androidx.compose.material.icons.rounded.Autorenew
@@ -60,6 +61,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalClipboardManager
@@ -67,6 +69,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextDirection
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -74,6 +77,7 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.mahmoud.orcacontrol.R
+import com.mahmoud.orcacontrol.core.model.ActivityCounts
 import com.mahmoud.orcacontrol.core.model.AgentModelsCatalog
 import com.mahmoud.orcacontrol.core.model.AppPreferences
 import com.mahmoud.orcacontrol.core.model.AppStateSnapshot
@@ -88,6 +92,7 @@ import com.mahmoud.orcacontrol.core.model.SessionDetail
 import com.mahmoud.orcacontrol.core.model.VisualDocument
 import com.mahmoud.orcacontrol.ui.components.AgentMark
 import com.mahmoud.orcacontrol.ui.components.ChatImageCard
+import com.mahmoud.orcacontrol.ui.components.ChatImageThumb
 import com.mahmoud.orcacontrol.ui.components.MarkdownBlock
 import com.mahmoud.orcacontrol.ui.components.OrcaAlertPanel
 import com.mahmoud.orcacontrol.ui.components.OrcaDivider
@@ -620,6 +625,52 @@ private fun TranscriptItemCard(
                 Box(Modifier.weight(1f).height(0.6.dp).background(colors.separator))
             }
         }
+        item.type == "compaction" -> {
+            val label = when {
+                item.idle && item.at > 0L -> stringResource(R.string.compacted_idle_at, fmtTimeShort(item.at))
+                item.idle -> stringResource(R.string.compacted_idle)
+                else -> stringResource(R.string.compacted_manual)
+            }
+            Row(Modifier.fillMaxWidth().padding(vertical = 4.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Box(Modifier.weight(1f).height(0.6.dp).background(colors.separator))
+                Text(
+                    label,
+                    style = OrcaType.caption,
+                    color = colors.tertiary,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier.padding(horizontal = 4.dp),
+                )
+                Box(Modifier.weight(1f).height(0.6.dp).background(colors.separator))
+            }
+        }
+        item.type == "activity" -> {
+            ActivityGroupRow(
+                item = item,
+                sessionId = effectiveSessionId,
+                workspacePath = workspacePath,
+                onLoadChatImage = onLoadChatImage,
+            )
+        }
+        item.type == "progress" -> {
+            if (item.text.isNotBlank()) {
+                Column(
+                    Modifier.fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(colors.surface.copy(alpha = 0.72f))
+                        .padding(horizontal = 13.dp, vertical = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    MarkdownBlock(
+                        text = item.text,
+                        sessionId = effectiveSessionId,
+                        workspacePath = workspacePath,
+                        onLoadVisual = onLoadVisual,
+                        onLoadChatImage = onLoadChatImage,
+                        onCopied = onCopied,
+                    )
+                }
+            }
+        }
         item.type == "note" -> {
             Box(Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(colors.dangerBg).padding(12.dp)) {
                 Text(item.text, style = OrcaType.footnote, color = colors.danger)
@@ -643,7 +694,11 @@ private fun TranscriptItemCard(
             }
         }
         item.role == "user" -> {
-            Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.CenterEnd) {
+            Column(
+                Modifier.fillMaxWidth(),
+                horizontalAlignment = Alignment.End,
+                verticalArrangement = Arrangement.spacedBy(3.dp),
+            ) {
                 Column(
                     Modifier.fillMaxWidth(0.86f).clip(RoundedCornerShape(16.dp, 16.dp, 4.dp, 16.dp))
                         .background(colors.raised).padding(horizontal = 14.dp, vertical = 10.dp),
@@ -659,6 +714,24 @@ private fun TranscriptItemCard(
                             sessionId = effectiveSessionId,
                             workspacePath = workspacePath,
                             onLoadChatImage = onLoadChatImage,
+                        )
+                    }
+                }
+                if (item.text.isNotBlank()) {
+                    Box(
+                        Modifier.size(30.dp)
+                            .clip(RoundedCornerShape(8.dp))
+                            .clickable(role = Role.Button) {
+                                clipboard.setText(AnnotatedString(item.text))
+                                onCopied()
+                            },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            Icons.Rounded.ContentCopy,
+                            stringResource(R.string.copy),
+                            tint = colors.tertiary,
+                            modifier = Modifier.size(15.dp),
                         )
                     }
                 }
@@ -724,6 +797,207 @@ private fun TranscriptItemCard(
                         workspacePath = workspacePath,
                         onLoadChatImage = onLoadChatImage,
                     )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun formatActivitySummary(item: ChatItem): String {
+    val c = item.activityCounts ?: ActivityCounts()
+    val parts = buildList {
+        if (c.commands > 0) {
+            add(
+                when {
+                    c.commands == 1 -> stringResource(R.string.act_cmd_1)
+                    c.commands == 2 -> stringResource(R.string.act_cmd_2)
+                    c.commands <= 10 -> stringResource(R.string.act_cmd_few, c.commands)
+                    else -> stringResource(R.string.act_cmd_many, c.commands)
+                },
+            )
+        }
+        if (c.reads > 0) {
+            add(
+                when {
+                    c.reads == 1 && item.activityFiles.size == 1 -> stringResource(R.string.act_read_one, item.activityFiles.first())
+                    c.reads == 1 -> stringResource(R.string.act_read_1)
+                    c.reads == 2 -> stringResource(R.string.act_read_2)
+                    c.reads <= 10 -> stringResource(R.string.act_read_few, c.reads)
+                    else -> stringResource(R.string.act_read_many, c.reads)
+                },
+            )
+        }
+        if (c.edits > 0) {
+            add(
+                when {
+                    c.edits == 1 -> stringResource(R.string.act_edit_1)
+                    c.edits == 2 -> stringResource(R.string.act_edit_2)
+                    c.edits <= 10 -> stringResource(R.string.act_edit_few, c.edits)
+                    else -> stringResource(R.string.act_edit_many, c.edits)
+                },
+            )
+        }
+        if (c.searches > 0) {
+            add(
+                when (c.searches) {
+                    1 -> stringResource(R.string.act_search_1)
+                    2 -> stringResource(R.string.act_search_2)
+                    else -> stringResource(R.string.act_search_many, c.searches)
+                },
+            )
+        }
+        if (c.stoppedTasks > 0) {
+            add(
+                if (c.stoppedTasks == 1) stringResource(R.string.act_stopped_1)
+                else stringResource(R.string.act_stopped_many, c.stoppedTasks),
+            )
+        }
+        if (c.agents > 0) {
+            add(
+                if (c.agents == 1) stringResource(R.string.act_agent_1)
+                else stringResource(R.string.act_agent_many, c.agents),
+            )
+        }
+        if (c.other > 0) {
+            add(
+                when {
+                    c.other == 1 -> stringResource(R.string.act_other_1)
+                    c.other == 2 -> stringResource(R.string.act_other_2)
+                    c.other <= 10 -> stringResource(R.string.act_other_few, c.other)
+                    else -> stringResource(R.string.act_other_many, c.other)
+                },
+            )
+        }
+        if (c.failed > 0) add(stringResource(R.string.act_failed, c.failed))
+    }
+    if (parts.isEmpty()) return if (item.running) stringResource(R.string.act_working) else ""
+    return parts.joinToString(stringResource(R.string.act_sep))
+}
+
+@Composable
+private fun ActivityGroupRow(
+    item: ChatItem,
+    sessionId: String?,
+    workspacePath: String?,
+    onLoadChatImage: suspend (sessionId: String?, src: String, workspacePath: String?) -> Result<ChatImageData>,
+) {
+    val colors = LocalOrcaColors.current
+    var expanded by rememberSaveable(item.id) { mutableStateOf(false) }
+    val summary = formatActivitySummary(item)
+    val previewImages = item.images.takeLast(3)
+    val extraCount = (item.images.size - 3).coerceAtLeast(0)
+
+    Column(Modifier.fillMaxWidth().padding(vertical = 2.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Row(
+            Modifier.fillMaxWidth()
+                .clip(RoundedCornerShape(10.dp))
+                .clickable(enabled = item.activitySteps.isNotEmpty() || item.images.size > 3) { expanded = !expanded }
+                .padding(horizontal = 4.dp, vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Row(
+                Modifier.weight(1f),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
+            ) {
+                if (item.running) {
+                    CircularProgressIndicator(Modifier.size(13.dp), strokeWidth = 1.8.dp, color = colors.live)
+                }
+                Text(
+                    summary,
+                    style = OrcaType.footnote,
+                    color = colors.secondary,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false),
+                )
+                if (item.activitySteps.isNotEmpty() || item.images.size > 3) {
+                    Icon(
+                        Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                        null,
+                        tint = colors.tertiary,
+                        modifier = Modifier.size(16.dp).rotate(if (expanded) 90f else 0f),
+                    )
+                }
+            }
+            if (previewImages.isNotEmpty()) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    if (extraCount > 0) {
+                        Text(
+                            "+$extraCount",
+                            style = OrcaType.caption.copy(fontWeight = FontWeight.Medium),
+                            color = colors.tertiary,
+                            modifier = Modifier.padding(end = 2.dp),
+                        )
+                    }
+                    previewImages.forEach { im ->
+                        ChatImageThumb(
+                            src = im.src,
+                            alt = im.alt,
+                            sessionId = sessionId,
+                            workspacePath = workspacePath,
+                            size = 34.dp,
+                            onLoadChatImage = onLoadChatImage,
+                        )
+                    }
+                }
+            }
+        }
+
+        if (expanded && (item.activitySteps.isNotEmpty() || item.images.size > 3)) {
+            Column(
+                Modifier.fillMaxWidth()
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(colors.surface)
+                    .border(0.6.dp, colors.separator, RoundedCornerShape(10.dp))
+                    .padding(horizontal = 12.dp, vertical = 9.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                item.activitySteps.forEach { step ->
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        if (step.running) {
+                            CircularProgressIndicator(Modifier.size(11.dp), strokeWidth = 1.6.dp, color = colors.live)
+                        } else {
+                            Box(
+                                Modifier.size(6.dp).clip(CircleShape)
+                                    .background(if (step.failed) colors.danger else colors.tertiary),
+                            )
+                        }
+                        Text(
+                            step.label.ifBlank { step.name },
+                            style = OrcaType.caption.copy(textDirection = TextDirection.Content),
+                            color = if (step.failed) colors.danger else colors.secondary,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+                if (item.images.size > 3) {
+                    OrcaDivider(0.dp)
+                    Row(
+                        Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        item.images.forEach { im ->
+                            ChatImageThumb(
+                                src = im.src,
+                                alt = im.alt,
+                                sessionId = sessionId,
+                                workspacePath = workspacePath,
+                                size = 54.dp,
+                                onLoadChatImage = onLoadChatImage,
+                            )
+                        }
+                    }
                 }
             }
         }
