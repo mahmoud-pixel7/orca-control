@@ -22,11 +22,16 @@ import com.mahmoud.orcacontrol.core.model.PcTranscribeResult
 import com.mahmoud.orcacontrol.core.model.PcVoiceStatus
 import com.mahmoud.orcacontrol.core.model.PermissionSnapshot
 import com.mahmoud.orcacontrol.core.model.SessionDetail
+import com.mahmoud.orcacontrol.core.model.SessionFilePreview
+import com.mahmoud.orcacontrol.core.model.SessionFilesResult
 import com.mahmoud.orcacontrol.core.model.SessionSummary
+import com.mahmoud.orcacontrol.core.model.UploadedAttachment
 import com.mahmoud.orcacontrol.core.model.VisualDocument
 import com.mahmoud.orcacontrol.core.model.VoiceEngine
 import com.mahmoud.orcacontrol.core.reporting.DiagnosticCenter
 import com.mahmoud.orcacontrol.core.reporting.DiagnosticTimeRange
+import com.mahmoud.orcacontrol.data.outbox.OutboxEntry
+import com.mahmoud.orcacontrol.data.outbox.PromptOutboxStore
 import com.mahmoud.orcacontrol.data.remote.RemoteApiException
 import com.mahmoud.orcacontrol.data.remote.RemoteForbiddenNetworkException
 import com.mahmoud.orcacontrol.data.remote.RemoteUnauthorizedException
@@ -34,6 +39,7 @@ import com.mahmoud.orcacontrol.service.OrcaAlertDispatcher
 import com.mahmoud.orcacontrol.service.OrcaMonitorService
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -44,6 +50,8 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
+import java.util.UUID
 
 class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val app = application as OrcaApplication
@@ -103,6 +111,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _busyAction = MutableStateFlow(false)
     val busyAction: StateFlow<Boolean> = _busyAction.asStateFlow()
 
+    private val _refreshingSessions = MutableStateFlow(false)
+    val refreshingSessions: StateFlow<Boolean> = _refreshingSessions.asStateFlow()
+
+    private val _refreshingLimits = MutableStateFlow(false)
+    val refreshingLimits: StateFlow<Boolean> = _refreshingLimits.asStateFlow()
+
+    private val _refreshingDetail = MutableStateFlow(false)
+    val refreshingDetail: StateFlow<Boolean> = _refreshingDetail.asStateFlow()
+
+    private val outboxStore = PromptOutboxStore(File(app.filesDir, "orca_prompt_outbox.json"))
+    private val _outbox = MutableStateFlow<List<OutboxEntry>>(outboxStore.snapshot())
+    val outbox: StateFlow<List<OutboxEntry>> = _outbox.asStateFlow()
+
     private val _toast = MutableSharedFlow<String>(extraBufferCapacity = 8)
     val toast: SharedFlow<String> = _toast
 
@@ -116,6 +137,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private var refreshSessionsJob: Job? = null
     private var detailJob: Job? = null
     private var detailJobId: String? = null
+    private var flushOutboxJob: Job? = null
 
     private val visualCache = object : LinkedHashMap<String, VisualDocument>(24, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, VisualDocument>?): Boolean = size > 24
@@ -297,6 +319,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         OrcaMonitorService.stop(app)
         OrcaAlertDispatcher.cancelPeriodic(app)
         prefsRepo.clearPcConnection()
+        _outbox.value = outboxStore.clear()
         _sessions.value = emptyList()
         _detail.value = null
         _appState.value = AppStateSnapshot()
@@ -311,6 +334,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _connection.value = if (route.isTailscale) ConnectionState.CONNECTED_TAILSCALE else ConnectionState.CONNECTED_WIFI
             if (route.host != _prefs.value.lastWorkingHost) {
                 viewModelScope.launch { prefsRepo.saveLastWorkingHost(route.host) }
+            }
+            if (_outbox.value.isNotEmpty() && flushOutboxJob?.isActive != true) {
+                flushOutbox()
             }
         }
     }
@@ -377,6 +403,73 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     _sessions.value = it
                     _sessionsLoaded.value = true
                 }
+        }
+    }
+
+    fun manualRefreshSessions() {
+        if (!isPaired() || _refreshingSessions.value) return
+        viewModelScope.launch {
+            _refreshingSessions.value = true
+            val started = System.currentTimeMillis()
+            try {
+                val stateRes = callPc { h, pref, port, tok -> remote.getAppState(h, pref, port, tok, true) }
+                stateRes.onSuccess { state ->
+                    _appState.value = state
+                    syncCleanHosts(state.mobileHosts)
+                }
+                callPc { h, pref, port, tok -> remote.getSessions(h, pref, port, tok, true) }
+                    .onSuccess {
+                        _sessions.value = it
+                        _sessionsLoaded.value = true
+                    }
+            } finally {
+                val elapsed = System.currentTimeMillis() - started
+                if (elapsed < 450L) delay(450L - elapsed)
+                _refreshingSessions.value = false
+            }
+        }
+    }
+
+    fun manualRefreshLimits() {
+        if (!isPaired() || _refreshingLimits.value) return
+        viewModelScope.launch {
+            _refreshingLimits.value = true
+            val started = System.currentTimeMillis()
+            try {
+                val stateRes = callPc { h, pref, port, tok -> remote.getAppState(h, pref, port, tok, true) }
+                stateRes.onSuccess { state ->
+                    _appState.value = state
+                    syncCleanHosts(state.mobileHosts)
+                }
+                callPc { h, pref, port, tok -> remote.getSessions(h, pref, port, tok, false) }
+                    .onSuccess {
+                        _sessions.value = it
+                        _sessionsLoaded.value = true
+                    }
+            } finally {
+                val elapsed = System.currentTimeMillis() - started
+                if (elapsed < 450L) delay(450L - elapsed)
+                _refreshingLimits.value = false
+            }
+        }
+    }
+
+    fun manualRefreshDetail(id: String) {
+        if (!isPaired() || _refreshingDetail.value) return
+        viewModelScope.launch {
+            _refreshingDetail.value = true
+            val started = System.currentTimeMillis()
+            try {
+                callPc { h, pref, port, tok -> remote.getSessionDetail(h, pref, port, tok, id) }
+                    .onSuccess {
+                        _detail.value = it
+                        _detailLoading.value = false
+                    }
+            } finally {
+                val elapsed = System.currentTimeMillis() - started
+                if (elapsed < 450L) delay(450L - elapsed)
+                _refreshingDetail.value = false
+            }
         }
     }
 
@@ -449,11 +542,84 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             .onSuccess { _folders.value = it }
     }
 
+    suspend fun uploadAttachment(name: String, bytes: ByteArray): Result<UploadedAttachment> =
+        callPc { h, pref, port, tok -> remote.uploadAttachment(h, pref, port, tok, name, bytes) }
+
+    suspend fun loadSessionFiles(id: String): Result<SessionFilesResult> =
+        callPc { h, pref, port, tok -> remote.getSessionFiles(h, pref, port, tok, id) }
+
+    suspend fun readSessionFile(id: String, path: String): Result<SessionFilePreview> =
+        callPc { h, pref, port, tok -> remote.readSessionFile(h, pref, port, tok, id, path) }
+
+    fun flushOutbox() {
+        if (!isPaired() || _outbox.value.isEmpty() || flushOutboxJob?.isActive == true) return
+        flushOutboxJob = viewModelScope.launch {
+            var sentAny = false
+            val snapshot = outboxStore.snapshot()
+            for (entry in snapshot) {
+                val res = callPc { h, pref, port, tok ->
+                    if (entry.isRoom) {
+                        remote.sendRoomMessage(
+                            h, pref, port, tok,
+                            roomId = entry.chatId,
+                            text = entry.text,
+                            targetAgents = entry.targets,
+                            attachments = entry.attachments,
+                            clientMessageId = entry.id,
+                        )
+                    } else {
+                        remote.sendMessage(
+                            h, pref, port, tok,
+                            id = entry.chatId,
+                            text = entry.text,
+                            agent = entry.agent,
+                            model = entry.model,
+                            effort = entry.effort,
+                            attachments = entry.attachments,
+                            clientMessageId = entry.id,
+                        )
+                    }
+                }
+                if (res.isSuccess) {
+                    _outbox.value = outboxStore.remove(entry.id)
+                    sentAny = true
+                    if (_detail.value?.id == entry.chatId) {
+                        loadSessionDetail(entry.chatId)
+                    }
+                } else {
+                    val err = res.exceptionOrNull()
+                    if (err != null && !PromptOutboxStore.isTransientNetworkError(err)) {
+                        _outbox.value = outboxStore.remove(entry.id)
+                        emitError(err)
+                    } else {
+                        break
+                    }
+                }
+            }
+            if (sentAny) {
+                refreshSessionsOnly(false)
+                _toast.tryEmit(app.getString(R.string.outbox_sent_toast))
+            }
+        }
+    }
+
+    fun retryOutboxEntry(entryId: String) {
+        if (_outbox.value.any { it.id == entryId }) {
+            flushOutbox()
+        }
+    }
+
+    fun cancelOutboxEntry(entryId: String) {
+        _outbox.value = outboxStore.remove(entryId)
+    }
+
     fun launchNewSession(
         agent: String, workspace: String?, prompt: String, model: String?, effort: String?,
+        attachments: List<String> = emptyList(),
         onOpened: (String) -> Unit,
     ) = runAction {
-        callPc { h, pref, port, tok -> remote.launchSession(h, pref, port, tok, agent, workspace, prompt, model, effort) }
+        val msgId = "m_${UUID.randomUUID().toString().replace("-", "").take(16)}"
+        callPc { h, pref, port, tok -> remote.launchSession(h, pref, port, tok, agent, workspace, prompt, model, effort, attachments, msgId) }
             .onSuccess { id ->
                 refreshSessionsOnly(true)
                 onOpened(id)
@@ -464,9 +630,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun createNewRoom(
         participants: List<Triple<String, String?, Pair<String?, String>>>,
         workspace: String?, prompt: String, mode: String, autoExecute: Boolean,
+        attachments: List<String> = emptyList(),
         onOpened: (String) -> Unit,
     ) = runAction {
-        callPc { h, pref, port, tok -> remote.createRoom(h, pref, port, tok, participants, workspace, prompt, mode, autoExecute) }
+        val msgId = "m_${UUID.randomUUID().toString().replace("-", "").take(16)}"
+        callPc { h, pref, port, tok -> remote.createRoom(h, pref, port, tok, participants, workspace, prompt, mode, autoExecute, attachments, msgId) }
             .onSuccess { id ->
                 refreshSessionsOnly(true)
                 onOpened(id)
@@ -474,24 +642,70 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             .onFailure { emitError(it) }
     }
 
-    fun sendSingleMessage(id: String, text: String, agent: String? = null, model: String? = null, effort: String? = null, onSent: () -> Unit = {}) = runAction {
-        callPc { h, pref, port, tok -> remote.sendMessage(h, pref, port, tok, id, text, agent, model, effort) }
+    fun sendSingleMessage(
+        id: String, text: String, agent: String? = null, model: String? = null, effort: String? = null,
+        attachments: List<String> = emptyList(),
+        onSent: () -> Unit = {},
+    ) = runAction {
+        val msgId = "m_${UUID.randomUUID().toString().replace("-", "").take(16)}"
+        callPc { h, pref, port, tok -> remote.sendMessage(h, pref, port, tok, id, text, agent, model, effort, attachments, msgId) }
             .onSuccess {
                 onSent()
                 loadSessionDetail(id)
                 refreshSessionsOnly(false)
             }
-            .onFailure { emitError(it) }
+            .onFailure { err ->
+                if (PromptOutboxStore.isTransientNetworkError(err)) {
+                    _outbox.value = outboxStore.enqueue(
+                        OutboxEntry(
+                            id = msgId,
+                            chatId = id,
+                            isRoom = false,
+                            text = text,
+                            agent = agent,
+                            model = model,
+                            effort = effort,
+                            attachments = attachments,
+                        ),
+                    )
+                    onSent()
+                    _toast.tryEmit(app.getString(R.string.outbox_queued_toast))
+                } else {
+                    emitError(err)
+                }
+            }
     }
 
-    fun sendRoomMessage(roomId: String, text: String, targets: List<String>? = null, onSent: () -> Unit = {}) = runAction {
-        callPc { h, pref, port, tok -> remote.sendRoomMessage(h, pref, port, tok, roomId, text, targets) }
+    fun sendRoomMessage(
+        roomId: String, text: String, targets: List<String>? = null,
+        attachments: List<String> = emptyList(),
+        onSent: () -> Unit = {},
+    ) = runAction {
+        val msgId = "m_${UUID.randomUUID().toString().replace("-", "").take(16)}"
+        callPc { h, pref, port, tok -> remote.sendRoomMessage(h, pref, port, tok, roomId, text, targets, attachments, msgId) }
             .onSuccess {
                 onSent()
                 loadSessionDetail(roomId)
                 refreshSessionsOnly(false)
             }
-            .onFailure { emitError(it) }
+            .onFailure { err ->
+                if (PromptOutboxStore.isTransientNetworkError(err)) {
+                    _outbox.value = outboxStore.enqueue(
+                        OutboxEntry(
+                            id = msgId,
+                            chatId = roomId,
+                            isRoom = true,
+                            text = text,
+                            targets = targets,
+                            attachments = attachments,
+                        ),
+                    )
+                    onSent()
+                    _toast.tryEmit(app.getString(R.string.outbox_queued_toast))
+                } else {
+                    emitError(err)
+                }
+            }
     }
 
     fun stopChat(id: String) = runAction {

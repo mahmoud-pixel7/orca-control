@@ -107,14 +107,144 @@ function renderHome() {
 
 function composerHtml(placeholder) {
   return (
-    `<div class="composer"><div class="mention" id="mention" role="listbox" hidden></div><div class="queue" id="queue"></div>` +
+    `<div class="composer" id="composerBox"><div class="mention" id="mention" role="listbox" hidden></div><div class="queue" id="queue"></div>` +
+    `<div class="quote-bar" id="quoteBar"></div><div class="att-strip" id="attStrip"></div>` +
     `<textarea id="field" class="any" rows="1" placeholder="${esc(placeholder)}" aria-label="${esc(placeholder)}"></textarea>` +
-    `<div class="composer-bar"><div class="tools" id="tools"></div><span class="mic-slot" id="micSlot"></span><span class="row" id="sendSlot"></span></div></div>`
+    `<div class="composer-bar"><div class="tools" id="tools"></div>` +
+    `<button class="icon-btn" data-act="attach-pick" title="${esc(t('attach'))}" aria-label="${esc(t('attach'))}" type="button">${IC.clip}</button>` +
+    `<span class="mic-slot" id="micSlot"></span><span class="row" id="sendSlot"></span></div></div>`
   );
 }
 
 const chatKey = () => (S.mode === 'new' ? 'new' : S.currentId);
 const fieldMax = () => (S.mode === 'new' ? 260 : 220);
+
+function currentAttachments(key) {
+  const k = key || chatKey();
+  return S.attachments[k] || [];
+}
+
+function renderAttachments() {
+  const strip = $('#attStrip');
+  if (!strip) return;
+  const list = currentAttachments();
+  if (!list.length) {
+    paint(strip, '');
+    return;
+  }
+  paint(
+    strip,
+    list
+      .map((a, idx) => {
+        const thumb = a.isImage && a.previewUrl
+          ? `<img class="att-thumb" src="${esc(a.previewUrl)}" alt="">`
+          : `<span class="att-ic">${IC.files}</span>`;
+        return (
+          `<span class="att-chip" title="${esc(a.path || a.name)}">${thumb}` +
+          `<span class="att-name" dir="ltr">${esc(a.name)}</span>` +
+          `<button class="icon-btn att-del" data-remove-att="${idx}" title="${esc(t('attachRemove'))}" aria-label="${esc(t('attachRemove'))}" type="button">${IC.x}</button></span>`
+        );
+      })
+      .join('')
+  );
+}
+
+function renderQuoteBar() {
+  const bar = $('#quoteBar');
+  if (!bar) return;
+  const q = S.quotes[chatKey()];
+  if (!q || !q.text) {
+    paint(bar, '');
+    return;
+  }
+  paint(
+    bar,
+    `<div class="quote-card"><span class="quote-mark">${IC.quote}</span>` +
+    `<div class="quote-body"><small>${esc(q.author ? `${t('quotingLabel')} · ${q.author}` : t('quotingLabel'))}</small>` +
+    `<p class="any">${esc(q.text)}</p></div>` +
+    `<button class="icon-btn" data-act="clear-quote" title="${esc(t('clearQuote'))}" aria-label="${esc(t('clearQuote'))}" type="button">${IC.x}</button></div>`
+  );
+}
+
+function composeWithQuote(text, key) {
+  const q = S.quotes[key];
+  if (!q || !q.text) return text;
+  const quoted = q.text
+    .split(/\r?\n/)
+    .map((l) => `> ${l}`)
+    .join('\n');
+  return text ? `${quoted}\n\n${text}` : quoted;
+}
+
+function pushAttachments(key, items) {
+  if (!Array.isArray(items) || !items.length) return;
+  const list = (S.attachments[key] = S.attachments[key] || []);
+  for (const it of items) {
+    if (!it || !it.path) continue;
+    if (list.some((x) => x.path === it.path)) continue;
+    list.push({
+      path: it.path,
+      name: it.name || folderName(it.path),
+      isImage: !!it.isImage,
+      sizeBytes: it.sizeBytes || 0,
+      previewUrl: it.previewUrl || '',
+    });
+  }
+  if (key === chatKey()) {
+    renderAttachments();
+    syncSend();
+  }
+}
+
+function readFileAsDataUrl(file) {
+  return new Promise((resolve, reject) => {
+    const r = new FileReader();
+    r.onload = () => resolve(String(r.result || ''));
+    r.onerror = () => reject(new Error('READ_FAILED'));
+    r.readAsDataURL(file);
+  });
+}
+
+async function uploadBrowserFiles(fileList) {
+  const files = Array.from(fileList || []);
+  if (!files.length) return;
+  const key = chatKey();
+  const added = [];
+  for (const file of files) {
+    if (file.size > 15 * 1024 * 1024) {
+      toast(t('attachTooBig'), true);
+      continue;
+    }
+    try {
+      const dataUrl = await readFileAsDataUrl(file);
+      const name = file.name || (file.type && file.type.startsWith('image/') ? `pasted.${file.type.split('/')[1] || 'png'}` : 'attachment.bin');
+      const res = await invoke('upload_attachment', { name, dataBase64: dataUrl });
+      if (res && res.path) {
+        res.previewUrl = res.isImage ? dataUrl : '';
+        added.push(res);
+      }
+    } catch (err) {
+      toast(friendlyError(err) || t('attachFailed'), true);
+    }
+  }
+  pushAttachments(key, added);
+}
+
+async function pickAttachmentsDialog() {
+  const key = chatKey();
+  const initial = S.mode === 'chat' ? (S.detail && S.detail.workspacePath) || S.workspace : S.workspace;
+  const items = await attempt(() => invoke('pick_attachments', { initial: initial || null }));
+  if (!Array.isArray(items) || !items.length) return;
+  for (const it of items) {
+    if (it.isImage && it.path) {
+      try {
+        const imgRes = await invoke('read_chat_image', { sessionId: null, src: it.path, workspacePath: null });
+        if (imgRes && imgRes.dataUrl) it.previewUrl = imgRes.dataUrl;
+      } catch (_) {}
+    }
+  }
+  pushAttachments(key, items);
+}
 
 function wireComposer() {
   const field = $('#field');
@@ -128,13 +258,62 @@ function wireComposer() {
   });
   field.addEventListener('click', suggestMentions);
   field.addEventListener('blur', closeMentions);
+  field.addEventListener('paste', (e) => {
+    const items = e.clipboardData && e.clipboardData.items;
+    if (!items) return;
+    const files = [];
+    for (const it of items) {
+      if (it.kind === 'file') {
+        const f = it.getAsFile();
+        if (f) files.push(f);
+      }
+    }
+    if (files.length) {
+      e.preventDefault();
+      uploadBrowserFiles(files);
+    }
+  });
   field.addEventListener('keydown', (e) => {
     if (mentionKey(e)) return;
     if (e.key !== 'Enter' || e.shiftKey || e.isComposing || e.keyCode === 229) return;
     e.preventDefault();
     sendNow();
   });
+  const dropHost = $('#canvas');
+  if (dropHost && !dropHost._dropWired) {
+    dropHost._dropWired = true;
+    let dragDepth = 0;
+    dropHost.addEventListener('dragenter', (e) => {
+      if (!e.dataTransfer || !Array.from(e.dataTransfer.types || []).includes('Files')) return;
+      if (!$('#field')) return;
+      e.preventDefault();
+      dragDepth += 1;
+      dropHost.classList.add('drop-active');
+    });
+    dropHost.addEventListener('dragover', (e) => {
+      if (!e.dataTransfer || !Array.from(e.dataTransfer.types || []).includes('Files')) return;
+      if (!$('#field')) return;
+      e.preventDefault();
+      e.dataTransfer.dropEffect = 'copy';
+    });
+    dropHost.addEventListener('dragleave', () => {
+      dragDepth = Math.max(0, dragDepth - 1);
+      if (!dragDepth) dropHost.classList.remove('drop-active');
+    });
+    dropHost.addEventListener('drop', (e) => {
+      dragDepth = 0;
+      dropHost.classList.remove('drop-active');
+      if (!$('#field')) return;
+      const files = e.dataTransfer && e.dataTransfer.files;
+      if (files && files.length) {
+        e.preventDefault();
+        uploadBrowserFiles(files);
+      }
+    });
+  }
   autosize(field, fieldMax());
+  renderQuoteBar();
+  renderAttachments();
   renderMic();
   syncSend();
 }
@@ -182,9 +361,12 @@ const busyInFolder = (path, exceptId) =>
   (S.sessions || []).find((x) => x.id !== exceptId && x.state === 'working' && samePath(x.workspacePath, path));
 
 async function startConversation() {
-  const prompt = (S.drafts.new || '').trim();
+  const rawPrompt = (S.drafts.new || '').trim();
+  const prompt = composeWithQuote(rawPrompt, 'new');
+  const atts = currentAttachments('new').slice();
+  const attPaths = atts.map((a) => a.path);
   if (S.starting) return;
-  if (!prompt) return toast(t('errEmpty'), true);
+  if (!prompt && !attPaths.length) return toast(t('errEmpty'), true);
   if (!S.picked.length) return toast(t('errNoAgents'), true);
   if (!orcaUp()) return toast(t('errOrcaDown'), true);
 
@@ -196,22 +378,25 @@ async function startConversation() {
   const [first] = S.picked;
   const res = await attempt(() =>
     S.picked.length === 1
-      ? invoke('launch_session', { agent: first.agent, workspace: S.workspace || null, prompt, model: first.model || null, effort: first.effort || null })
+      ? invoke('launch_session', { agent: first.agent, workspace: S.workspace || null, prompt, model: first.model || null, effort: first.effort || null, attachments: attPaths.length ? attPaths : null })
       : invoke('create_room', {
           participants: S.picked.map((p) => ({ agent: p.agent, model: p.model || null, effort: p.effort || null, role: p.role === 'lead' ? 'lead' : 'advisor' })),
           workspace: S.workspace || null,
           prompt,
           mode: S.roomMode,
           autoExecute: S.roomMode !== 'parallel' && S.autoRun,
+          attachments: attPaths.length ? attPaths : null,
         })
   );
   S.starting = false;
   if (!res) return syncSend();
   savePick();
-  if ((S.drafts.new || '').trim() === prompt) saveDraft('new', '');
+  if ((S.drafts.new || '').trim() === rawPrompt) saveDraft('new', '');
+  delete S.attachments.new;
+  delete S.quotes.new;
   showWarnings(res);
   S.prefs = Object.assign({}, S.prefs, { lastWorkspace: S.workspace });
-  addPending(res.id, prompt, 0);
+  addPending(res.id, prompt || atts.map((a) => a.name).join(', '), 0);
   refreshSessions(false);
   // The person may have moved on to another chat while this one was starting
   if (S.mode === 'new') openChat(res.id);

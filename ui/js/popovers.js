@@ -218,6 +218,26 @@ const PANELS = {
     );
   },
 
+  'my-msgs'() {
+    const d = S.detail;
+    const mine = (d && d.items ? d.items : [])
+      .map((it, idx) => ({ it, idx }))
+      .filter(({ it }) => it && it.type === 'message' && it.role === 'user' && String(it.text || '').trim());
+    if (!mine.length) return `<h2>${esc(t('jumpMyMsgs'))}</h2><p class="hint">${esc(t('noMyMsgs'))}</p>`;
+    return (
+      `<h2>${esc(t('jumpMyMsgs'))} (${mine.length})</h2><div class="menu my-msgs-menu">` +
+      mine
+        .reverse()
+        .map(({ it, idx }) => {
+          const snippet = String(it.text || '').trim().replace(/\s+/g, ' ').slice(0, 80);
+          const tm = it.at ? `<small class="hint">${esc(fmtClock(it.at))}</small>` : '';
+          return `<button data-jump-msg="${idx}" type="button"><span class="grow any">${esc(snippet)}</span>${tm}</button>`;
+        })
+        .join('') +
+      '</div>'
+    );
+  },
+
   room(p) {
     const d = S.detail;
     if (!p.draft) p.draft = { chainEnabled: d.chainEnabled, deputies: (d.leaderChain || []).slice() };

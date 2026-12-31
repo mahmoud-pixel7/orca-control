@@ -132,18 +132,67 @@ const ACTIONS = {
     renderSidebar();
   },
   'refresh-limits': async () => {
+    if (S.spin.limits) return;
+    S.spin.limits = true;
     $('#limits')._busy = true;
     renderLimits();
-    await refreshState(true);
+    await Promise.all([refreshState(true), sleep(450)]);
+    S.spin.limits = false;
     $('#limits')._busy = false;
     renderLimits();
+  },
+  'refresh-sidebar': async () => {
+    if (S.spin.side) return;
+    S.spin.side = true;
+    renderChrome();
+    await Promise.all([refreshSessions(true), refreshState(true), sleep(450)]);
+    S.spin.side = false;
+    renderChrome();
+  },
+  'refresh-chat': async () => {
+    if (S.spin.chat || S.mode !== 'chat') return;
+    S.spin.chat = true;
+    renderHead();
+    await Promise.all([reloadDetail(), refreshSessions(false), sleep(450)]);
+    S.spin.chat = false;
+    renderHead();
   },
   'refresh-all': async () => {
     closePopover();
     S.models = {};
-    await Promise.all([refreshState(true), refreshSessions(true)]);
+    S.spin.side = true;
+    S.spin.limits = true;
+    renderChrome();
+    renderLimits();
+    await Promise.all([refreshState(true), refreshSessions(true), sleep(450)]);
     if (S.mode === 'chat') await reloadDetail();
+    S.spin.side = false;
+    S.spin.limits = false;
+    renderChrome();
+    renderLimits();
     toast(t('refreshed'));
+  },
+  'attach-pick': pickAttachmentsDialog,
+  'clear-quote': () => {
+    delete S.quotes[chatKey()];
+    renderQuoteBar();
+    syncSend();
+  },
+  'quote-selection': quoteCurrentSelection,
+  'toggle-search': () => toggleChatSearch(),
+  'close-search': () => toggleChatSearch(false),
+  'find-prev': () => stepChatSearch(-1),
+  'find-next': () => stepChatSearch(1),
+  'toggle-files': toggleFilesDrawer,
+  'close-files': () => {
+    S.filesDrawer.open = false;
+    renderHead();
+    renderFilesDrawer();
+  },
+  'refresh-files': loadSessionFiles,
+  'open-workspace-folder': () => {
+    const ws = (S.filesDrawer.data && S.filesDrawer.data.workspacePath) || (S.detail && S.detail.workspacePath);
+    if (ws) attempt(() => invoke('open_path_in_explorer', { path: ws }));
   },
   'test-notification': async (el) => {
     const res = await attempt(() => invoke('test_notification'), el);
@@ -305,6 +354,27 @@ document.addEventListener('click', async (e) => {
     const targets = bodies.length ? bodies : $$('.md', node);
     return copyText(targets.map((x) => x.innerText).join('\n\n'), el);
   }
+  if ('quoteMsg' in d) {
+    const node = el.closest('.said');
+    const bodies = $$('.md.msg-body', node);
+    const targets = bodies.length ? bodies : $$('.md', node);
+    const txt = targets.map((x) => x.innerText).join('\n').trim();
+    return setQuoteForCurrent(txt, d.author || '');
+  }
+  if (d.branchMsg != null) return branchFromMessage(Number(d.branchMsg));
+  if (d.jumpMsg != null) return jumpToMessageIndex(Number(d.jumpMsg));
+  if (d.removeAtt != null) {
+    const key = chatKey();
+    const list = S.attachments[key];
+    if (Array.isArray(list)) {
+      list.splice(Number(d.removeAtt), 1);
+      renderAttachments();
+      syncSend();
+    }
+    return;
+  }
+  if (d.previewFile) return openFilePreviewModal(d.previewFile);
+  if (d.revealFile) return attempt(() => invoke('open_path_in_explorer', { path: d.revealFile }));
   if (d.pop) return openPopover(el, d.pop, d.arg);
   if (d.openId) return openChat(d.openId);
   if (d.act) return ACTIONS[d.act](el);
@@ -417,10 +487,14 @@ document.addEventListener('keydown', (e) => {
   const mod = e.ctrlKey || e.metaKey;
   if (e.key === 'Escape' && !e.defaultPrevented) {
     if (S.popover) closePopover();
+    else if (S.chatSearch.open) toggleChatSearch(false);
     else if (S.hex.state === 'recording') cancelMic();
   } else if (e.key === 'Enter' && e.target.id === 'folderInput') {
     e.target.blur();
     closePopover();
+  } else if (mod && e.code === 'KeyF' && S.mode === 'chat') {
+    e.preventDefault();
+    toggleChatSearch(true);
   } else if (mod && e.code === 'KeyN') {
     e.preventDefault();
     showHome(true);
@@ -491,6 +565,9 @@ function listen() {
     S.mobile = await invoke('mobile_status').catch(() => S.mobile);
     renderFoot();
     if (S.popover && S.popover.kind === 'mobile') renderPopover();
+  });
+  on('open-chat', ({ id }) => {
+    if (id) openChat(id);
   });
 }
 

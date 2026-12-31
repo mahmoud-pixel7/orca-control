@@ -33,6 +33,12 @@ const IC = {
   copy: svg('<rect x="8.5" y="8.5" width="11" height="11" rx="2"/><path d="M15.5 8.5v-2a2 2 0 0 0-2-2h-7a2 2 0 0 0-2 2v7a2 2 0 0 0 2 2h2"/>', 14),
   more: svg('<circle cx="5.5" cy="12" r="1.2" fill="currentColor"/><circle cx="12" cy="12" r="1.2" fill="currentColor"/><circle cx="18.5" cy="12" r="1.2" fill="currentColor"/>'),
   phone: svg('<rect x="7" y="2.5" width="10" height="19" rx="2.3"/><path d="M11 18.2h2"/>', 15),
+  clip: svg('<path d="M21.4 11.1l-9.2 9.2a6 6 0 0 1-8.5-8.5l9.2-9.2a4 4 0 0 1 5.6 5.6l-9.2 9.2a2 2 0 0 1-2.8-2.8l8.5-8.5"/>', 15),
+  quote: svg('<path d="M9 10H5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h3a2 2 0 0 1 2 2v5a5 5 0 0 1-5 5M21 10h-4a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h3a2 2 0 0 1 2 2v5a5 5 0 0 1-5 5"/>', 14),
+  files: svg('<path d="M14 2.5H7a2 2 0 0 0-2 2v15a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V7.5z"/><path d="M14 2.5v5h5M9 13h6M9 17h4"/>', 15),
+  branch: svg('<circle cx="6" cy="6" r="2.5"/><circle cx="6" cy="18" r="2.5"/><circle cx="18" cy="10" r="2.5"/><path d="M6 8.5v7M8.5 6H13a5 5 0 0 1 5 1.5"/>', 14),
+  list: svg('<path d="M8 6h12M8 12h12M8 18h12M4 6h.01M4 12h.01M4 18h.01"/>', 15),
+  prev: svg('<path d="M6 14.5l6-6 6 6"/>', 14),
 };
 
 /* ---------- Things remembered on this computer ---------- */
@@ -87,6 +93,11 @@ const S = {
   hex: { state: 'idle', targetId: null, chatId: null, startedAt: 0, timer: null, level: 0 },
   mobile: null,
   popover: null,
+  attachments: {}, // chatKey -> [{ path, name, isImage, sizeBytes, previewUrl }]
+  quotes: {}, // chatKey -> { text, author }
+  chatSearch: { open: false, query: '', matches: [], index: 0 },
+  filesDrawer: { open: false, loading: false, data: null },
+  spin: { side: false, limits: false, chat: false },
 };
 
 function t(key, ...args) {
@@ -149,6 +160,7 @@ const ERROR_TEXT = {
   CODEX_THREAD_LOCKED: 'errCodexLocked',
   CODEX_CHAT_BUSY: 'errCodexBusy',
   CODEX_SESSION_INVALID: 'errCodexGone',
+  ATTACHMENT_TOO_LARGE: 'attachTooBig',
 };
 
 function friendlyError(err) {
@@ -228,23 +240,41 @@ function fmtReset(ms) {
   const d = new Date(Number(ms));
   const now = new Date();
   const clock = fmtClock(ms);
-  let day = fmtDate(ms, { weekday: 'short' });
+  let day = fmtDate(ms, { weekday: 'short', day: 'numeric', month: 'short' });
   if (d.toDateString() === now.toDateString()) day = t('today');
   else if (new Date(now.getTime() + 864e5).toDateString() === d.toDateString()) day = t('tomorrow');
   const mins = Math.round((d - now) / 6e4);
   const left = mins > 0 ? ` · ${t('inDur', Math.floor(mins / 1440), Math.floor((mins % 1440) / 60), mins % 60)}` : '';
-  return `${day} ${clock}${left}`;
+  return `${day} · ${clock}${left}`;
 }
 
-/** When a limit starts over, as short as it can be said: "2:19 PM", "Sun 4:41 AM". */
+/** When a limit starts over, concise yet clear with date when beyond tomorrow. */
 function fmtResetShort(ms) {
   if (!ms || ms < Date.now()) return '';
-  const day = new Date(Number(ms)).toDateString();
+  const d = new Date(Number(ms));
+  const day = d.toDateString();
   const clock = fmtClock(ms);
   if (day === new Date().toDateString()) return clock;
-  // "Tomorrow" is too long a word for this place in English
   if (S.lang === 'ar' && day === new Date(Date.now() + 864e5).toDateString()) return `${t('tomorrow')} ${clock}`;
-  return `${fmtDate(ms, { weekday: 'short' })} ${clock}`;
+  return `${fmtDate(ms, { weekday: 'short', day: 'numeric', month: 'short' })} · ${clock}`;
+}
+
+function dayKey(ms) {
+  if (!ms) return '';
+  const d = new Date(Number(ms));
+  return `${d.getFullYear()}-${d.getMonth() + 1}-${d.getDate()}`;
+}
+
+function dayDividerLabel(ms) {
+  if (!ms) return '';
+  const d = new Date(Number(ms));
+  const now = new Date();
+  if (d.toDateString() === now.toDateString()) return t('today');
+  if (d.toDateString() === new Date(now.getTime() - 864e5).toDateString()) return t('yesterday');
+  const opts = d.getFullYear() === now.getFullYear()
+    ? { weekday: 'short', day: 'numeric', month: 'short' }
+    : { day: 'numeric', month: 'short', year: 'numeric' };
+  return fmtDate(ms, opts);
 }
 
 function fmtElapsed(ms) {

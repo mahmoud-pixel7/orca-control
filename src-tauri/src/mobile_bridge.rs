@@ -39,7 +39,7 @@ use uuid::Uuid;
 const OFFER_TTL_MS: i64 = 10 * 60 * 1000;
 const PAIR_WINDOW_MS: i64 = 5 * 60 * 1000;
 const MAX_PAIR_FAILURES: u32 = 5;
-const MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
+const MAX_BODY_BYTES: usize = 24 * 1024 * 1024;
 const LAST_SEEN_PERSIST_MS: i64 = 60_000;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1008,21 +1008,40 @@ fn dispatch_command(cmd: &str, args: &Value) -> Result<Value, (u16, String)> {
         "list_folders" => Ok(list_folders(arg_str(args, "path"))),
         "launch_session" => {
             let agent = req_str(args, "agent")?;
-            let prompt = req_str(args, "prompt")?;
+            let prompt = arg_str(args, "prompt").unwrap_or("");
             let workspace = arg_str(args, "workspace");
             let model = arg_str(args, "model");
             let effort = arg_str(args, "effort");
+            let attachments: Vec<String> = args
+                .get("attachments")
+                .and_then(|v| serde_json::from_value(v.clone()).ok())
+                .unwrap_or_default();
+            let client_msg_id = arg_str(args, "clientMessageId")
+                .or_else(|| arg_str(args, "client_message_id"));
+            if let Some(hit) = sessions::check_idempotent_send(client_msg_id) {
+                return Ok(hit);
+            }
+            let full_prompt = sessions::format_prompt_with_attachments(prompt, &attachments, false);
+            if full_prompt.trim().is_empty() {
+                return Err((400, "EMPTY_PROMPT".to_string()));
+            }
+            let op_id = client_msg_id
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(orca_rpc::new_operation_id);
             let res = sessions::launch_orca_session(
                 agent,
                 workspace,
-                prompt,
+                &full_prompt,
                 model,
                 effort,
-                &orca_rpc::new_operation_id(),
+                &op_id,
             )
             .map_err(map_err)?;
+            sessions::record_idempotent_send(client_msg_id, &res);
             if let Some(sid) = res.get("sessionId").and_then(|v| v.as_str()) {
-                let title = orca_rpc::truncate_clean(prompt.trim(), 70);
+                let title = orca_rpc::truncate_clean(full_prompt.trim(), 70);
                 let msg_id = res
                     .get("messageId")
                     .and_then(|v| v.as_str())
@@ -1033,34 +1052,61 @@ fn dispatch_command(cmd: &str, args: &Value) -> Result<Value, (u16, String)> {
         }
         "send_message" => {
             let id = req_str(args, "id")?;
-            let text = req_str(args, "text")?;
+            let text = arg_str(args, "text").unwrap_or("");
             let agent = arg_str(args, "agent");
             let model = arg_str(args, "model");
             let effort = arg_str(args, "effort");
+            let attachments: Vec<String> = args
+                .get("attachments")
+                .and_then(|v| serde_json::from_value(v.clone()).ok())
+                .unwrap_or_default();
+            let client_msg_id = arg_str(args, "clientMessageId")
+                .or_else(|| arg_str(args, "client_message_id"));
+            if let Some(hit) = sessions::check_idempotent_send(client_msg_id) {
+                return Ok(hit);
+            }
             if crate::codex_direct::is_codex_chat_id(id) {
                 auto_continue::notify_user_took_over(id);
-                return crate::codex_direct::send_direct_message(id, text, model, effort)
-                    .map_err(map_err);
+                let res = crate::codex_direct::send_direct_message_with_attachments(
+                    id,
+                    text,
+                    model,
+                    effort,
+                    &attachments,
+                )
+                .map_err(map_err)?;
+                sessions::record_idempotent_send(client_msg_id, &res);
+                return Ok(res);
             }
             if let Ok(sid) = sessions::parse_orca_session_id(id) {
                 auto_continue::notify_user_took_over(&sid);
             }
+            let full_text = sessions::format_prompt_with_attachments(text, &attachments, false);
+            if full_text.trim().is_empty() {
+                return Err((400, "EMPTY_PROMPT".to_string()));
+            }
+            let op_id = client_msg_id
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(orca_rpc::new_operation_id);
             let res = sessions::send_orca_message(
                 id,
-                text,
+                &full_text,
                 agent,
                 model,
                 effort,
-                &orca_rpc::new_operation_id(),
+                &op_id,
             )
             .map_err(map_err)?;
+            sessions::record_idempotent_send(client_msg_id, &res);
             if let Some(sid) = res.get("sessionId").and_then(|v| v.as_str()) {
                 let ag = res
                     .get("agent")
                     .and_then(|v| v.as_str())
                     .unwrap_or("agent")
                     .to_string();
-                let title = orca_rpc::truncate_clean(text.trim(), 70);
+                let title = orca_rpc::truncate_clean(full_text.trim(), 70);
                 let msg_id = res
                     .get("messageId")
                     .and_then(|v| v.as_str())
@@ -1075,22 +1121,52 @@ fn dispatch_command(cmd: &str, args: &Value) -> Result<Value, (u16, String)> {
             )
             .map_err(|e| (400, e.to_string()))?;
             let workspace = arg_str(args, "workspace").map(str::to_string);
-            let prompt = req_str(args, "prompt")?.to_string();
+            let prompt = arg_str(args, "prompt").unwrap_or("");
             let mode = arg_str(args, "mode").map(str::to_string);
             let auto_execute = arg_bool(args, "autoExecute").or_else(|| arg_bool(args, "auto_execute"));
-            rooms::create_room(participants, workspace, prompt, mode, auto_execute).map_err(map_err)
+            let attachments: Vec<String> = args
+                .get("attachments")
+                .and_then(|v| serde_json::from_value(v.clone()).ok())
+                .unwrap_or_default();
+            let client_msg_id = arg_str(args, "clientMessageId")
+                .or_else(|| arg_str(args, "client_message_id"));
+            if let Some(hit) = sessions::check_idempotent_send(client_msg_id) {
+                return Ok(hit);
+            }
+            let full_prompt = sessions::format_prompt_with_attachments(prompt, &attachments, false);
+            if full_prompt.trim().is_empty() {
+                return Err((400, "EMPTY_PROMPT".to_string()));
+            }
+            let res = rooms::create_room(participants, workspace, full_prompt, mode, auto_execute).map_err(map_err)?;
+            sessions::record_idempotent_send(client_msg_id, &res);
+            Ok(res)
         }
         "send_room_message" => {
             let room_id = arg_str(args, "roomId")
                 .or_else(|| arg_str(args, "room_id"))
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| (400, "Missing roomId".to_string()))?;
-            let text = req_str(args, "text")?.to_string();
+            let text = arg_str(args, "text").unwrap_or("");
             let targets: Option<Vec<String>> = args
                 .get("targetAgents")
                 .or_else(|| args.get("target_agents"))
                 .and_then(|v| serde_json::from_value(v.clone()).ok());
-            rooms::send_room_message(room_id, text, targets).map_err(map_err)
+            let attachments: Vec<String> = args
+                .get("attachments")
+                .and_then(|v| serde_json::from_value(v.clone()).ok())
+                .unwrap_or_default();
+            let client_msg_id = arg_str(args, "clientMessageId")
+                .or_else(|| arg_str(args, "client_message_id"));
+            if let Some(hit) = sessions::check_idempotent_send(client_msg_id) {
+                return Ok(hit);
+            }
+            let full_text = sessions::format_prompt_with_attachments(text, &attachments, false);
+            if full_text.trim().is_empty() {
+                return Err((400, "EMPTY_PROMPT".to_string()));
+            }
+            let res = rooms::send_room_message(room_id, full_text, targets).map_err(map_err)?;
+            sessions::record_idempotent_send(client_msg_id, &res);
+            Ok(res)
         }
         "update_room_participant" => {
             let room_id = arg_str(args, "roomId")
@@ -1309,6 +1385,23 @@ fn dispatch_command(cmd: &str, args: &Value) -> Result<Value, (u16, String)> {
                 .map_err(|_| (400, "INVALID_AUDIO_BASE64".to_string()))?;
             hex_dictation::transcribe_audio_bytes(&audio_bytes, ext, lang)
                 .map_err(|e| (503, e))
+        }
+        "upload_attachment" => {
+            let name = arg_str(args, "name").unwrap_or("attachment.bin");
+            let b64 = arg_str(args, "dataBase64")
+                .or_else(|| arg_str(args, "data_base64"))
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| (400, "Missing dataBase64".to_string()))?;
+            sessions::save_attachment_base64(name, b64).map_err(map_err)
+        }
+        "get_session_files" => {
+            let id = req_str(args, "id")?;
+            sessions::get_session_files(id).map_err(map_err)
+        }
+        "read_session_file" => {
+            let id = req_str(args, "id")?;
+            let path = req_str(args, "path")?;
+            sessions::read_session_file(id, path).map_err(|e| (404, e))
         }
         _ => Err((404, format!("Unknown command: {cmd}"))),
     }

@@ -26,17 +26,29 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.CallSplit
+import androidx.compose.material.icons.automirrored.rounded.FormatListBulleted
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowLeft
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.rounded.AlternateEmail
 import androidx.compose.material.icons.rounded.ArrowUpward
 import androidx.compose.material.icons.rounded.Autorenew
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.CloudOff
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Delete
+import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.Edit
+import androidx.compose.material.icons.rounded.FolderOpen
+import androidx.compose.material.icons.rounded.FormatQuote
 import androidx.compose.material.icons.rounded.GroupAdd
+import androidx.compose.material.icons.rounded.Image
+import androidx.compose.material.icons.rounded.KeyboardArrowDown
+import androidx.compose.material.icons.rounded.KeyboardArrowUp
 import androidx.compose.material.icons.rounded.MoreVert
+import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.Checkbox
@@ -52,10 +64,12 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -89,8 +103,15 @@ import com.mahmoud.orcacontrol.core.model.PcVoiceStatus
 import com.mahmoud.orcacontrol.core.model.PendingPrompt
 import com.mahmoud.orcacontrol.core.model.RoomParticipant
 import com.mahmoud.orcacontrol.core.model.SessionDetail
+import com.mahmoud.orcacontrol.core.model.SessionFileEntry
+import com.mahmoud.orcacontrol.core.model.SessionFilePreview
+import com.mahmoud.orcacontrol.core.model.SessionFilesResult
+import com.mahmoud.orcacontrol.core.model.UploadedAttachment
 import com.mahmoud.orcacontrol.core.model.VisualDocument
+import com.mahmoud.orcacontrol.data.outbox.OutboxEntry
 import com.mahmoud.orcacontrol.ui.components.AgentMark
+import com.mahmoud.orcacontrol.ui.components.AttachButtonWithMenu
+import com.mahmoud.orcacontrol.ui.components.AttachmentChipsStrip
 import com.mahmoud.orcacontrol.ui.components.ChatImageCard
 import com.mahmoud.orcacontrol.ui.components.ChatImageThumb
 import com.mahmoud.orcacontrol.ui.components.MarkdownBlock
@@ -101,31 +122,51 @@ import com.mahmoud.orcacontrol.ui.components.OrcaNavRow
 import com.mahmoud.orcacontrol.ui.components.OrcaPrimaryButton
 import com.mahmoud.orcacontrol.ui.components.OrcaSegmentedControl
 import com.mahmoud.orcacontrol.ui.components.OrcaSwitchRow
+import com.mahmoud.orcacontrol.ui.components.SpinningRefreshButton
 import com.mahmoud.orcacontrol.ui.components.StatusDot
 import com.mahmoud.orcacontrol.ui.components.VoiceMicButton
 import com.mahmoud.orcacontrol.ui.components.VoiceStatusBanner
+import com.mahmoud.orcacontrol.ui.components.dayKey
+import com.mahmoud.orcacontrol.ui.components.fmtDayDivider
+import com.mahmoud.orcacontrol.ui.components.fmtResetSmart
+import com.mahmoud.orcacontrol.ui.components.rememberAttachmentPicker
 import com.mahmoud.orcacontrol.ui.components.rememberVoiceBinding
 import com.mahmoud.orcacontrol.ui.theme.LocalOrcaColors
 import com.mahmoud.orcacontrol.ui.theme.OrcaType
 import com.mahmoud.orcacontrol.voice.VoiceRouting
 import com.mahmoud.orcacontrol.voice.VoiceUiState
+import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
+
+private sealed interface TranscriptRow {
+    data class DayDivider(val key: String, val at: Long) : TranscriptRow
+    data class Item(val itemIndex: Int, val item: ChatItem) : TranscriptRow
+}
 
 @Composable
 fun ChatScreen(
     detail: SessionDetail?,
     loading: Boolean,
+    refreshing: Boolean,
     appState: AppStateSnapshot,
     models: Map<String, AgentModelsCatalog>,
     prefs: AppPreferences,
     connection: ConnectionState,
     pcVoiceStatus: PcVoiceStatus,
+    outbox: List<OutboxEntry>,
     busy: Boolean,
     onBack: () -> Unit,
+    onRefresh: () -> Unit,
     onEnsureModels: (String) -> Unit,
-    onSendSingle: (text: String, agent: String?, model: String?, effort: String?) -> Unit,
-    onSendRoom: (text: String, targets: List<String>?) -> Unit,
+    onSendSingle: (text: String, agent: String?, model: String?, effort: String?, attachments: List<String>) -> Unit,
+    onSendRoom: (text: String, targets: List<String>?, attachments: List<String>) -> Unit,
+    onRetryOutbox: (String) -> Unit,
+    onCancelOutbox: (String) -> Unit,
+    onUploadAttachment: suspend (name: String, bytes: ByteArray) -> Result<UploadedAttachment>,
+    onLoadSessionFiles: suspend () -> Result<SessionFilesResult>,
+    onReadSessionFile: suspend (path: String) -> Result<SessionFilePreview>,
+    onBranchMessage: (prompt: String, workspace: String?, agent: String?) -> Unit,
     onStop: () -> Unit,
     onRename: (String) -> Unit,
     onDeleteRoom: () -> Unit,
@@ -151,7 +192,11 @@ fun ChatScreen(
 ) {
     val colors = LocalOrcaColors.current
     val listState = rememberLazyListState()
+    val scope = rememberCoroutineScope()
     var inputText by rememberSaveable(detail?.id) { mutableStateOf("") }
+    val attachments = remember(detail?.id) { mutableStateListOf<UploadedAttachment>() }
+    var quotedExcerpt by remember(detail?.id) { mutableStateOf<Pair<String, String>?>(null) }
+
     val voice = rememberVoiceBinding(
         prefs = prefs,
         connection = connection,
@@ -162,6 +207,14 @@ fun ChatScreen(
         onPermissionChanged = onRefreshPermissions,
     )
     val voiceState by voice.controller.state.collectAsStateWithLifecycle()
+
+    val attachmentPicker = rememberAttachmentPicker(
+        onUpload = onUploadAttachment,
+        onAdded = { att -> if (attachments.none { it.path == att.path }) attachments.add(att) },
+        onToast = onVoiceToast,
+        onPermissionChanged = onRefreshPermissions,
+    )
+
     var menuExpanded by remember { mutableStateOf(false) }
     var showRename by remember { mutableStateOf(false) }
     var showDelete by remember { mutableStateOf(false) }
@@ -170,6 +223,14 @@ fun ChatScreen(
     var showAddAgent by remember { mutableStateOf(false) }
     var editingMember by remember { mutableStateOf<RoomParticipant?>(null) }
     var showMentionPicker by remember { mutableStateOf(false) }
+
+    // Search, Jump, & Changed Files state
+    var showSearch by rememberSaveable(detail?.id) { mutableStateOf(false) }
+    var searchQuery by rememberSaveable(detail?.id) { mutableStateOf("") }
+    var searchCursor by remember { mutableIntStateOf(0) }
+    var showMyMessages by remember { mutableStateOf(false) }
+    var showFilesDialog by remember { mutableStateOf(false) }
+    var previewFileEntry by remember { mutableStateOf<SessionFileEntry?>(null) }
 
     // Single-chat override state
     var selAgent by rememberSaveable(detail?.id) { mutableStateOf("") }
@@ -181,29 +242,69 @@ fun ChatScreen(
         if (effectiveAgent.isNotBlank()) onEnsureModels(effectiveAgent)
     }
 
-    val itemCount = (detail?.items?.size ?: 0) + (detail?.pendingPrompts?.size ?: 0)
-    LaunchedEffect(detail?.id, itemCount) {
-        if (itemCount > 0) {
-            runCatching { listState.animateScrollToItem(itemCount - 1) }
+    val transcriptRows = remember(detail?.items) {
+        val raw = detail?.items.orEmpty()
+        buildList<TranscriptRow> {
+            var lastDay = ""
+            raw.forEachIndexed { idx, item ->
+                if (item.at > 0L) {
+                    val dk = dayKey(item.at)
+                    if (dk.isNotEmpty() && dk != lastDay) {
+                        add(TranscriptRow.DayDivider(dk, item.at))
+                        lastDay = dk
+                    }
+                }
+                add(TranscriptRow.Item(idx, item))
+            }
         }
     }
+
+    val searchMatches = remember(transcriptRows, searchQuery) {
+        val q = searchQuery.trim().lowercase()
+        if (q.isEmpty()) emptyList()
+        else transcriptRows.mapIndexedNotNull { rowIdx, row ->
+            if (row !is TranscriptRow.Item) return@mapIndexedNotNull null
+            val hit = row.item.text.lowercase().contains(q) ||
+                row.item.activitySteps.any { it.label.lowercase().contains(q) || it.name.lowercase().contains(q) }
+            if (hit) rowIdx else null
+        }
+    }
+
+    LaunchedEffect(searchMatches.size, searchQuery) {
+        searchCursor = if (searchMatches.isEmpty()) 0 else (searchMatches.size - 1)
+    }
+
+    val focusedMatchRow = searchMatches.getOrNull(searchCursor)
+
+    val rowCount = transcriptRows.size + (detail?.pendingPrompts?.size ?: 0)
+    LaunchedEffect(detail?.id, rowCount) {
+        if (rowCount > 0 && !showSearch) {
+            runCatching { listState.animateScrollToItem(rowCount - 1) }
+        }
+    }
+
+    val chatOutbox = remember(outbox, detail?.id) {
+        val cid = detail?.id ?: return@remember emptyList()
+        outbox.filter { it.chatId == cid }
+    }
+    val branchReadyToast = stringResource(R.string.branch_ready_toast)
 
     Column(Modifier.fillMaxSize().imePadding()) {
         // Apple Navigation Top Bar
         Row(
             Modifier.fillMaxWidth().background(colors.surface)
-                .padding(start = 4.dp, end = 8.dp, top = 6.dp, bottom = 8.dp),
+                .padding(start = 4.dp, end = 6.dp, top = 6.dp, bottom = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Box(
-                Modifier.size(40.dp).clip(CircleShape).clickable(role = Role.Button, onClick = onBack),
+                Modifier.size(38.dp).clip(CircleShape).clickable(role = Role.Button, onClick = onBack),
                 contentAlignment = Alignment.Center,
             ) {
-                Icon(Icons.AutoMirrored.Rounded.KeyboardArrowLeft, stringResource(R.string.back), tint = colors.live, modifier = Modifier.size(30.dp))
+                Icon(Icons.AutoMirrored.Rounded.KeyboardArrowLeft, stringResource(R.string.back), tint = colors.live, modifier = Modifier.size(28.dp))
             }
             if (detail != null && !detail.isRoom) {
-                AgentMark(detail.agent, size = 28.dp)
-                Spacer(Modifier.width(8.dp))
+                AgentMark(detail.agent, size = 26.dp)
+                Spacer(Modifier.width(7.dp))
             }
             Column(Modifier.weight(1f)) {
                 Text(
@@ -224,44 +325,170 @@ fun ChatScreen(
                     }
                 }
             }
-            if (detail != null && detail.live) {
-                if (detail.isRoom) {
-                    Box(Modifier.size(38.dp).clip(CircleShape).clickable { showRoomSettings = true }, contentAlignment = Alignment.Center) {
-                        Icon(Icons.Rounded.Tune, stringResource(R.string.room_settings), tint = colors.secondary, modifier = Modifier.size(20.dp))
-                    }
-                } else {
-                    val ruleOn = detail.autoContinue?.enabled == true
-                    Box(Modifier.size(38.dp).clip(CircleShape).clickable { showAutoContinue = true }, contentAlignment = Alignment.Center) {
-                        Icon(Icons.Rounded.Autorenew, stringResource(R.string.auto_continue), tint = if (ruleOn) colors.ok else colors.secondary, modifier = Modifier.size(20.dp))
+            if (detail != null) {
+                Box(
+                    Modifier.size(34.dp).clip(CircleShape).clickable {
+                        showSearch = !showSearch
+                        if (!showSearch) searchQuery = ""
+                    },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        Icons.Rounded.Search,
+                        stringResource(R.string.chat_search_hint),
+                        tint = if (showSearch) colors.live else colors.secondary,
+                        modifier = Modifier.size(19.dp),
+                    )
+                }
+                if (detail.workspacePath.isNotBlank()) {
+                    Box(
+                        Modifier.size(34.dp).clip(CircleShape).clickable { showFilesDialog = true },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            Icons.Rounded.FolderOpen,
+                            stringResource(R.string.files_title),
+                            tint = colors.secondary,
+                            modifier = Modifier.size(19.dp),
+                        )
                     }
                 }
+                SpinningRefreshButton(
+                    refreshing = refreshing,
+                    tint = colors.secondary,
+                    size = 34.dp,
+                    iconSize = 19.dp,
+                    onClick = onRefresh,
+                )
                 Box {
-                    Box(Modifier.size(38.dp).clip(CircleShape).clickable { menuExpanded = true }, contentAlignment = Alignment.Center) {
-                        Icon(Icons.Rounded.MoreVert, null, tint = colors.secondary, modifier = Modifier.size(21.dp))
+                    val ruleOn = !detail.isRoom && detail.autoContinue?.enabled == true
+                    Box(Modifier.size(34.dp).clip(CircleShape).clickable { menuExpanded = true }, contentAlignment = Alignment.Center) {
+                        Icon(Icons.Rounded.MoreVert, null, tint = if (ruleOn) colors.ok else colors.secondary, modifier = Modifier.size(20.dp))
                     }
                     DropdownMenu(expanded = menuExpanded, onDismissRequest = { menuExpanded = false }, containerColor = colors.surface) {
                         DropdownMenuItem(
-                            text = { Text(stringResource(R.string.add_agent), color = colors.text) },
-                            leadingIcon = { Icon(Icons.Rounded.GroupAdd, null, tint = colors.text) },
-                            onClick = { menuExpanded = false; showAddAgent = true },
+                            text = { Text(stringResource(R.string.jump_my_messages), color = colors.text) },
+                            leadingIcon = { Icon(Icons.AutoMirrored.Rounded.FormatListBulleted, null, tint = colors.text) },
+                            onClick = { menuExpanded = false; showMyMessages = true },
                         )
-                        DropdownMenuItem(
-                            text = { Text(stringResource(R.string.rename), color = colors.text) },
-                            leadingIcon = { Icon(Icons.Rounded.Edit, null, tint = colors.text) },
-                            onClick = { menuExpanded = false; showRename = true },
-                        )
-                        if (detail.isRoom) {
-                            DropdownMenuItem(
-                                text = { Text(stringResource(R.string.delete_room), color = colors.danger) },
-                                leadingIcon = { Icon(Icons.Rounded.Delete, null, tint = colors.danger) },
-                                onClick = { menuExpanded = false; showDelete = true },
-                            )
+                        if (detail.live) {
+                            if (detail.isRoom) {
+                                DropdownMenuItem(
+                                    text = { Text(stringResource(R.string.room_settings), color = colors.text) },
+                                    leadingIcon = { Icon(Icons.Rounded.Tune, null, tint = colors.text) },
+                                    onClick = { menuExpanded = false; showRoomSettings = true },
+                                )
+                            } else {
+                                DropdownMenuItem(
+                                    text = { Text(stringResource(R.string.auto_continue), color = if (ruleOn) colors.ok else colors.text) },
+                                    leadingIcon = { Icon(Icons.Rounded.Autorenew, null, tint = if (ruleOn) colors.ok else colors.text) },
+                                    onClick = { menuExpanded = false; showAutoContinue = true },
+                                )
+                            }
+                            if (!detail.directCodex) {
+                                DropdownMenuItem(
+                                    text = { Text(stringResource(R.string.add_agent), color = colors.text) },
+                                    leadingIcon = { Icon(Icons.Rounded.GroupAdd, null, tint = colors.text) },
+                                    onClick = { menuExpanded = false; showAddAgent = true },
+                                )
+                                DropdownMenuItem(
+                                    text = { Text(stringResource(R.string.rename), color = colors.text) },
+                                    leadingIcon = { Icon(Icons.Rounded.Edit, null, tint = colors.text) },
+                                    onClick = { menuExpanded = false; showRename = true },
+                                )
+                            }
+                            if (detail.isRoom) {
+                                DropdownMenuItem(
+                                    text = { Text(stringResource(R.string.delete_room), color = colors.danger) },
+                                    leadingIcon = { Icon(Icons.Rounded.Delete, null, tint = colors.danger) },
+                                    onClick = { menuExpanded = false; showDelete = true },
+                                )
+                            }
                         }
                     }
                 }
             }
         }
         OrcaDivider(0.dp)
+
+        // Inline In-Chat Search Bar
+        if (showSearch && detail != null) {
+            Row(
+                Modifier.fillMaxWidth().background(colors.surface)
+                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Row(
+                    Modifier.weight(1f).clip(RoundedCornerShape(10.dp)).background(colors.raised)
+                        .padding(horizontal = 10.dp, vertical = 7.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Icon(Icons.Rounded.Search, null, tint = colors.tertiary, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Box(Modifier.weight(1f)) {
+                        if (searchQuery.isEmpty()) {
+                            Text(stringResource(R.string.chat_search_hint), style = OrcaType.footnote, color = colors.tertiary)
+                        }
+                        BasicTextField(
+                            value = searchQuery,
+                            onValueChange = { searchQuery = it },
+                            singleLine = true,
+                            textStyle = OrcaType.footnote.copy(color = colors.text, textDirection = TextDirection.Content),
+                            cursorBrush = SolidColor(colors.live),
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
+                    if (searchQuery.isNotBlank()) {
+                        Text(
+                            if (searchMatches.isEmpty()) stringResource(R.string.chat_search_no_match)
+                            else "${searchCursor + 1}/${searchMatches.size}",
+                            style = OrcaType.caption,
+                            color = if (searchMatches.isEmpty()) colors.danger else colors.secondary,
+                        )
+                    }
+                }
+                Box(
+                    Modifier.size(30.dp).clip(CircleShape).background(colors.raised)
+                        .clickable(enabled = searchMatches.isNotEmpty()) {
+                            searchCursor = if (searchCursor <= 0) searchMatches.lastIndex else searchCursor - 1
+                            searchMatches.getOrNull(searchCursor)?.let { target ->
+                                scope.launch { runCatching { listState.animateScrollToItem(target) } }
+                            }
+                        },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(Icons.Rounded.KeyboardArrowUp, null, tint = colors.text, modifier = Modifier.size(18.dp))
+                }
+                Box(
+                    Modifier.size(30.dp).clip(CircleShape).background(colors.raised)
+                        .clickable(enabled = searchMatches.isNotEmpty()) {
+                            searchCursor = if (searchCursor >= searchMatches.lastIndex) 0 else searchCursor + 1
+                            searchMatches.getOrNull(searchCursor)?.let { target ->
+                                scope.launch { runCatching { listState.animateScrollToItem(target) } }
+                            }
+                        },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(Icons.Rounded.KeyboardArrowDown, null, tint = colors.text, modifier = Modifier.size(18.dp))
+                }
+                Box(
+                    Modifier.size(30.dp).clip(CircleShape).background(colors.raised)
+                        .clickable { showMyMessages = true },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(Icons.AutoMirrored.Rounded.FormatListBulleted, stringResource(R.string.jump_my_messages), tint = colors.secondary, modifier = Modifier.size(17.dp))
+                }
+                Box(
+                    Modifier.size(30.dp).clip(CircleShape)
+                        .clickable { showSearch = false; searchQuery = "" },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(Icons.Rounded.Close, stringResource(R.string.close), tint = colors.secondary, modifier = Modifier.size(17.dp))
+                }
+            }
+            OrcaDivider(0.dp)
+        }
 
         // Room Members Strip
         if (detail != null && detail.isRoom && detail.participants.isNotEmpty()) {
@@ -307,18 +534,74 @@ fun ChatScreen(
                 contentPadding = PaddingValues(horizontal = 14.dp, vertical = 14.dp),
                 verticalArrangement = Arrangement.spacedBy(14.dp),
             ) {
-                itemsIndexed(detail.items, key = { idx, item -> "${idx}_${item.id}_${item.type}" }) { _, item ->
-                    TranscriptItemCard(
-                        item = item,
-                        defaultAgent = detail.agent,
-                        defaultSessionId = detail.sessionId,
-                        workspacePath = detail.workspacePath,
-                        busy = busy || detail.working,
-                        onDoIdeas = onDoIdeas,
-                        onLoadVisual = onLoadVisual,
-                        onLoadChatImage = onLoadChatImage,
-                        onCopied = onCopied,
-                    )
+                itemsIndexed(
+                    transcriptRows,
+                    key = { idx, row ->
+                        when (row) {
+                            is TranscriptRow.DayDivider -> "day_${row.key}_$idx"
+                            is TranscriptRow.Item -> "${row.itemIndex}_${row.item.id}_${row.item.type}"
+                        }
+                    },
+                ) { rowIdx, row ->
+                    when (row) {
+                        is TranscriptRow.DayDivider -> {
+                            val label = fmtDayDivider(
+                                ms = row.at,
+                                todayLabel = stringResource(R.string.group_today),
+                                yesterdayLabel = stringResource(R.string.group_yesterday),
+                            )
+                            Row(
+                                Modifier.fillMaxWidth().padding(vertical = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            ) {
+                                Box(Modifier.weight(1f).height(0.6.dp).background(colors.separator))
+                                Box(
+                                    Modifier.clip(RoundedCornerShape(12.dp)).background(colors.raised)
+                                        .padding(horizontal = 10.dp, vertical = 3.dp),
+                                ) {
+                                    Text(label, style = OrcaType.caption.copy(fontWeight = FontWeight.Medium), color = colors.secondary)
+                                }
+                                Box(Modifier.weight(1f).height(0.6.dp).background(colors.separator))
+                            }
+                        }
+                        is TranscriptRow.Item -> {
+                            val isSearchHit = rowIdx in searchMatches
+                            val isFocusedHit = rowIdx == focusedMatchRow
+                            val wrapMod = if (isFocusedHit) {
+                                Modifier.clip(RoundedCornerShape(14.dp)).border(1.6.dp, colors.warn, RoundedCornerShape(14.dp))
+                            } else if (isSearchHit) {
+                                Modifier.clip(RoundedCornerShape(14.dp)).border(0.9.dp, colors.warn.copy(alpha = 0.55f), RoundedCornerShape(14.dp))
+                            } else {
+                                Modifier
+                            }
+                            Box(wrapMod) {
+                                TranscriptItemCard(
+                                    item = row.item,
+                                    defaultAgent = detail.agent,
+                                    defaultSessionId = detail.sessionId,
+                                    workspacePath = detail.workspacePath,
+                                    busy = busy || detail.working,
+                                    onDoIdeas = onDoIdeas,
+                                    onLoadVisual = onLoadVisual,
+                                    onLoadChatImage = onLoadChatImage,
+                                    onCopied = onCopied,
+                                    onQuote = if (detail.live && !detail.readOnly && row.item.text.isNotBlank()) {
+                                        {
+                                            val author = if (row.item.role == "user") "" else (row.item.agentName ?: row.item.agent ?: detail.agentName.orEmpty())
+                                            val excerpt = row.item.text.trim().take(280)
+                                            quotedExcerpt = author to excerpt
+                                        }
+                                    } else null,
+                                    onBranch = {
+                                        val prompt = buildBranchHandoffPrompt(detail, row.itemIndex)
+                                        onVoiceToast(branchReadyToast)
+                                        onBranchMessage(prompt, detail.workspacePath.ifBlank { null }, detail.agent)
+                                    },
+                                )
+                            }
+                        }
+                    }
                 }
 
                 // Inline Pending Approvals & Questions
@@ -347,6 +630,38 @@ fun ChatScreen(
                         onContinueArchive(detail.handoffPrompt.orEmpty(), detail.workspacePath.ifBlank { null }, detail.agent)
                     },
                 )
+
+                // Local Offline Outbox Entries (waiting for reconnect)
+                if (chatOutbox.isNotEmpty()) {
+                    Column(Modifier.padding(horizontal = 12.dp, vertical = 4.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        chatOutbox.forEach { entry ->
+                            Row(
+                                Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp)).background(colors.warnBg)
+                                    .padding(horizontal = 10.dp, vertical = 7.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Icon(Icons.Rounded.CloudOff, null, tint = colors.warn, modifier = Modifier.size(15.dp))
+                                Column(Modifier.weight(1f)) {
+                                    Text(stringResource(R.string.outbox_waiting), style = OrcaType.caption.copy(fontWeight = FontWeight.SemiBold), color = colors.warn)
+                                    Text(entry.text, style = OrcaType.footnote, color = colors.text, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                }
+                                Text(
+                                    stringResource(R.string.outbox_retry_now),
+                                    style = OrcaType.caption.copy(fontWeight = FontWeight.SemiBold),
+                                    color = colors.live,
+                                    modifier = Modifier.clickable { onRetryOutbox(entry.id) },
+                                )
+                                Text(
+                                    stringResource(R.string.remove),
+                                    style = OrcaType.caption,
+                                    color = colors.danger,
+                                    modifier = Modifier.clickable { onCancelOutbox(entry.id) },
+                                )
+                            }
+                        }
+                    }
+                }
 
                 // Queued Messages
                 if (detail.queuedMessages.isNotEmpty()) {
@@ -442,11 +757,57 @@ fun ChatScreen(
                         )
                     }
 
-                    // Text Input + Mic + Send / Stop
+                    // Active Quote Preview Card
+                    if (quotedExcerpt != null) {
+                        val (qAuthor, qText) = quotedExcerpt!!
+                        Row(
+                            Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp)
+                                .clip(RoundedCornerShape(10.dp)).background(colors.raised)
+                                .border(0.6.dp, colors.live.copy(alpha = 0.45f), RoundedCornerShape(10.dp))
+                                .padding(horizontal = 10.dp, vertical = 7.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Icon(Icons.Rounded.FormatQuote, null, tint = colors.live, modifier = Modifier.size(16.dp))
+                            Column(Modifier.weight(1f)) {
+                                Text(
+                                    if (qAuthor.isNotBlank()) "${stringResource(R.string.quoting_label)} · $qAuthor"
+                                    else stringResource(R.string.quoting_label),
+                                    style = OrcaType.caption.copy(fontWeight = FontWeight.SemiBold),
+                                    color = colors.live,
+                                )
+                                Text(
+                                    qText,
+                                    style = OrcaType.caption.copy(textDirection = TextDirection.Content),
+                                    color = colors.secondary,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            Icon(
+                                Icons.Rounded.Close,
+                                stringResource(R.string.clear_quote),
+                                tint = colors.tertiary,
+                                modifier = Modifier.size(17.dp).clickable { quotedExcerpt = null },
+                            )
+                        }
+                    }
+
+                    // Uploaded Attachment Chips
+                    if (attachments.isNotEmpty() || attachmentPicker.uploading) {
+                        AttachmentChipsStrip(
+                            attachments = attachments,
+                            uploading = attachmentPicker.uploading,
+                            onRemove = { path -> attachments.removeAll { it.path == path } },
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
+                        )
+                    }
+
+                    // Text Input + Attach + Mic + Send
                     Row(
                         Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
                         verticalAlignment = Alignment.Bottom,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
                         if (detail.isRoom) {
                             Box(
@@ -457,6 +818,7 @@ fun ChatScreen(
                                 Icon(Icons.Rounded.AlternateEmail, stringResource(R.string.mention_who), tint = colors.secondary, modifier = Modifier.size(20.dp))
                             }
                         }
+                        AttachButtonWithMenu(binding = attachmentPicker, enabled = !busy)
                         Box(
                             Modifier.weight(1f).clip(RoundedCornerShape(18.dp)).background(colors.raised)
                                 .padding(horizontal = 14.dp, vertical = 10.dp),
@@ -482,24 +844,28 @@ fun ChatScreen(
                             enabled = !busy,
                             onClick = voice.onMicTap,
                         )
-                        val canSend = inputText.isNotBlank() && !busy
+                        val canSend = (inputText.isNotBlank() || attachments.isNotEmpty()) && !busy && !attachmentPicker.uploading
                         Box(
                             Modifier.size(40.dp).clip(CircleShape)
                                 .background(if (canSend) colors.ink else colors.raised)
                                 .clickable(enabled = canSend) {
-                                    val msg = inputText.trim()
+                                    val msg = composeWithQuote(quotedExcerpt, inputText)
+                                    val attPaths = attachments.map { it.path }
                                     if (detail.isRoom) {
                                         val mentioned = extractRoomMentions(msg, detail.participants)
-                                        onSendRoom(msg, mentioned.ifEmpty { null })
+                                        onSendRoom(msg, mentioned.ifEmpty { null }, attPaths)
                                     } else {
                                         onSendSingle(
                                             msg,
                                             selAgent.ifBlank { null },
                                             selModel.ifBlank { null },
                                             selEffort.ifBlank { null },
+                                            attPaths,
                                         )
                                     }
                                     inputText = ""
+                                    quotedExcerpt = null
+                                    attachments.clear()
                                     showMentionPicker = false
                                 },
                             contentAlignment = Alignment.Center,
@@ -599,6 +965,34 @@ fun ChatScreen(
             onDismiss = { showAutoContinue = false },
         )
     }
+
+    if (showMyMessages && detail != null) {
+        MyMessagesJumpDialog(
+            rows = transcriptRows,
+            onJump = { rowIdx ->
+                showMyMessages = false
+                scope.launch { runCatching { listState.animateScrollToItem(rowIdx) } }
+            },
+            onDismiss = { showMyMessages = false },
+        )
+    }
+
+    if (showFilesDialog && detail != null) {
+        SessionFilesDialog(
+            onLoad = onLoadSessionFiles,
+            onPickFile = { entry -> previewFileEntry = entry },
+            onDismiss = { showFilesDialog = false },
+        )
+    }
+
+    if (previewFileEntry != null && detail != null) {
+        SessionFilePreviewDialog(
+            entry = previewFileEntry!!,
+            onLoadPreview = { onReadSessionFile(previewFileEntry!!.relativePath.ifBlank { previewFileEntry!!.path }) },
+            onLoadChatImage = onLoadChatImage,
+            onDismiss = { previewFileEntry = null },
+        )
+    }
 }
 
 @Composable
@@ -612,6 +1006,8 @@ private fun TranscriptItemCard(
     onLoadVisual: suspend (kind: String, sessionId: String?, file: String?, src: String?, theme: String, visualId: String) -> Result<VisualDocument>,
     onLoadChatImage: suspend (sessionId: String?, src: String, workspacePath: String?) -> Result<ChatImageData>,
     onCopied: () -> Unit,
+    onQuote: (() -> Unit)? = null,
+    onBranch: (() -> Unit)? = null,
 ) {
     val colors = LocalOrcaColors.current
     val clipboard = LocalClipboardManager.current
@@ -668,6 +1064,14 @@ private fun TranscriptItemCard(
                         onLoadChatImage = onLoadChatImage,
                         onCopied = onCopied,
                     )
+                    if (item.at > 0L) {
+                        Text(
+                            fmtTimeShort(item.at),
+                            style = OrcaType.caption,
+                            color = colors.tertiary,
+                            modifier = Modifier.align(Alignment.End),
+                        )
+                    }
                 }
             }
         }
@@ -705,7 +1109,15 @@ private fun TranscriptItemCard(
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     if (item.text.isNotBlank()) {
-                        Text(item.text, style = OrcaType.callout.copy(textDirection = TextDirection.Content), color = colors.text)
+                        MarkdownBlock(
+                            text = item.text,
+                            textColor = colors.text,
+                            sessionId = effectiveSessionId,
+                            workspacePath = workspacePath,
+                            onLoadVisual = onLoadVisual,
+                            onLoadChatImage = onLoadChatImage,
+                            onCopied = onCopied,
+                        )
                     }
                     item.images.forEach { img ->
                         ChatImageCard(
@@ -717,22 +1129,42 @@ private fun TranscriptItemCard(
                         )
                     }
                 }
-                if (item.text.isNotBlank()) {
-                    Box(
-                        Modifier.size(30.dp)
-                            .clip(RoundedCornerShape(8.dp))
-                            .clickable(role = Role.Button) {
-                                clipboard.setText(AnnotatedString(item.text))
-                                onCopied()
-                            },
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Icon(
-                            Icons.Rounded.ContentCopy,
-                            stringResource(R.string.copy),
-                            tint = colors.tertiary,
-                            modifier = Modifier.size(15.dp),
-                        )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    if (item.at > 0L) {
+                        Text(fmtTimeShort(item.at), style = OrcaType.caption, color = colors.tertiary)
+                    }
+                    if (item.text.isNotBlank()) {
+                        Box(
+                            Modifier.size(28.dp).clip(RoundedCornerShape(8.dp))
+                                .clickable(role = Role.Button) {
+                                    clipboard.setText(AnnotatedString(item.text))
+                                    onCopied()
+                                },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(Icons.Rounded.ContentCopy, stringResource(R.string.copy), tint = colors.tertiary, modifier = Modifier.size(14.dp))
+                        }
+                    }
+                    if (onQuote != null) {
+                        Box(
+                            Modifier.size(28.dp).clip(RoundedCornerShape(8.dp))
+                                .clickable(role = Role.Button, onClick = onQuote),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(Icons.Rounded.FormatQuote, stringResource(R.string.quote_action), tint = colors.tertiary, modifier = Modifier.size(15.dp))
+                        }
+                    }
+                    if (onBranch != null) {
+                        Box(
+                            Modifier.size(28.dp).clip(RoundedCornerShape(8.dp))
+                                .clickable(role = Role.Button, onClick = onBranch),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(Icons.AutoMirrored.Rounded.CallSplit, stringResource(R.string.branch_from_here), tint = colors.tertiary, modifier = Modifier.size(14.dp))
+                        }
                     }
                 }
             }
@@ -769,11 +1201,27 @@ private fun TranscriptItemCard(
                     }
                     Spacer(Modifier.weight(1f))
                     if (item.at > 0L) Text(fmtTimeShort(item.at), style = OrcaType.caption, color = colors.tertiary)
+                    if (onQuote != null) {
+                        Icon(
+                            Icons.Rounded.FormatQuote,
+                            stringResource(R.string.quote_action),
+                            tint = colors.tertiary,
+                            modifier = Modifier.size(16.dp).clickable(onClick = onQuote),
+                        )
+                    }
+                    if (onBranch != null) {
+                        Icon(
+                            Icons.AutoMirrored.Rounded.CallSplit,
+                            stringResource(R.string.branch_from_here),
+                            tint = colors.tertiary,
+                            modifier = Modifier.size(15.dp).clickable(onClick = onBranch),
+                        )
+                    }
                     Icon(
                         Icons.Rounded.ContentCopy,
                         stringResource(R.string.copy),
                         tint = colors.tertiary,
-                        modifier = Modifier.size(16.dp).clickable {
+                        modifier = Modifier.size(15.dp).clickable {
                             clipboard.setText(AnnotatedString(item.text))
                             onCopied()
                         },
@@ -921,6 +1369,9 @@ private fun ActivityGroupRow(
                         modifier = Modifier.size(16.dp).rotate(if (expanded) 90f else 0f),
                     )
                 }
+            }
+            if (item.at > 0L) {
+                Text(fmtTimeShort(item.at), style = OrcaType.caption, color = colors.tertiary)
             }
             if (previewImages.isNotEmpty()) {
                 Row(
@@ -1293,7 +1744,12 @@ private fun ActionStatusBar(
         ) {
             StatusDot(colors.warn)
             Text(
-                resumeAt?.let { stringResource(R.string.state_resumes_at, fmtTimeShort(it)) } ?: stringResource(R.string.state_waiting_reset),
+                resumeAt?.let {
+                    stringResource(
+                        R.string.state_resumes_at,
+                        fmtResetSmart(it, stringResource(R.string.group_today), stringResource(R.string.tomorrow_label)),
+                    )
+                } ?: stringResource(R.string.state_waiting_reset),
                 style = OrcaType.footnote,
                 color = colors.warn,
                 modifier = Modifier.weight(1f),
@@ -1529,6 +1985,356 @@ private fun AutoContinueDialog(
                 OrcaPrimaryButton(stringResource(R.string.turn_off), container = colors.dangerBg, content = colors.danger, onClick = onClear)
             }
             OrcaPrimaryButton(stringResource(R.string.cancel), container = colors.surface, content = colors.text, onClick = onDismiss)
+        }
+    }
+}
+
+private fun composeWithQuote(quote: Pair<String, String>?, text: String): String {
+    if (quote == null) return text.trim()
+    val (_, excerpt) = quote
+    val quotedLines = excerpt.trim().lines().filter { it.isNotBlank() }.take(4).joinToString("\n") { "> $it" }
+    val body = text.trim()
+    return if (body.isEmpty()) quotedLines else "$quotedLines\n\n$body"
+}
+
+private fun buildBranchHandoffPrompt(detail: SessionDetail, upToIndex: Int): String {
+    val slice = detail.items
+        .take((upToIndex + 1).coerceAtMost(detail.items.size))
+        .filter { it.type == "message" && it.text.isNotBlank() }
+        .takeLast(14)
+    val lines = buildList {
+        add("Continue from an earlier point in \"${detail.title.ifBlank { "previous conversation" }}\" (ignoring later turns):")
+        add("")
+        slice.forEach { m ->
+            val who = if (m.role == "user") "User" else (m.agentName ?: m.agent ?: detail.agentName ?: "Assistant")
+            val body = m.text.trim().let { if (it.length > 900) "${it.take(900)}…" else it }
+            add("$who:\n$body")
+        }
+        add("")
+        add("Next step:")
+    }
+    return lines.joinToString("\n")
+}
+
+@Composable
+private fun MyMessagesJumpDialog(
+    rows: List<TranscriptRow>,
+    onJump: (Int) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val colors = LocalOrcaColors.current
+    val myTurns = remember(rows) {
+        rows.mapIndexedNotNull { idx, row ->
+            if (row is TranscriptRow.Item && row.item.role == "user" && row.item.text.isNotBlank()) idx to row.item else null
+        }
+    }
+    Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+        Column(
+            Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 32.dp)
+                .heightIn(max = 540.dp).clip(RoundedCornerShape(18.dp)).background(colors.background),
+        ) {
+            Row(
+                Modifier.fillMaxWidth().background(colors.surface).padding(horizontal = 16.dp, vertical = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(stringResource(R.string.jump_my_messages), style = OrcaType.headline, color = colors.text, modifier = Modifier.weight(1f))
+                Text(stringResource(R.string.close), style = OrcaType.callout, color = colors.live, modifier = Modifier.clickable(onClick = onDismiss))
+            }
+            OrcaDivider(0.dp)
+            if (myTurns.isEmpty()) {
+                Box(Modifier.fillMaxWidth().padding(28.dp), contentAlignment = Alignment.Center) {
+                    Text(stringResource(R.string.no_my_messages), style = OrcaType.callout, color = colors.secondary)
+                }
+            } else {
+                LazyColumn(
+                    Modifier.fillMaxWidth().weight(1f, fill = false),
+                    contentPadding = PaddingValues(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    items(myTurns, key = { it.first }) { (rowIdx, item) ->
+                        Column(
+                            Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(colors.surface)
+                                .clickable { onJump(rowIdx) }
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            Text(
+                                item.text.trim(),
+                                style = OrcaType.callout.copy(textDirection = TextDirection.Content),
+                                color = colors.text,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            if (item.at > 0L) {
+                                Text(fmtTimeShort(item.at), style = OrcaType.caption, color = colors.tertiary)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SessionFilesDialog(
+    onLoad: suspend () -> Result<SessionFilesResult>,
+    onPickFile: (SessionFileEntry) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val colors = LocalOrcaColors.current
+    var loading by remember { mutableStateOf(true) }
+    var result by remember { mutableStateOf<SessionFilesResult?>(null) }
+    var failed by remember { mutableStateOf(false) }
+
+    LaunchedEffect(Unit) {
+        loading = true
+        failed = false
+        onLoad()
+            .onSuccess { result = it }
+            .onFailure { failed = true }
+        loading = false
+    }
+
+    Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+        Column(
+            Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 28.dp)
+                .heightIn(max = 580.dp).clip(RoundedCornerShape(18.dp)).background(colors.background),
+        ) {
+            Row(
+                Modifier.fillMaxWidth().background(colors.surface).padding(horizontal = 16.dp, vertical = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Column(Modifier.weight(1f)) {
+                    Text(stringResource(R.string.files_title), style = OrcaType.headline, color = colors.text)
+                    val ws = result?.workspacePath.orEmpty()
+                    if (ws.isNotBlank()) {
+                        Text(ws, style = OrcaType.caption.copy(textDirection = TextDirection.Ltr), color = colors.secondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                }
+                Text(stringResource(R.string.close), style = OrcaType.callout, color = colors.live, modifier = Modifier.clickable(onClick = onDismiss))
+            }
+            OrcaDivider(0.dp)
+            when {
+                loading -> {
+                    Box(Modifier.fillMaxWidth().padding(36.dp), contentAlignment = Alignment.Center) {
+                        CircularProgressIndicator(Modifier.size(24.dp), strokeWidth = 2.2.dp, color = colors.live)
+                    }
+                }
+                failed || result == null -> {
+                    Box(Modifier.fillMaxWidth().padding(28.dp), contentAlignment = Alignment.Center) {
+                        Text(stringResource(R.string.err_action_failed), style = OrcaType.callout, color = colors.secondary)
+                    }
+                }
+                !result!!.isGitRepo -> {
+                    Box(Modifier.fillMaxWidth().padding(28.dp), contentAlignment = Alignment.Center) {
+                        Text(stringResource(R.string.files_not_git), style = OrcaType.callout, color = colors.secondary, textAlign = TextAlign.Center)
+                    }
+                }
+                result!!.files.isEmpty() -> {
+                    Box(Modifier.fillMaxWidth().padding(28.dp), contentAlignment = Alignment.Center) {
+                        Text(stringResource(R.string.files_empty), style = OrcaType.callout, color = colors.secondary, textAlign = TextAlign.Center)
+                    }
+                }
+                else -> {
+                    LazyColumn(
+                        Modifier.fillMaxWidth().weight(1f, fill = false),
+                        contentPadding = PaddingValues(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        items(result!!.files, key = { it.relativePath.ifBlank { it.path } }) { f ->
+                            val (statusLabel, statusColor) = when (f.status) {
+                                "added" -> stringResource(R.string.file_status_added) to colors.ok
+                                "deleted" -> stringResource(R.string.file_status_deleted) to colors.danger
+                                "renamed" -> stringResource(R.string.file_status_renamed) to colors.live
+                                else -> stringResource(R.string.file_status_modified) to colors.warn
+                            }
+                            Row(
+                                Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(colors.surface)
+                                    .clickable(enabled = f.status != "deleted") { onPickFile(f) }
+                                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            ) {
+                                Icon(
+                                    if (f.isImage) Icons.Rounded.Image else Icons.Rounded.Description,
+                                    null,
+                                    tint = if (f.isImage) colors.live else colors.secondary,
+                                    modifier = Modifier.size(20.dp),
+                                )
+                                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                    Text(
+                                        f.name.ifBlank { f.relativePath },
+                                        style = OrcaType.callout.copy(fontWeight = FontWeight.Medium, textDirection = TextDirection.Ltr),
+                                        color = colors.text,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    Text(
+                                        f.relativePath,
+                                        style = OrcaType.caption.copy(textDirection = TextDirection.Ltr),
+                                        color = colors.tertiary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                                Column(horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                    Box(
+                                        Modifier.clip(RoundedCornerShape(6.dp)).background(statusColor.copy(alpha = 0.14f))
+                                            .padding(horizontal = 6.dp, vertical = 2.dp),
+                                    ) {
+                                        Text(statusLabel, style = OrcaType.caption.copy(fontWeight = FontWeight.SemiBold), color = statusColor)
+                                    }
+                                    if (f.added > 0 || f.removed > 0) {
+                                        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                            if (f.added > 0) Text("+${f.added}", style = OrcaType.caption, color = colors.ok)
+                                            if (f.removed > 0) Text("-${f.removed}", style = OrcaType.caption, color = colors.danger)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SessionFilePreviewDialog(
+    entry: SessionFileEntry,
+    onLoadPreview: suspend () -> Result<SessionFilePreview>,
+    onLoadChatImage: suspend (sessionId: String?, src: String, workspacePath: String?) -> Result<ChatImageData>,
+    onDismiss: () -> Unit,
+) {
+    val colors = LocalOrcaColors.current
+    var loading by remember { mutableStateOf(true) }
+    var preview by remember { mutableStateOf<SessionFilePreview?>(null) }
+    var failed by remember { mutableStateOf(false) }
+    var tab by remember { mutableStateOf("diff") }
+
+    LaunchedEffect(entry.relativePath) {
+        loading = true
+        failed = false
+        onLoadPreview()
+            .onSuccess { p ->
+                preview = p
+                tab = if (!p.diff.isNullOrBlank()) "diff" else "content"
+            }
+            .onFailure { failed = true }
+        loading = false
+    }
+
+    Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+        Column(
+            Modifier.fillMaxSize().padding(14.dp).clip(RoundedCornerShape(18.dp)).background(colors.background),
+        ) {
+            Row(
+                Modifier.fillMaxWidth().background(colors.surface).padding(horizontal = 14.dp, vertical = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Column(Modifier.weight(1f)) {
+                    Text(
+                        entry.name.ifBlank { entry.relativePath },
+                        style = OrcaType.headline.copy(textDirection = TextDirection.Ltr),
+                        color = colors.text,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        entry.relativePath,
+                        style = OrcaType.caption.copy(textDirection = TextDirection.Ltr),
+                        color = colors.secondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                Text(stringResource(R.string.close), style = OrcaType.callout, color = colors.live, modifier = Modifier.clickable(onClick = onDismiss))
+            }
+            OrcaDivider(0.dp)
+            when {
+                loading -> {
+                    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                        CircularProgressIndicator(Modifier.size(26.dp), strokeWidth = 2.4.dp, color = colors.live)
+                    }
+                }
+                failed || preview == null -> {
+                    Box(Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
+                        Text(stringResource(R.string.err_action_failed), style = OrcaType.callout, color = colors.secondary)
+                    }
+                }
+                preview!!.isImage && !preview!!.dataUrl.isNullOrBlank() -> {
+                    Box(Modifier.fillMaxSize().padding(14.dp), contentAlignment = Alignment.Center) {
+                        ChatImageCard(
+                            src = preview!!.dataUrl!!,
+                            alt = preview!!.name,
+                            sessionId = null,
+                            workspacePath = null,
+                            onLoadChatImage = onLoadChatImage,
+                        )
+                    }
+                }
+                preview!!.isBinary -> {
+                    Box(Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
+                        Text(stringResource(R.string.file_binary), style = OrcaType.callout, color = colors.secondary, textAlign = TextAlign.Center)
+                    }
+                }
+                else -> {
+                    val p = preview!!
+                    if (!p.diff.isNullOrBlank()) {
+                        Box(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp)) {
+                            OrcaSegmentedControl(
+                                items = listOf(
+                                    "diff" to stringResource(R.string.file_diff),
+                                    "content" to stringResource(R.string.file_content),
+                                ),
+                                selected = tab,
+                                onSelect = { tab = it },
+                            )
+                        }
+                    }
+                    if (p.truncated && tab == "content") {
+                        Text(
+                            stringResource(R.string.file_truncated),
+                            style = OrcaType.caption,
+                            color = colors.warn,
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 4.dp),
+                        )
+                    }
+                    val bodyText = if (tab == "diff" && !p.diff.isNullOrBlank()) p.diff else p.content
+                    Column(
+                        Modifier.fillMaxSize().verticalScroll(rememberScrollState())
+                            .horizontalScroll(rememberScrollState())
+                            .padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(1.dp),
+                    ) {
+                        if (tab == "diff" && !p.diff.isNullOrBlank()) {
+                            bodyText.lines().forEach { line ->
+                                val lineColor = when {
+                                    line.startsWith("+") && !line.startsWith("+++") -> colors.ok
+                                    line.startsWith("-") && !line.startsWith("---") -> colors.danger
+                                    line.startsWith("@@") -> colors.live
+                                    else -> colors.text
+                                }
+                                Text(
+                                    line,
+                                    style = OrcaType.mono.copy(textDirection = TextDirection.Ltr),
+                                    color = lineColor,
+                                )
+                            }
+                        } else {
+                            Text(
+                                bodyText,
+                                style = OrcaType.mono.copy(textDirection = TextDirection.Ltr),
+                                color = colors.text,
+                            )
+                        }
+                    }
+                }
+            }
         }
     }
 }

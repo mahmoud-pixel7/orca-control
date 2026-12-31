@@ -564,13 +564,13 @@ fn ui_command(cmd: &str, a: &Value) -> Result<Value, String> {
             "get_session_detail" => crate::get_session_detail(s("id")).await,
             "get_agent_models" => crate::get_agent_models(s("agent"), force).await,
             // Tests never leave the test folder, whatever the interface asks for
-            "launch_session" => crate::launch_session(s("agent"), Some(workspace()), s("prompt"), o("model"), o("effort")).await,
+            "launch_session" => crate::launch_session(s("agent"), Some(workspace()), s("prompt"), o("model"), o("effort"), None, None).await,
             "create_room" => {
                 let members = serde_json::from_value(a["participants"].clone()).map_err(|e| e.to_string())?;
-                crate::create_room(members, Some(workspace()), s("prompt"), o("mode"), a["autoExecute"].as_bool()).await
+                crate::create_room(members, Some(workspace()), s("prompt"), o("mode"), a["autoExecute"].as_bool(), None, None).await
             }
-            "send_message" => crate::send_message(s("id"), s("text"), o("agent"), o("model"), o("effort")).await,
-            "send_room_message" => crate::send_room_message(s("roomId"), s("text"), None).await,
+            "send_message" => crate::send_message(s("id"), s("text"), o("agent"), o("model"), o("effort"), None, None).await,
+            "send_room_message" => crate::send_room_message(s("roomId"), s("text"), None, None, None).await,
             "cancel_chat" => crate::cancel_chat(s("id")).await,
             "cancel_queued_message" => crate::cancel_queued_message(s("id"), s("msgId")).await,
             "room_discuss_round" => crate::room_discuss_round(s("roomId")).await,

@@ -22,6 +22,13 @@ function renderChrome() {
   $('#searchInput').setAttribute('aria-label', t('search'));
   $('#newChatBtn').innerHTML = `${IC.plus} ${esc(t('newChat'))}`;
   $('#newChatBtn').title = 'Ctrl+N';
+  const rSide = $('#refreshSideBtn');
+  if (rSide) {
+    rSide.innerHTML = IC.refresh;
+    rSide.title = t('refreshChats');
+    rSide.setAttribute('aria-label', t('refreshChats'));
+    rSide.classList.toggle('is-spinning', !!S.spin.side);
+  }
   $('#themeBtn').innerHTML = S.theme === 'dark' ? IC.sun : IC.moon;
   $('#themeBtn').title = t(S.theme === 'dark' ? 'toLight' : 'toDark');
   $('#langBtn').textContent = S.lang === 'ar' ? 'EN' : 'ع';
@@ -143,10 +150,10 @@ function renderLimits() {
       `<small>${esc(fmtResetShort(x.resetsAt) || '—')}</small></span>`
     );
   };
-  const busy = $('#limits')._busy;
+  const busy = !!S.spin.limits || $('#limits')._busy;
   paint(
     $('#limits'),
-    `<header><span>${esc(t('limitsUsed'))}</span><button class="icon-btn" data-act="refresh-limits" data-focus="refresh-limits" title="${esc(t('refreshLimits'))}" aria-label="${esc(t('refreshLimits'))}"${busy ? ' disabled' : ''} type="button">${busy ? '<span class="spin s"></span>' : IC.refresh}</button></header>` +
+    `<header><span>${esc(t('limitsUsed'))}</span><button class="icon-btn${busy ? ' is-spinning' : ''}" data-act="refresh-limits" data-focus="refresh-limits" title="${esc(t('refreshLimits'))}" aria-label="${esc(t('refreshLimits'))}"${busy ? ' disabled' : ''} type="button">${IC.refresh}</button></header>` +
       (shown.some((p) => pairs.get(p.id).length)
         ? `<div class="limit-heads" aria-hidden="true"><span></span><span>${esc(t('short5h'))}</span><span>${esc(t('shortWeek'))}</span></div>`
         : '') +

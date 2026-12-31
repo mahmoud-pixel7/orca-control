@@ -50,6 +50,7 @@ import androidx.compose.ui.text.style.TextDirection
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import com.mahmoud.orcacontrol.OrcaApplication
 import com.mahmoud.orcacontrol.R
 import com.mahmoud.orcacontrol.core.model.AppPreferences
 import com.mahmoud.orcacontrol.core.model.ConnectionState
@@ -100,6 +101,9 @@ fun rememberVoiceBinding(
             transcribeOnPc = { bytes, ext, lang -> transcribeState(bytes, ext, lang) },
             onTextReady = { textReadyState(it) },
             onToast = { toastState(it) },
+            onDiagnostic = { type, fields ->
+                (context.applicationContext as? OrcaApplication)?.reports?.report(type, fields)
+            },
         )
     }
 

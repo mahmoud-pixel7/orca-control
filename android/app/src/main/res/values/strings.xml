@@ -368,4 +368,43 @@
     <string name="diagnostic_connection_network">Could not reach %1$s. Check your internet connection.</string>
     <string name="diagnostic_connection_storage">Could not save %1$s authorization securely on this phone.</string>
     <string name="diagnostic_connection_rate_limited">%1$s is rate-limiting requests temporarily. Wait a moment and try again.</string>
+
+    <!-- v1.1.3 Enhancements -->
+    <string name="tomorrow_label">Tomorrow</string>
+    <string name="attach_file_button">Attach</string>
+    <string name="attach_gallery">Photo from gallery</string>
+    <string name="attach_camera">Take photo</string>
+    <string name="attach_file">Choose file</string>
+    <string name="attach_uploading">Uploading attachment…</string>
+    <string name="attach_too_large">File is too large (max 15 MB)</string>
+    <string name="attach_failed">Could not attach file</string>
+    <string name="outbox_waiting">Waiting for connection…</string>
+    <string name="outbox_retry_now">Retry now</string>
+    <string name="outbox_queued_toast">Saved — will send automatically when reconnected</string>
+    <string name="outbox_sent_toast">Queued message sent</string>
+    <string name="chat_search_hint">Search in this chat…</string>
+    <string name="chat_search_no_match">No matches</string>
+    <string name="jump_my_messages">My messages</string>
+    <string name="no_my_messages">No messages from you yet.</string>
+    <string name="quote_action">Quote</string>
+    <string name="quoting_label">Replying to excerpt</string>
+    <string name="clear_quote">Remove quote</string>
+    <string name="branch_from_here">Branch from here</string>
+    <string name="branch_ready_toast">New chat ready from that point</string>
+    <string name="files_title">Changed files</string>
+    <string name="files_empty">No changed files in this workspace right now.</string>
+    <string name="files_not_git">This folder does not track file changes.</string>
+    <string name="file_diff">Changes</string>
+    <string name="file_content">File content</string>
+    <string name="file_binary">Binary file — preview is not available.</string>
+    <string name="file_truncated">Showing start of large file</string>
+    <string name="file_status_added">Added</string>
+    <string name="file_status_modified">Modified</string>
+    <string name="file_status_deleted">Deleted</string>
+    <string name="file_status_renamed">Renamed</string>
+    <string name="notif_approve">Approve</string>
+    <string name="notif_deny">Deny</string>
+    <string name="notif_approved_done">Approval sent</string>
+    <string name="notif_denied_done">Denial sent</string>
+    <string name="notif_action_failed">Could not send response — open app</string>
 </resources>

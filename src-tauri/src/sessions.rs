@@ -2453,6 +2453,7 @@ fn load_codex_archives() -> Vec<Value> {
             "model": info.model,
             "effort": info.effort,
             "working": working,
+            "activity": if working { info.current_activity.clone() } else { None },
             "state": state,
             "resumeAt": resume_at,
             "limitResetsAt": limit_resets_at,
@@ -2819,26 +2820,315 @@ fn cap_messages(mut items: Vec<Value>) -> (Vec<Value>, bool) {
     (out, true)
 }
 
+fn parse_rfc3339_ms(raw: Option<&str>) -> Option<i64> {
+    let s = raw?.trim();
+    if s.is_empty() {
+        return None;
+    }
+    chrono::DateTime::parse_from_rfc3339(s)
+        .ok()
+        .map(|d| d.timestamp_millis())
+}
+
+fn content_images(val: Option<&Value>) -> Vec<Value> {
+    let Some(arr) = val.and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in arr {
+        let kind = item.get("type").and_then(|v| v.as_str()).unwrap_or("");
+        if matches!(kind, "input_image" | "local_image" | "localImage" | "image" | "image-ref") {
+            let src = item
+                .get("image_url")
+                .or_else(|| item.get("path"))
+                .or_else(|| item.get("url"))
+                .or_else(|| item.get("src"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if let Some(src) = src {
+                let alt = item
+                    .get("alt")
+                    .or_else(|| item.get("name"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                out.push(json!({ "src": src, "alt": alt }));
+            }
+        }
+    }
+    out
+}
+
+fn classify_codex_parsed_cmd(item: &Value) -> (&'static str, String, Option<String>) {
+    if let Some(first) = item.pointer("/parsed_cmd/0") {
+        let ptype = first.get("type").and_then(|v| v.as_str()).unwrap_or("");
+        let cmd = first.get("cmd").and_then(|v| v.as_str()).unwrap_or("");
+        let path = first
+            .get("path")
+            .or_else(|| first.get("file_path"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        match ptype {
+            "read" | "list_files" => {
+                let label = path
+                    .as_deref()
+                    .map(path_basename)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| bare_command(cmd).to_string());
+                return ("read", label, path);
+            }
+            "search" => {
+                let label = first
+                    .get("query")
+                    .or_else(|| first.get("pattern"))
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| bare_command(cmd).to_string());
+                return ("search", label, path);
+            }
+            _ => {
+                let first_line = cmd
+                    .lines()
+                    .map(str::trim)
+                    .find(|l| !l.is_empty())
+                    .unwrap_or("");
+                if !first_line.is_empty() {
+                    return ("command", bare_command(first_line).to_string(), path);
+                }
+            }
+        }
+    }
+    let fallback = item
+        .get("command")
+        .and_then(|v| {
+            v.as_str().map(str::to_string).or_else(|| {
+                v.as_array()
+                    .and_then(|a| a.last())
+                    .and_then(|x| x.as_str())
+                    .map(str::to_string)
+            })
+        })
+        .unwrap_or_else(|| "exec".to_string());
+    let first_line = fallback
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("exec");
+    ("command", bare_command(first_line).to_string(), None)
+}
+
 fn build_codex_transcript(path: &Path) -> (Vec<Value>, bool) {
     let size = path.metadata().map(|m| m.len()).unwrap_or(0);
     let truncated = size > 8_000_000;
     let lines = if !truncated {
         read_head_lines(path, 10_000_000)
     } else {
-        let mut v = read_head_lines(path, 1_000_000);
-        v.extend(read_tail_lines(path, 3_000_000));
+        let mut v = read_head_lines(path, 512_000);
+        v.extend(read_tail_lines(path, 4_000_000));
         v
     };
-    let mut items = Vec::new();
-    for line in lines {
-        let Ok(obj) = serde_json::from_str::<Value>(line.trim()) else {
-            continue;
-        };
-        if obj.get("type").and_then(|v| v.as_str()) != Some("response_item") {
+
+    // Pass 1: parse objects & track which tool call_ids already have outputs and whether CommandExecution events exist
+    let mut parsed: Vec<Value> = Vec::with_capacity(lines.len());
+    let mut completed_call_ids: HashSet<String> = HashSet::new();
+    let mut has_command_exec_events = false;
+    let mut last_lifecycle_active = false;
+    for line in &lines {
+        let trimmed = line.trim();
+        if trimmed.len() < 2 || !trimmed.starts_with('{') {
             continue;
         }
+        let Ok(obj) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+        let t = obj.get("type").and_then(|v| v.as_str()).unwrap_or("");
         let payload = obj.get("payload").unwrap_or(&Value::Null);
-        if payload.get("type").and_then(|v| v.as_str()) != Some("message") {
+        let pt = payload.get("type").and_then(|v| v.as_str()).unwrap_or("");
+        if t == "response_item" && (pt == "custom_tool_call_output" || pt == "function_call_output") {
+            if let Some(cid) = payload.get("call_id").and_then(|v| v.as_str()) {
+                completed_call_ids.insert(cid.to_string());
+            }
+        } else if t == "event_msg" {
+            if pt == "item_completed"
+                && payload.pointer("/item/type").and_then(|v| v.as_str()) == Some("CommandExecution")
+            {
+                has_command_exec_events = true;
+            } else if pt == "task_started" {
+                last_lifecycle_active = true;
+            } else if pt == "task_complete" || pt == "turn_aborted" {
+                last_lifecycle_active = false;
+            }
+        }
+        parsed.push(obj);
+    }
+
+    let mut items = Vec::new();
+    let mut act = ActivityAccumulator::default();
+    let mut seq_idx = 0usize;
+
+    let flush_act = |items: &mut Vec<Value>, act: &mut ActivityAccumulator| {
+        let taken = std::mem::take(act);
+        if let Some(v) = taken.finish() {
+            items.push(v);
+        }
+    };
+
+    for obj in &parsed {
+        seq_idx += 1;
+        let ts = parse_rfc3339_ms(obj.get("timestamp").and_then(|v| v.as_str()));
+        let t = obj.get("type").and_then(|v| v.as_str()).unwrap_or("");
+        let payload = obj.get("payload").unwrap_or(&Value::Null);
+        let pt = payload.get("type").and_then(|v| v.as_str()).unwrap_or("");
+
+        if t == "event_msg" && pt == "item_completed" {
+            let item = payload.get("item").unwrap_or(&Value::Null);
+            let itype = item.get("type").and_then(|v| v.as_str()).unwrap_or("");
+            let item_id = item
+                .get("id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let status = item.get("status").and_then(|v| v.as_str()).unwrap_or("");
+            if itype == "CommandExecution" {
+                let exit_code = item.get("exit_code").and_then(|v| v.as_i64()).unwrap_or(0);
+                let failed = status == "failed" || exit_code != 0;
+                let (tkind, label, fp) = classify_codex_parsed_cmd(item);
+                let fallback_id = format!("cmd-{seq_idx}");
+                act.note_id_and_time(if item_id.is_empty() { &fallback_id } else { item_id }, ts);
+                if failed {
+                    act.failed += 1;
+                }
+                match tkind {
+                    "read" => {
+                        act.reads += 1;
+                        if let Some(ref p) = fp {
+                            let base = path_basename(p);
+                            if !base.is_empty() {
+                                act.push_read_file(&base);
+                            }
+                            if visuals::image_mime_for_path(Path::new(p)).is_some() {
+                                act.push_image(p.clone(), base);
+                            }
+                        }
+                    }
+                    "search" => act.searches += 1,
+                    _ => act.commands += 1,
+                }
+                act.push_step(tkind, "exec", &label, failed, false);
+            } else if itype == "FileChange" {
+                let failed = status == "failed";
+                let fallback_id = format!("fc-{seq_idx}");
+                act.note_id_and_time(if item_id.is_empty() { &fallback_id } else { item_id }, ts);
+                if failed {
+                    act.failed += 1;
+                }
+                let mut changed_paths: Vec<String> = Vec::new();
+                if let Some(map) = item.get("changes").and_then(|v| v.as_object()) {
+                    changed_paths.extend(map.keys().cloned());
+                } else if let Some(arr) = item.get("changes").and_then(|v| v.as_array()) {
+                    for entry in arr {
+                        if let Some(s) = entry.as_str() {
+                            changed_paths.push(s.to_string());
+                        } else if let Some(s) = entry.get("path").and_then(|v| v.as_str()) {
+                            changed_paths.push(s.to_string());
+                        }
+                    }
+                }
+                let count = changed_paths.len().max(1);
+                act.edits += count;
+                if changed_paths.is_empty() {
+                    act.push_step("edit", "FileChange", "Edited file", failed, false);
+                } else {
+                    for cp in changed_paths {
+                        let base = path_basename(&cp);
+                        act.push_step("edit", "FileChange", if base.is_empty() { &cp } else { &base }, failed, false);
+                    }
+                }
+            }
+            continue;
+        }
+
+        if t == "response_item" && (pt == "custom_tool_call" || pt == "function_call") {
+            let name = payload.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            let call_id = payload.get("call_id").and_then(|v| v.as_str()).unwrap_or("");
+            let in_flight = last_lifecycle_active
+                && !call_id.is_empty()
+                && !completed_call_ids.contains(call_id);
+            let low = name.to_ascii_lowercase();
+            // Avoid double-counting completed `exec` calls when `CommandExecution` events are present
+            let is_exec_like = matches!(low.as_str(), "exec" | "shell" | "shell_command" | "exec_command" | "powershell" | "bash");
+            if is_exec_like && has_command_exec_events && !in_flight {
+                continue;
+            }
+            if low == "wait" {
+                continue;
+            }
+            let args_val: Value = if pt == "function_call" {
+                payload
+                    .get("arguments")
+                    .and_then(|v| v.as_str())
+                    .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                    .unwrap_or(Value::Null)
+            } else {
+                let raw = payload.get("input").and_then(|v| v.as_str()).unwrap_or("");
+                serde_json::from_str::<Value>(raw).unwrap_or_else(|_| json!({ "command": raw }))
+            };
+            let tkind = classify_tool_kind(name, &args_val).unwrap_or_else(|| {
+                if low.contains("agent") || low == "spawn_agent" {
+                    "agent"
+                } else if is_exec_like {
+                    "command"
+                } else {
+                    "other"
+                }
+            });
+            let fallback_id = format!("call-{seq_idx}");
+            act.note_id_and_time(if call_id.is_empty() { &fallback_id } else { call_id }, ts);
+            if in_flight {
+                act.running = true;
+            }
+            match tkind {
+                "command" => act.commands += 1,
+                "read" => act.reads += 1,
+                "edit" => act.edits += 1,
+                "search" => act.searches += 1,
+                "task_stop" => act.stopped_tasks += 1,
+                "agent" => act.agents += 1,
+                _ => act.other += 1,
+            }
+            let file_path = extract_tool_path(&args_val);
+            let base = file_path.map(path_basename).unwrap_or_default();
+            if tkind == "read" && !base.is_empty() {
+                act.push_read_file(&base);
+            }
+            if let Some(fp) = file_path {
+                if (low == "view_image" || tkind == "read") && visuals::image_mime_for_path(Path::new(fp)).is_some() {
+                    act.push_image(fp.to_string(), if base.is_empty() { "image".to_string() } else { base.clone() });
+                }
+            }
+            let label = match tkind {
+                "command" => args_val
+                    .get("command")
+                    .and_then(|v| v.as_str())
+                    .and_then(|s| s.lines().map(str::trim).find(|l| !l.is_empty()))
+                    .map(|l| bare_command(l).to_string())
+                    .unwrap_or_else(|| name.to_string()),
+                "read" | "edit" => if !base.is_empty() { base } else { name.to_string() },
+                "search" => ["query", "pattern", "url"]
+                    .iter()
+                    .find_map(|k| args_val.get(*k).and_then(|v| v.as_str()))
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(name)
+                    .to_string(),
+                _ => name.to_string(),
+            };
+            act.push_step(tkind, name, &label, false, in_flight);
+            continue;
+        }
+
+        if t != "response_item" || pt != "message" {
             continue;
         }
         let role = payload.get("role").and_then(|v| v.as_str()).unwrap_or("");
@@ -2846,14 +3136,40 @@ fn build_codex_transcript(path: &Path) -> (Vec<Value>, bool) {
             continue;
         }
         let text = content_text(payload.get("content")).trim().to_string();
-        if text.is_empty()
-            || (role == "user" && !is_real_prompt(&text))
+        let images = content_images(payload.get("content"));
+        if (text.is_empty() && images.is_empty())
+            || (role == "user" && !text.is_empty() && !is_real_prompt(&text))
             || (role == "assistant" && text == "No response requested.")
         {
             continue;
         }
-        items.push(json!({ "type": "message", "role": role, "text": text }));
+
+        flush_act(&mut items, &mut act);
+        let phase = payload.get("phase").and_then(|v| v.as_str()).unwrap_or("");
+        if role == "assistant" && phase == "commentary" {
+            items.push(json!({
+                "type": "progress",
+                "role": "progress",
+                "text": text,
+                "itemId": format!("codex-prog-{seq_idx}"),
+                "at": ts,
+            }));
+        } else {
+            let mut msg = json!({
+                "type": "message",
+                "role": role,
+                "text": text,
+                "itemId": format!("codex-msg-{seq_idx}"),
+                "at": ts,
+            });
+            if !images.is_empty() {
+                msg["images"] = Value::Array(images);
+            }
+            items.push(msg);
+        }
     }
+
+    flush_act(&mut items, &mut act);
     let (capped, was_capped) = cap_messages(items);
     (capped, truncated || was_capped)
 }
@@ -2883,6 +3199,7 @@ fn build_claude_transcript(path: &Path) -> (Vec<Value>, bool) {
         {
             continue;
         }
+        let ts = parse_rfc3339_ms(obj.get("timestamp").and_then(|v| v.as_str()));
         if role == "assistant"
             && obj.get("staysIfReplyIsCut").and_then(|v| v.as_bool()) == Some(true)
         {
@@ -2895,7 +3212,7 @@ fn build_claude_transcript(path: &Path) -> (Vec<Value>, bool) {
                     .collect::<Vec<_>>()
                     .join("\n\n");
                 if !nar.is_empty() {
-                    items.push(json!({ "type": "progress", "role": "progress", "text": nar }));
+                    items.push(json!({ "type": "progress", "role": "progress", "text": nar, "at": ts }));
                     continue;
                 }
             }
@@ -2909,7 +3226,7 @@ fn build_claude_transcript(path: &Path) -> (Vec<Value>, bool) {
         {
             continue;
         }
-        items.push(json!({ "type": "message", "role": role, "text": text }));
+        items.push(json!({ "type": "message", "role": role, "text": text, "at": ts }));
     }
     let (capped, was_capped) = cap_messages(items);
     (capped, truncated || was_capped)
@@ -2919,7 +3236,7 @@ fn build_opencode_transcript(session_id: &str) -> Result<(Vec<Value>, bool), Str
     let db = paths::opencode_db();
     let con = SqliteConn::open_readonly(&db)?;
     let rows = con.query(
-        "select id, type, data from (select id, type, seq, data from session_message where session_id = ? and type in ('user','assistant') order by seq desc limit 160) order by seq asc",
+        "select id, type, data, time_created from (select id, type, seq, data, time_created from session_message where session_id = ? and type in ('user','assistant') order by seq desc limit 160) order by seq asc",
         &[SqlParam::Text(session_id)],
     )?;
     let mut items = Vec::new();
@@ -2927,7 +3244,9 @@ fn build_opencode_transcript(session_id: &str) -> Result<(Vec<Value>, bool), Str
         let msg_id = r.first().and_then(|v| v.as_str()).unwrap_or("");
         let kind = r.get(1).and_then(|v| v.as_str()).unwrap_or("");
         let data_str = r.get(2).and_then(|v| v.as_str()).unwrap_or("{}");
+        let ts = r.get(3).and_then(|v| v.as_i64()).filter(|&t| t > 0);
         let data: Value = serde_json::from_str(data_str).unwrap_or_else(|_| json!({}));
+        let at = ts.or_else(|| data.pointer("/time/created").and_then(|v| v.as_i64()));
         if kind == "user" {
             let text = data
                 .get("metadata")
@@ -2938,7 +3257,7 @@ fn build_opencode_transcript(session_id: &str) -> Result<(Vec<Value>, bool), Str
                 .trim()
                 .to_string();
             if !text.is_empty() {
-                items.push(json!({ "type": "message", "role": "user", "text": text }));
+                items.push(json!({ "type": "message", "role": "user", "text": text, "at": at }));
             }
         } else if kind == "assistant" && !msg_id.is_empty() {
             let parts = con
@@ -2961,7 +3280,7 @@ fn build_opencode_transcript(session_id: &str) -> Result<(Vec<Value>, bool), Str
             }
             let joined = texts.join("\n\n").trim().to_string();
             if !joined.is_empty() && joined != "No response requested." {
-                items.push(json!({ "type": "message", "role": "assistant", "text": joined }));
+                items.push(json!({ "type": "message", "role": "assistant", "text": joined, "at": at }));
             }
         }
     }
@@ -3029,6 +3348,7 @@ pub fn build_archive_detail(raw_id: &str) -> Result<Value, String> {
                         "type": "message",
                         "role": "user",
                         "text": run.prompt,
+                        "at": run.started_at,
                     }));
                 }
             }
@@ -3081,6 +3401,7 @@ pub fn build_archive_detail(raw_id: &str) -> Result<Value, String> {
             obj.insert("live".into(), json!(true));
             obj.insert("readOnly".into(), json!(false));
             obj.insert("working".into(), json!(working));
+            obj.insert("activity".into(), if working { json!(info.current_activity) } else { Value::Null });
             obj.insert("state".into(), json!(state));
             obj.insert("model".into(), json!(info.model));
             obj.insert("effort".into(), json!(info.effort));
@@ -3202,6 +3523,421 @@ pub fn build_app_state(force: bool) -> Value {
         "prefs": prefs,
         "mobileHosts": crate::mobile_bridge::clean_candidate_hosts(),
     })
+}
+
+// ---------------------------------------------------------------------------
+// Attachments, Idempotent Mobile Sends & Session Changed-Files Review
+// ---------------------------------------------------------------------------
+
+const MAX_ATTACHMENT_BYTES: usize = 15 * 1024 * 1024;
+const MAX_FILE_PREVIEW_BYTES: usize = 64 * 1024;
+
+pub fn attachments_dir() -> PathBuf {
+    let dir = paths::app_data_dir().join("attachments");
+    let _ = std::fs::create_dir_all(&dir);
+    dir
+}
+
+pub fn sanitize_attachment_name(raw: &str) -> String {
+    let leaf = raw
+        .trim()
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or("attachment");
+    let cleaned: String = leaf
+        .chars()
+        .map(|c| {
+            if c.is_alphanumeric() || matches!(c, '.' | '_' | '-') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim_matches('.').trim();
+    if trimmed.is_empty() {
+        return "attachment.bin".to_string();
+    }
+    let stem = trimmed.split('.').next().unwrap_or("").to_ascii_lowercase();
+    let reserved = matches!(
+        stem.as_str(),
+        "" | "con" | "prn" | "aux" | "nul"
+            | "com1" | "com2" | "com3" | "com4" | "com5" | "com6" | "com7" | "com8" | "com9"
+            | "lpt1" | "lpt2" | "lpt3" | "lpt4" | "lpt5" | "lpt6" | "lpt7" | "lpt8" | "lpt9"
+    );
+    let base = if reserved { format!("file_{trimmed}") } else { trimmed.to_string() };
+    if base.len() > 80 {
+        let ext = Path::new(&base)
+            .extension()
+            .and_then(|e| e.to_str())
+            .filter(|e| e.len() <= 10)
+            .map(|e| format!(".{e}"))
+            .unwrap_or_default();
+        let keep = 80usize.saturating_sub(ext.len());
+        format!("{}{}", &base[..keep.min(base.len())], ext)
+    } else {
+        base
+    }
+}
+
+pub fn save_attachment_base64(name: &str, data_base64: &str) -> Result<Value, String> {
+    let raw_b64 = data_base64
+        .trim()
+        .split_once("base64,")
+        .map(|(_, b)| b)
+        .unwrap_or(data_base64.trim());
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(raw_b64)
+        .map_err(|_| "INVALID_ATTACHMENT_DATA".to_string())?;
+    if bytes.is_empty() {
+        return Err("EMPTY_ATTACHMENT".to_string());
+    }
+    if bytes.len() > MAX_ATTACHMENT_BYTES {
+        return Err("ATTACHMENT_TOO_LARGE".to_string());
+    }
+    let safe = sanitize_attachment_name(name);
+    let id = uuid::Uuid::new_v4().simple().to_string();
+    let short_id = &id[..10];
+    let dest = attachments_dir().join(format!("{short_id}_{safe}"));
+    std::fs::write(&dest, &bytes).map_err(|e| format!("ATTACHMENT_WRITE_FAILED: {e}"))?;
+    let mime = visuals::image_mime_for_path(&dest);
+    Ok(json!({
+        "ok": true,
+        "path": dest.to_string_lossy().to_string(),
+        "name": safe,
+        "isImage": mime.is_some(),
+        "mime": mime,
+        "sizeBytes": bytes.len(),
+    }))
+}
+
+pub fn save_attachment_from_path(src_path: &str) -> Result<Value, String> {
+    let src = Path::new(src_path.trim());
+    let meta = std::fs::metadata(src).map_err(|_| "ATTACHMENT_NOT_FOUND".to_string())?;
+    if !meta.is_file() {
+        return Err("ATTACHMENT_NOT_FOUND".to_string());
+    }
+    let size = meta.len() as usize;
+    if size == 0 {
+        return Err("EMPTY_ATTACHMENT".to_string());
+    }
+    if size > MAX_ATTACHMENT_BYTES {
+        return Err("ATTACHMENT_TOO_LARGE".to_string());
+    }
+    let orig_name = src
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "attachment".to_string());
+    let safe = sanitize_attachment_name(&orig_name);
+    let id = uuid::Uuid::new_v4().simple().to_string();
+    let short_id = &id[..10];
+    let dest = attachments_dir().join(format!("{short_id}_{safe}"));
+    std::fs::copy(src, &dest).map_err(|e| format!("ATTACHMENT_COPY_FAILED: {e}"))?;
+    let mime = visuals::image_mime_for_path(&dest);
+    Ok(json!({
+        "ok": true,
+        "path": dest.to_string_lossy().to_string(),
+        "name": orig_name,
+        "isImage": mime.is_some(),
+        "mime": mime,
+        "sizeBytes": size,
+    }))
+}
+
+fn path_to_file_uri(path: &Path) -> String {
+    let fwd = path.to_string_lossy().replace('\\', "/");
+    let encoded = fwd.replace('%', "%25").replace(' ', "%20");
+    format!("file:///{}", encoded.trim_start_matches('/'))
+}
+
+/// Appends validated image/file attachments to a prompt so agents can inspect them directly
+/// and both desktop & mobile transcripts render inline image previews cleanly.
+pub fn format_prompt_with_attachments(prompt: &str, attachments: &[String], skip_images: bool) -> String {
+    let mut lines: Vec<String> = Vec::new();
+    let trimmed = prompt.trim();
+    if !trimmed.is_empty() {
+        lines.push(trimmed.to_string());
+    }
+    let mut att_lines: Vec<String> = Vec::new();
+    for raw in attachments {
+        let p = Path::new(raw.trim());
+        if !p.is_file() {
+            continue;
+        }
+        let name = path_basename(&p.to_string_lossy());
+        let is_img = visuals::image_mime_for_path(p).is_some();
+        if is_img {
+            if !skip_images {
+                att_lines.push(format!("![{name}]({})", path_to_file_uri(p)));
+            }
+        } else {
+            att_lines.push(format!("[Attached file: {}]", p.to_string_lossy()));
+        }
+    }
+    if !att_lines.is_empty() {
+        lines.push(att_lines.join("\n"));
+    }
+    lines.join("\n\n")
+}
+
+fn idempotent_send_cache() -> &'static Mutex<HashMap<String, (i64, Value)>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, (i64, Value)>>> = OnceLock::new();
+    CACHE.get_or_init(Default::default)
+}
+
+pub fn check_idempotent_send(client_msg_id: Option<&str>) -> Option<Value> {
+    let key = client_msg_id.map(str::trim).filter(|s| !s.is_empty())?;
+    let mut guard = idempotent_send_cache().lock();
+    let now = now_ms();
+    guard.retain(|_, (at, _)| now.saturating_sub(*at) < 30 * 60_000);
+    guard.get(key).map(|(_, v)| v.clone())
+}
+
+pub fn record_idempotent_send(client_msg_id: Option<&str>, result: &Value) {
+    let Some(key) = client_msg_id.map(str::trim).filter(|s| !s.is_empty()) else {
+        return;
+    };
+    let mut guard = idempotent_send_cache().lock();
+    if guard.len() > 250 {
+        guard.clear();
+    }
+    guard.insert(key.to_string(), (now_ms(), result.clone()));
+}
+
+pub fn resolve_session_workspace(raw_id: &str) -> Option<PathBuf> {
+    if raw_id.starts_with("room:") {
+        let ws = crate::rooms::get_room_workspace(raw_id)?;
+        let p = paths::expand_workspace_path(&ws);
+        return p.is_dir().then_some(p);
+    }
+    if let Ok(sid) = parse_orca_session_id(raw_id) {
+        let (records, _) = load_orca_session_records();
+        if let Some(rec) = records.get(&sid) {
+            let (_, ws_full) = workspace_from_record(rec);
+            if !ws_full.is_empty() {
+                let p = paths::expand_workspace_path(&ws_full);
+                if p.is_dir() {
+                    return Some(p);
+                }
+            }
+        }
+        return None;
+    }
+    if crate::codex_direct::is_codex_chat_id(raw_id) {
+        if let Ok(info) = crate::codex_direct::inspect_chat(raw_id) {
+            if !info.cwd.is_empty() {
+                let p = PathBuf::from(&info.cwd);
+                if p.is_dir() {
+                    return Some(p);
+                }
+            }
+        }
+        return None;
+    }
+    let all = get_archives(false);
+    let ws = all
+        .get("items")
+        .and_then(|v| v.as_array())
+        .and_then(|arr| arr.iter().find(|it| it.get("id").and_then(|v| v.as_str()) == Some(raw_id)))
+        .and_then(|it| it.get("workspacePath").and_then(|v| v.as_str()))?;
+    if ws.is_empty() {
+        return None;
+    }
+    let p = paths::expand_workspace_path(ws);
+    p.is_dir().then_some(p)
+}
+
+fn run_git_capture(ws: &Path, args: &[&str]) -> Option<String> {
+    let out = std::process::Command::new("git")
+        .args(args)
+        .current_dir(ws)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .creation_flags(orca_rpc::CREATE_NO_WINDOW)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+pub fn get_session_files(raw_id: &str) -> Result<Value, String> {
+    let Some(ws) = resolve_session_workspace(raw_id) else {
+        return Ok(json!({
+            "ok": true,
+            "workspacePath": "",
+            "isGitRepo": false,
+            "files": [],
+        }));
+    };
+    let clean_ws = paths::clean_windows_path(&ws);
+    let mut files: Vec<Value> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+
+    let is_git = run_git_capture(&clean_ws, &["rev-parse", "--is-inside-work-tree"])
+        .map(|s| s.trim() == "true")
+        .unwrap_or(false);
+
+    if is_git {
+        let mut stats: HashMap<String, (i64, i64)> = HashMap::new();
+        for numstat_args in [&["diff", "--numstat"][..], &["diff", "--cached", "--numstat"][..]] {
+            if let Some(txt) = run_git_capture(&clean_ws, numstat_args) {
+                for line in txt.lines() {
+                    let parts: Vec<&str> = line.split('\t').collect();
+                    if parts.len() >= 3 {
+                        let a = parts[0].parse::<i64>().unwrap_or(0);
+                        let d = parts[1].parse::<i64>().unwrap_or(0);
+                        let key = parts[2].trim().replace('\\', "/");
+                        let e = stats.entry(key).or_insert((0, 0));
+                        e.0 += a;
+                        e.1 += d;
+                    }
+                }
+            }
+        }
+        if let Some(porcelain) = run_git_capture(&clean_ws, &["status", "--porcelain=v1", "-uall"]) {
+            for line in porcelain.lines() {
+                if line.len() < 4 {
+                    continue;
+                }
+                let code = &line[..2];
+                let mut rel = line[3..].trim();
+                if let Some((_, rhs)) = rel.split_once(" -> ") {
+                    rel = rhs.trim();
+                }
+                let rel_clean = rel.trim_matches('"').replace('\\', "/");
+                if rel_clean.is_empty() || !seen.insert(rel_clean.to_ascii_lowercase()) {
+                    continue;
+                }
+                let status = if code == "??" || code.contains('A') {
+                    "added"
+                } else if code.contains('D') {
+                    "deleted"
+                } else if code.contains('R') {
+                    "renamed"
+                } else {
+                    "modified"
+                };
+                let full = clean_ws.join(rel_clean.replace('/', "\\"));
+                let size = full.metadata().map(|m| m.len()).unwrap_or(0);
+                let is_img = visuals::image_mime_for_path(&full).is_some();
+                let (added, removed) = stats.get(&rel_clean).copied().unwrap_or((0, 0));
+                files.push(json!({
+                    "path": full.to_string_lossy().to_string(),
+                    "relativePath": rel_clean,
+                    "name": path_basename(&rel_clean),
+                    "status": status,
+                    "added": added,
+                    "removed": removed,
+                    "isImage": is_img,
+                    "sizeBytes": size,
+                }));
+                if files.len() >= 120 {
+                    break;
+                }
+            }
+        }
+    }
+
+    // Sort: images/added/modified first, then by relativePath
+    files.sort_by(|a, b| {
+        let sa = a["relativePath"].as_str().unwrap_or("");
+        let sb = b["relativePath"].as_str().unwrap_or("");
+        sa.cmp(sb)
+    });
+
+    Ok(json!({
+        "ok": true,
+        "workspacePath": clean_ws.to_string_lossy().to_string(),
+        "isGitRepo": is_git,
+        "files": files,
+    }))
+}
+
+pub fn read_session_file(raw_id: &str, requested_path: &str) -> Result<Value, String> {
+    let ws = resolve_session_workspace(raw_id).ok_or_else(|| "WORKSPACE_NOT_FOUND".to_string())?;
+    let clean_ws = paths::clean_windows_path(&ws);
+    let canon_ws = clean_ws
+        .canonicalize()
+        .map_err(|_| "WORKSPACE_NOT_FOUND".to_string())?;
+
+    let req = requested_path.trim();
+    if req.is_empty() {
+        return Err("INVALID_FILE_PATH".to_string());
+    }
+    let cand = {
+        let p = Path::new(req);
+        if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            clean_ws.join(req.replace('/', "\\"))
+        }
+    };
+    let canon_cand = cand
+        .canonicalize()
+        .map_err(|_| "FILE_NOT_FOUND".to_string())?;
+    if !canon_cand.starts_with(&canon_ws) || !canon_cand.is_file() {
+        return Err("FILE_PATH_DENIED".to_string());
+    }
+
+    let rel = canon_cand
+        .strip_prefix(&canon_ws)
+        .map(|r| r.to_string_lossy().replace('\\', "/"))
+        .unwrap_or_else(|_| path_basename(&canon_cand.to_string_lossy()));
+    let name = path_basename(&rel);
+
+    if visuals::image_mime_for_path(&canon_cand).is_some() {
+        let (data_url, mime, bytes) = visuals::encode_image_data_url(&canon_cand)?;
+        return Ok(json!({
+            "ok": true,
+            "isImage": true,
+            "name": name,
+            "relativePath": rel,
+            "path": canon_cand.to_string_lossy().to_string(),
+            "dataUrl": data_url,
+            "mime": mime,
+            "sizeBytes": bytes,
+        }));
+    }
+
+    let diff = run_git_capture(&clean_ws, &["diff", "HEAD", "--", &rel])
+        .or_else(|| run_git_capture(&clean_ws, &["diff", "--", &rel]))
+        .map(|d| {
+            if d.len() > MAX_FILE_PREVIEW_BYTES {
+                format!("{}\n…", truncate_clean(&d, MAX_FILE_PREVIEW_BYTES))
+            } else {
+                d
+            }
+        })
+        .filter(|s| !s.trim().is_empty());
+
+    let meta = std::fs::metadata(&canon_cand).map_err(|_| "FILE_NOT_FOUND".to_string())?;
+    let total_size = meta.len();
+    let mut fh = File::open(&canon_cand).map_err(|e| format!("FILE_READ_ERROR: {e}"))?;
+    let mut buf = vec![0u8; (total_size as usize).min(MAX_FILE_PREVIEW_BYTES)];
+    let n = fh.read(&mut buf).map_err(|e| format!("FILE_READ_ERROR: {e}"))?;
+    buf.truncate(n);
+    let is_binary = buf.iter().take(1024).any(|&b| b == 0);
+    let content = if is_binary {
+        String::new()
+    } else {
+        String::from_utf8_lossy(&buf).into_owned()
+    };
+
+    Ok(json!({
+        "ok": true,
+        "isImage": false,
+        "isBinary": is_binary,
+        "name": name,
+        "relativePath": rel,
+        "path": canon_cand.to_string_lossy().to_string(),
+        "sizeBytes": total_size,
+        "truncated": (total_size as usize) > MAX_FILE_PREVIEW_BYTES,
+        "diff": diff,
+        "content": content,
+    }))
 }
 
 #[cfg(test)]
@@ -3418,6 +4154,69 @@ mod tests {
         let (plain, _) = parse_orca_history(&page);
         let plain_types: Vec<&str> = plain.iter().filter_map(|x| x["type"].as_str()).collect();
         assert_eq!(plain_types, vec!["message", "message", "compaction"]);
+    }
+
+    #[test]
+    fn codex_transcript_extracts_timestamps_activities_and_commentary_progress() {
+        let dir = std::env::temp_dir().join(format!("orca-codex-tr-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("rollout-test.jsonl");
+        let lines = [
+            r#"{"timestamp":"2026-12-30T21:00:00.000Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Check the build"}]}}"#,
+            r#"{"timestamp":"2026-12-30T21:00:05.000Z","type":"event_msg","payload":{"type":"item_completed","item":{"type":"CommandExecution","id":"c1","status":"completed","exit_code":0,"parsed_cmd":[{"type":"unknown","cmd":"cargo test"}]}}}"#,
+            r#"{"timestamp":"2026-12-30T21:00:07.000Z","type":"event_msg","payload":{"type":"item_completed","item":{"type":"FileChange","id":"f1","status":"completed","changes":{"C:\\Work\\src\\main.rs":{"kind":"update"}}}}}"#,
+            r#"{"timestamp":"2026-12-30T21:00:09.000Z","type":"response_item","payload":{"type":"message","role":"assistant","phase":"commentary","content":[{"type":"output_text","text":"Running tests now."}]}}"#,
+            r#"{"timestamp":"2026-12-30T21:00:15.000Z","type":"response_item","payload":{"type":"message","role":"assistant","phase":"final_answer","content":[{"type":"output_text","text":"All tests passed."}]}}"#,
+        ];
+        std::fs::write(&file, lines.join("\n")).unwrap();
+
+        let (items, truncated) = build_codex_transcript(&file);
+        assert!(!truncated);
+        let types: Vec<&str> = items.iter().filter_map(|x| x["type"].as_str()).collect();
+        assert_eq!(types, vec!["message", "activity", "progress", "message"]);
+        assert_eq!(items[0]["role"].as_str(), Some("user"));
+        assert!(items[0]["at"].as_i64().unwrap_or(0) > 0);
+        assert_eq!(items[1]["counts"]["commands"].as_u64(), Some(1));
+        assert_eq!(items[1]["counts"]["edits"].as_u64(), Some(1));
+        assert!(items[1]["at"].as_i64().unwrap_or(0) > 0);
+        assert_eq!(items[2]["text"].as_str(), Some("Running tests now."));
+        assert!(items[2]["at"].as_i64().unwrap_or(0) > 0);
+        assert_eq!(items[3]["text"].as_str(), Some("All tests passed."));
+        assert!(items[3]["at"].as_i64().unwrap_or(0) > 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn attachment_sanitization_and_idempotency_cache_work() {
+        assert_eq!(sanitize_attachment_name("../../evil/photo 1.png"), "photo_1.png");
+        assert!(sanitize_attachment_name("CON.txt").starts_with("file_"));
+
+        let dir = std::env::temp_dir().join(format!("orca-att-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let img = dir.join("my shot.png");
+        let txt = dir.join("notes.txt");
+        std::fs::write(&img, b"\x89PNG\r\n\x1a\n").unwrap();
+        std::fs::write(&txt, b"hello").unwrap();
+
+        let formatted = format_prompt_with_attachments(
+            "Check these",
+            &[img.to_string_lossy().to_string(), txt.to_string_lossy().to_string()],
+            false,
+        );
+        assert!(formatted.contains("![my shot.png](file:///"));
+        assert!(formatted.contains("%20shot.png)"));
+        assert!(formatted.contains("[Attached file:"));
+
+        let key = format!("test-idemp-{}", uuid::Uuid::new_v4());
+        assert!(check_idempotent_send(Some(&key)).is_none());
+        record_idempotent_send(Some(&key), &json!({ "ok": true, "id": "orca:1" }));
+        assert_eq!(
+            check_idempotent_send(Some(&key)).and_then(|v| v["id"].as_str().map(str::to_string)),
+            Some("orca:1".to_string())
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

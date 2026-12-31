@@ -50,13 +50,23 @@ function openChat(id) {
   S.detail = seenDetails.get(id) || null;
   S.detailMisses = 0;
   S.sel = { agent: '', model: '', effort: '', touched: false };
+  S.chatSearch = { open: false, query: '', matches: [], index: 0 };
+  S.filesDrawer = { open: false, loading: false, data: null };
   sawChat(id);
   $('#canvas').innerHTML =
     '<header class="chat-head" id="chatHead"></header><div class="members" id="members" data-sort></div>' +
-    '<div class="stream"><div class="messages" id="messages"><div id="msgs"></div></div>' +
+    '<div class="find-bar" id="findBar" hidden></div>' +
+    '<div class="chat-body"><div class="stream"><div class="messages" id="messages"><div id="msgs"></div></div>' +
+    `<button class="btn sm sel-quote-pop" id="selQuotePop" data-act="quote-selection" type="button" hidden>${IC.quote} ${esc(t('quote'))}</button>` +
     `<button class="btn sm jump" id="jump" data-act="jump" type="button" hidden>${IC.down} ${esc(t('jumpDown'))}</button></div>` +
+    '<aside class="files-drawer" id="filesDrawer" hidden></aside></div>' +
     '<div class="dock" id="dock" hidden><div><div class="status" id="status" role="status"></div><div id="composerSlot"></div></div></div>';
-  $('#messages').addEventListener('scroll', syncJump, { passive: true });
+  $('#messages').addEventListener('scroll', () => {
+    syncJump();
+    hideSelectionQuote();
+  }, { passive: true });
+  $('#messages').addEventListener('mouseup', () => setTimeout(updateSelectionQuotePill, 10));
+  $('#messages').addEventListener('keyup', () => setTimeout(updateSelectionQuotePill, 10));
   if (S.detail) renderChat(true);
   else paint($('#msgs'), pendingHere().length ? '' : '<div class="blank"><span class="spin"></span></div>');
   renderSidebar();
@@ -118,6 +128,11 @@ function renderHead() {
   const btn = (pop, icon, label, cls) =>
     `<button class="btn sm ${cls || 'quiet'}" data-pop="${pop}" data-focus="${pop}" title="${esc(label)}" type="button">${icon} <span>${esc(label)}</span></button>`;
   let actions = '';
+  actions += `<button class="icon-btn${S.chatSearch.open ? ' active' : ''}" data-act="toggle-search" data-focus="toggle-search" title="${esc(t('findInChat'))}" aria-label="${esc(t('findInChat'))}" type="button">${IC.search}</button>`;
+  if (d.workspacePath) {
+    actions += `<button class="icon-btn${S.filesDrawer.open ? ' active' : ''}" data-act="toggle-files" data-focus="toggle-files" title="${esc(t('filesTitle'))}" aria-label="${esc(t('filesTitle'))}" type="button">${IC.files}</button>`;
+  }
+  actions += `<button class="icon-btn${S.spin.chat ? ' is-spinning' : ''}" data-act="refresh-chat" data-focus="refresh-chat" title="${esc(t('refreshChat'))}" aria-label="${esc(t('refreshChat'))}" type="button">${IC.refresh}</button>`;
   if (d.live && !d.isRoom) actions += btn('auto', rule ? '<i class="dot ok"></i>' : IC.repeat, t('autoTitle'));
   if (d.live && d.isRoom) actions += btn('room', IC.gear, t('roomSettings'));
   if (d.live && !d.directCodex) actions += btn('add-agent', IC.plus, t('addAgent'));
@@ -246,11 +261,12 @@ function activityHtml(act) {
   const allImgs = imgs.length > 3
     ? `<div class="act-all-thumbs">${imgs.map(renderThumbTag).join('')}</div>`
     : '';
+  const clock = act.at ? `<time class="sub-time">${esc(fmtClock(act.at))}</time>` : '';
   return (
     `<details class="act-group${act.running ? ' is-live' : ''}" data-act-id="${esc(id)}"${isOpen ? ' open' : ''}>` +
     `<summary class="act-summary">` +
     `<span class="act-label">${act.running ? '<span class="spin s live"></span>' : ''}<span class="any">${esc(summary)}</span><span class="act-chev">${IC.chev}</span></span>` +
-    `${preview}</summary>` +
+    `<span class="act-right">${preview}${clock}</span></summary>` +
     `<div class="act-body">${stepRows ? `<ul class="act-steps">${stepRows}</ul>` : ''}${allImgs}</div></details>`
   );
 }
@@ -260,6 +276,7 @@ function saidHtml(group, speaker) {
   const last = group[group.length - 1];
   const meta = [...group].reverse().find((x) => x.type === 'message') || last;
   const id = meta.agent || last.agent || speaker;
+  const authorLabel = meta.agentName || agentName(id);
   const known = meta.model && modelList(id).find((m) => m.id === meta.model);
   const info = [known ? known.label || known.id : meta.model, meta.effort, fmtClock(last.at || meta.at)].filter(Boolean).join(' · ');
   const tag = (cls, key) => `<span class="verdict ${cls}">${esc(t(key))}</span>`;
@@ -276,17 +293,28 @@ function saidHtml(group, speaker) {
     .map((x) => {
       if (x.type === 'activity') return activityHtml(x);
       if (x.type === 'progress') {
-        return `<div class="md progress-note"${x.sessionId ? ` data-session-id="${esc(x.sessionId)}"` : ''}>${window.MD.render(x.text, t('copy'))}</div>`;
+        const pt = x.at ? `<time class="sub-time">${esc(fmtClock(x.at))}</time>` : '';
+        return `<div class="md progress-note"${x.sessionId ? ` data-session-id="${esc(x.sessionId)}"` : ''}>${window.MD.render(x.text, t('copy'))}${pt}</div>`;
       }
       return `<div class="md msg-body"${x.sessionId ? ` data-session-id="${esc(x.sessionId)}"` : ''}>${window.MD.render(x.text, t('copy'))}${renderItemImages(x.images)}</div>`;
     })
     .join('');
+  const msgIdx = Number.isInteger(last._idx) ? last._idx : meta._idx;
+  const quoteBtn = hasCopyableText && S.detail && S.detail.live
+    ? `<button class="icon-btn" data-quote-msg data-author="${esc(authorLabel)}" title="${esc(t('quote'))}" aria-label="${esc(t('quote'))}" type="button">${IC.quote}</button>`
+    : '';
+  const branchBtn = Number.isInteger(msgIdx)
+    ? `<button class="icon-btn" data-branch-msg="${msgIdx}" title="${esc(t('branchFromHere'))}" aria-label="${esc(t('branchFromHere'))}" type="button">${IC.branch}</button>`
+    : '';
   const copyBtn = hasCopyableText
     ? `<button class="icon-btn" data-copy-msg title="${esc(t('copy'))}" aria-label="${esc(t('copy'))}" type="button">${IC.copy}</button>`
     : '';
+  const actionWrap = (quoteBtn || branchBtn || copyBtn)
+    ? `<span class="msg-acts">${quoteBtn}${branchBtn}${copyBtn}</span>`
+    : '';
   return (
-    `<div class="said who${meta.plan ? ' plan' : ''}" data-agent="${agentKey(id)}"><header>${mark(id, 's')}<b>${esc(meta.agentName || agentName(id))}</b>${verdict}<small><bdi>${esc(info)}</bdi></small>` +
-    `${copyBtn}</header>` +
+    `<div class="said who${meta.plan ? ' plan' : ''}" data-agent="${agentKey(id)}"${Number.isInteger(msgIdx) ? ` data-msg-idx="${msgIdx}"` : ''}><header>${mark(id, 's')}<b>${esc(authorLabel)}</b>${verdict}<small><bdi>${esc(info)}</bdi></small>` +
+    `${actionWrap}</header>` +
     `${meta.vote ? `<details class="vote"><summary>${esc(t('voteNotes'))}</summary>${text}</details>` : text}</div>`
   );
 }
@@ -323,7 +351,8 @@ async function doIdeas(button) {
 function groupItems(items) {
   const out = [];
   let open = new Map();
-  for (const it of items) {
+  items.forEach((raw, idx) => {
+    const it = Object.assign({ _idx: idx }, raw);
     if (it.type === 'progress' || it.type === 'activity') {
       const key = `${it.agent || ''}`;
       if (!open.has(key)) {
@@ -331,30 +360,41 @@ function groupItems(items) {
         out.push({ type: 'said', group: open.get(key) });
       }
       open.get(key).push(it);
-      continue;
+      return;
     }
     if (it.type !== 'message' || it.role === 'user') {
       open = new Map();
       out.push(it);
-      continue;
+      return;
     }
-    if (!String(it.text || '').trim() && !(Array.isArray(it.images) && it.images.length)) continue;
+    if (!String(it.text || '').trim() && !(Array.isArray(it.images) && it.images.length)) return;
     const key = `${it.agent || ''}${it.vote ? ':vote' : it.plan ? ':plan' : ''}`;
     if (!open.has(key)) {
       open.set(key, []);
       out.push({ type: 'said', group: open.get(key) });
     }
     open.get(key).push(it);
-  }
+  });
   return out;
 }
 
 function itemHtml(it, speaker) {
   if (it.type === 'message') {
-    const copyBtn = String(it.text || '').trim()
-      ? `<button class="icon-btn me-copy" data-copy-msg title="${esc(t('copy'))}" aria-label="${esc(t('copy'))}" type="button">${IC.copy}</button>`
+    const hasTxt = !!String(it.text || '').trim();
+    const tm = it.at ? `<time class="msg-time">${esc(fmtClock(it.at))}</time>` : '';
+    const copyBtn = hasTxt
+      ? `<button class="icon-btn me-act" data-copy-msg title="${esc(t('copy'))}" aria-label="${esc(t('copy'))}" type="button">${IC.copy}</button>`
       : '';
-    return `<div class="said me"><div class="md">${window.MD.render(it.text, t('copy'))}${renderItemImages(it.images)}</div>${copyBtn}</div>`;
+    const quoteBtn = hasTxt && S.detail && S.detail.live
+      ? `<button class="icon-btn me-act" data-quote-msg title="${esc(t('quote'))}" aria-label="${esc(t('quote'))}" type="button">${IC.quote}</button>`
+      : '';
+    const branchBtn = Number.isInteger(it._idx)
+      ? `<button class="icon-btn me-act" data-branch-msg="${it._idx}" title="${esc(t('branchFromHere'))}" aria-label="${esc(t('branchFromHere'))}" type="button">${IC.branch}</button>`
+      : '';
+    const metaRow = (tm || copyBtn || quoteBtn || branchBtn)
+      ? `<div class="me-meta">${tm}${copyBtn}${quoteBtn}${branchBtn}</div>`
+      : '';
+    return `<div class="said me"${Number.isInteger(it._idx) ? ` data-msg-idx="${it._idx}"` : ''}><div class="md">${window.MD.render(it.text, t('copy'))}${renderItemImages(it.images)}</div>${metaRow}</div>`;
   }
   if (it.type === 'said') return saidHtml(it.group, speaker);
   if (it.type === 'compaction') {
@@ -459,6 +499,15 @@ function paintList(box, blocks) {
   box._html = null;
 }
 
+function itemTimestamp(it) {
+  if (!it) return 0;
+  if (it.type === 'said') {
+    const found = (it.group || []).find((x) => x.at > 0);
+    return found ? Number(found.at) : 0;
+  }
+  return it.at > 0 ? Number(it.at) : 0;
+}
+
 function renderMessages(toEnd) {
   const d = S.detail;
   const box = $('#messages');
@@ -466,16 +515,26 @@ function renderMessages(toEnd) {
   const blocks = [];
   if (d.hasOlder) blocks.push(`<div class="event"><span>${esc(t('olderInOrca'))}</span></div>`);
   let speaker = (d.agentsUsed && d.agentsUsed[0]) || d.agent;
+  let lastDay = '';
   for (const it of groupItems(d.items || [])) {
     if (it.type === 'switch' && it.to) speaker = it.to;
+    const ts = itemTimestamp(it);
+    if (ts) {
+      const dk = dayKey(ts);
+      if (dk && dk !== lastDay) {
+        lastDay = dk;
+        blocks.push(`<div class="event day-sep"><span>${esc(dayDividerLabel(ts))}</span></div>`);
+      }
+    }
     const html = itemHtml(it, speaker);
     if (html) blocks.push(html);
   }
-  for (const p of pendingHere()) blocks.push(`<div class="said me wait"><div class="md">${window.MD.render(p.text, t('copy'))}</div></div>`);
+  for (const p of pendingHere()) blocks.push(`<div class="said me wait"><div class="md">${window.MD.render(p.text, t('copy'))}</div><div class="me-meta"><time class="msg-time">${esc(fmtClock(p.at))}</time></div></div>`);
   for (const pr of d.pendingPrompts || []) blocks.push(askHtml(pr));
   if (!blocks.length) blocks.push(`<div class="blank"><p>${esc(t('emptyChat'))}</p></div>`);
   paintList($('#msgs'), blocks);
   hydrateVisuals($('#msgs'));
+  if (S.chatSearch.open && S.chatSearch.query.trim()) runChatSearch(false);
   if (toEnd || nearEnd) box.scrollTop = box.scrollHeight;
   syncJump();
 }
@@ -629,8 +688,8 @@ const toolLine = (a) => (a && (a.tool || a.detail) ? `<span class="tool">${esc([
 function statusHtml() {
   const d = S.detail;
   const w = d.workflow || {};
-  if (S.state && orcaStarting() && (d.offline || !orcaUp())) return `<span class="spin s"></span><p>${esc(t('orcaOpening'))}</p>`;
-  if (d.offline || S.detailMisses >= 3 || (S.state && !orcaUp())) {
+  if (!d.directCodex && S.state && orcaStarting() && (d.offline || !orcaUp())) return `<span class="spin s"></span><p>${esc(t('orcaOpening'))}</p>`;
+  if (d.offline || S.detailMisses >= 3 || (!d.directCodex && S.state && !orcaUp())) {
     return `<span class="dot bad"></span><p>${esc(t('orcaLost'))}</p>${act('start-headless', t('startOrca'), 'primary', S.engineBusy ? 'disabled' : '')}`;
   }
   if (S.stopping.has(S.currentId)) return `<span class="spin s"></span><p>${esc(t('stopping'))}</p>`;
@@ -749,7 +808,9 @@ function syncSend() {
   const field = $('#field');
   if (!field) return;
   const mic = micHere();
-  const empty = !field.value.trim() && !mic;
+  const hasAtt = currentAttachments().length > 0;
+  const hasQuote = !!(S.quotes[chatKey()] && S.quotes[chatKey()].text);
+  const empty = !field.value.trim() && !hasAtt && !hasQuote && !mic;
   const direct = S.mode === 'chat' && !!(S.detail && S.detail.directCodex);
   const working = S.mode === 'chat' && isWorking();
   const off = empty || S.starting || (direct && working) || (!direct && S.state && !orcaUp());
@@ -766,6 +827,8 @@ function renderChat(toEnd) {
   if (S.mode !== 'chat' || !S.detail) return;
   renderHead();
   renderMembers();
+  renderFindBar();
+  renderFilesDrawer();
   renderComposer();
   renderStatus();
   renderMessages(toEnd);
@@ -776,14 +839,23 @@ async function sendMessage() {
   const id = S.currentId;
   const d = S.detail;
   const field = $('#field');
-  const text = field ? field.value.trim() : '';
-  if (!d || !d.live || !text) return;
+  const rawText = field ? field.value.trim() : '';
+  const savedQuote = S.quotes[id] || null;
+  const text = composeWithQuote(rawText, id);
+  const atts = currentAttachments(id).slice();
+  const attPaths = atts.map((a) => a.path);
+  if (!d || !d.live || (!text && !attPaths.length)) return;
   if (d.directCodex && isWorking()) return;
   if (!d.directCodex && !orcaUp()) return toast(t('errOrcaDown'), true);
   field.value = '';
   field.dispatchEvent(new Event('input'));
+  delete S.quotes[id];
+  delete S.attachments[id];
+  renderQuoteBar();
+  renderAttachments();
   clearTimeout(saveDraft.timer);
-  const entry = addPending(id, text, countOf(d.items, text) + pendingHere().filter((p) => sameText(p.text, text)).length);
+  const previewText = text || atts.map((a) => a.name).join(', ');
+  const entry = addPending(id, previewText, countOf(d.items, previewText) + pendingHere().filter((p) => sameText(p.text, previewText)).length);
   entry.sending = true;
   const other = !d.working && busyInFolder(d.workspacePath, id);
   if (other) toast(t('folderBusyBody', other.title || ''), true);
@@ -793,8 +865,8 @@ async function sendMessage() {
   renderChat(true);
   try {
     const res = d.isRoom
-      ? await invoke('send_room_message', { roomId: id, text, targetAgents: null })
-      : await invoke('send_message', { id, text, agent: sel.agent || d.agent, model: sendModel, effort: sendEffort });
+      ? await invoke('send_room_message', { roomId: id, text, targetAgents: null, attachments: attPaths.length ? attPaths : null })
+      : await invoke('send_message', { id, text, agent: sel.agent || d.agent, model: sendModel, effort: sendEffort, attachments: attPaths.length ? attPaths : null });
     entry.sending = false;
     entry.at = Date.now();
     showWarnings(res || {});
@@ -802,7 +874,12 @@ async function sendMessage() {
     Memo.set('drafts', S.drafts);
   } catch (err) {
     dropPending(id, entry);
-    putInBox(id, text);
+    if (rawText) putInBox(id, rawText);
+    if (savedQuote) S.quotes[id] = savedQuote;
+    if (atts.length) S.attachments[id] = atts;
+    renderQuoteBar();
+    renderAttachments();
+    syncSend();
     toast(friendlyError(err), true);
   }
   if (S.currentId === id) {
@@ -875,4 +952,326 @@ function renameChat() {
     else if (e.key === 'Escape') finish(false);
   });
   input.addEventListener('blur', () => finish(true));
+}
+
+/* ---------- In-chat search, Quote, Branch, and Changed-Files Drawer ---------- */
+function toggleChatSearch(forceOpen) {
+  if (S.mode !== 'chat') return;
+  const next = forceOpen === true ? true : !S.chatSearch.open;
+  S.chatSearch.open = next;
+  if (!next) {
+    S.chatSearch.query = '';
+    S.chatSearch.matches = [];
+    S.chatSearch.index = 0;
+    clearSearchHighlights();
+  }
+  renderHead();
+  renderFindBar();
+  if (next) {
+    const inp = $('#findInput');
+    if (inp) {
+      inp.focus();
+      inp.select();
+    }
+  }
+}
+
+function renderFindBar() {
+  const bar = $('#findBar');
+  if (!bar) return;
+  if (!S.chatSearch.open) {
+    bar.hidden = true;
+    return;
+  }
+  bar.hidden = false;
+  const count = S.chatSearch.matches.length;
+  const q = S.chatSearch.query.trim();
+  const status = !q ? '' : count ? `${S.chatSearch.index + 1} / ${count}` : t('findNoMatch');
+  if (!$('#findInput', bar)) {
+    bar.innerHTML =
+      `<span class="find-ic">${IC.search}</span>` +
+      `<input id="findInput" class="any" type="search" autocomplete="off" spellcheck="false" placeholder="${esc(t('findPlaceholder'))}" value="${esc(S.chatSearch.query)}">` +
+      `<span class="find-count" id="findCount">${esc(status)}</span>` +
+      `<button class="icon-btn" data-act="find-prev" title="${esc(t('findPrev'))}" aria-label="${esc(t('findPrev'))}" type="button">${IC.prev}</button>` +
+      `<button class="icon-btn" data-act="find-next" title="${esc(t('findNext'))}" aria-label="${esc(t('findNext'))}" type="button">${IC.down}</button>` +
+      `<button class="btn sm quiet" data-pop="my-msgs" title="${esc(t('jumpMyMsgs'))}" type="button">${IC.list} <span>${esc(t('jumpMyMsgs'))}</span></button>` +
+      `<button class="icon-btn" data-act="close-search" title="${esc(t('visualClose'))}" aria-label="${esc(t('visualClose'))}" type="button">${IC.x}</button>`;
+    const inp = $('#findInput', bar);
+    inp.addEventListener('input', () => {
+      S.chatSearch.query = inp.value;
+      S.chatSearch.index = 0;
+      runChatSearch(true);
+    });
+    inp.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        stepChatSearch(e.shiftKey ? -1 : 1);
+      } else if (e.key === 'Escape') {
+        e.preventDefault();
+        toggleChatSearch(false);
+      }
+    });
+  } else {
+    const cntEl = $('#findCount', bar);
+    if (cntEl) cntEl.textContent = status;
+  }
+}
+
+function clearSearchHighlights() {
+  const root = $('#msgs');
+  if (!root) return;
+  for (const m of $$('mark.find-hit', root)) {
+    const parent = m.parentNode;
+    if (!parent) continue;
+    parent.replaceChild(document.createTextNode(m.textContent || ''), m);
+    parent.normalize();
+  }
+}
+
+function runChatSearch(jumpToCurrent) {
+  clearSearchHighlights();
+  const root = $('#msgs');
+  const q = S.chatSearch.query.trim();
+  if (!root || !q) {
+    S.chatSearch.matches = [];
+    S.chatSearch.index = 0;
+    renderFindBar();
+    return;
+  }
+  const low = q.toLowerCase();
+  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+  const nodes = [];
+  let n;
+  while ((n = walker.nextNode())) {
+    if (!n.nodeValue || !n.parentElement) continue;
+    if (n.parentElement.closest('button, time, .msg-acts, .me-meta')) continue;
+    if (n.nodeValue.toLowerCase().includes(low)) nodes.push(n);
+  }
+  const marks = [];
+  for (const node of nodes) {
+    const text = node.nodeValue;
+    const textLow = text.toLowerCase();
+    const frag = document.createDocumentFragment();
+    let pos = 0;
+    while (true) {
+      const hit = textLow.indexOf(low, pos);
+      if (hit < 0) break;
+      if (hit > pos) frag.appendChild(document.createTextNode(text.slice(pos, hit)));
+      const mk = document.createElement('mark');
+      mk.className = 'find-hit';
+      mk.textContent = text.slice(hit, hit + q.length);
+      frag.appendChild(mk);
+      marks.push(mk);
+      pos = hit + q.length;
+    }
+    if (pos < text.length) frag.appendChild(document.createTextNode(text.slice(pos)));
+    if (node.parentNode) node.parentNode.replaceChild(frag, node);
+  }
+  S.chatSearch.matches = marks;
+  if (!marks.length) S.chatSearch.index = 0;
+  else S.chatSearch.index = Math.min(S.chatSearch.index, marks.length - 1);
+  if (marks.length) {
+    const cur = marks[S.chatSearch.index];
+    cur.classList.add('find-cur');
+    if (jumpToCurrent) cur.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  }
+  renderFindBar();
+}
+
+function stepChatSearch(delta) {
+  const list = S.chatSearch.matches;
+  if (!list.length) return;
+  if (list[S.chatSearch.index]) list[S.chatSearch.index].classList.remove('find-cur');
+  S.chatSearch.index = (S.chatSearch.index + delta + list.length) % list.length;
+  const cur = list[S.chatSearch.index];
+  cur.classList.add('find-cur');
+  cur.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  renderFindBar();
+}
+
+function jumpToMessageIndex(idx) {
+  closePopover();
+  const node = $(`[data-msg-idx="${idx}"]`, $('#msgs'));
+  if (!node) return;
+  node.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  node.classList.add('msg-flash');
+  setTimeout(() => node.classList.remove('msg-flash'), 1200);
+}
+
+/* ---------- Quote selection & message ---------- */
+let pendingSelectionQuote = null;
+
+function hideSelectionQuote() {
+  const pop = $('#selQuotePop');
+  if (pop) pop.hidden = true;
+  pendingSelectionQuote = null;
+}
+
+function updateSelectionQuotePill() {
+  const pop = $('#selQuotePop');
+  const stream = $('.stream');
+  if (!pop || !stream || !S.detail || !S.detail.live) return hideSelectionQuote();
+  const sel = window.getSelection();
+  if (!sel || sel.isCollapsed || !sel.rangeCount) return hideSelectionQuote();
+  const text = sel.toString().trim();
+  if (text.length < 2) return hideSelectionQuote();
+  const range = sel.getRangeAt(0);
+  const host = range.commonAncestorContainer.nodeType === 1
+    ? range.commonAncestorContainer
+    : range.commonAncestorContainer.parentElement;
+  const said = host && host.closest && host.closest('.said');
+  if (!said || !$('#msgs').contains(said)) return hideSelectionQuote();
+  const rect = range.getBoundingClientRect();
+  const sRect = stream.getBoundingClientRect();
+  if (!rect.width && !rect.height) return hideSelectionQuote();
+  const authorEl = $('header b', said);
+  pendingSelectionQuote = { text: text.slice(0, 600), author: authorEl ? authorEl.textContent : '' };
+  pop.hidden = false;
+  const left = Math.max(12, Math.min(sRect.width - 110, rect.left - sRect.left + rect.width / 2 - 44));
+  const top = Math.max(8, rect.top - sRect.top - 36);
+  pop.style.left = `${Math.round(left)}px`;
+  pop.style.top = `${Math.round(top)}px`;
+}
+
+function setQuoteForCurrent(text, author) {
+  const clean = String(text || '').trim().slice(0, 600);
+  if (!clean) return;
+  S.quotes[chatKey()] = { text: clean, author: author || '' };
+  renderQuoteBar();
+  syncSend();
+  const f = $('#field');
+  if (f) f.focus();
+}
+
+function quoteCurrentSelection() {
+  if (!pendingSelectionQuote) return;
+  const q = pendingSelectionQuote;
+  hideSelectionQuote();
+  const sel = window.getSelection();
+  if (sel) sel.removeAllRanges();
+  setQuoteForCurrent(q.text, q.author);
+}
+
+/* ---------- Branch / fork conversation from an older message ---------- */
+function branchFromMessage(msgIdx) {
+  const d = S.detail;
+  if (!d || !Array.isArray(d.items)) return;
+  const slice = d.items
+    .slice(0, Number(msgIdx) + 1)
+    .filter((it) => it && it.type === 'message' && String(it.text || '').trim())
+    .slice(-8);
+  const lines = [];
+  if (d.title) lines.push(`Branched from: ${d.title}`);
+  for (const m of slice) {
+    const who = m.role === 'user' ? 'User' : (m.agentName || agentName(m.agent || d.agent) || 'Assistant');
+    const body = String(m.text || '').trim().replace(/\s+/g, ' ').slice(0, 420);
+    lines.push(`[${who}]: ${body}`);
+  }
+  const prompt = `Branch from this checkpoint of our previous conversation (ignore anything that came after it):\n\n${lines.join('\n')}\n\nNew direction: `;
+  if (d.workspacePath) S.workspace = d.workspacePath;
+  const a = installedAgents().find((x) => x.available && agentKey(x.id) === agentKey(d.agent));
+  if (a) S.picked = [{ agent: a.id, model: '', effort: '', role: 'lead' }];
+  saveDraft('new', prompt);
+  showHome(true);
+  toast(t('branchStarted'));
+}
+
+/* ---------- Session Changed-Files Drawer ---------- */
+function toggleFilesDrawer() {
+  if (S.mode !== 'chat') return;
+  S.filesDrawer.open = !S.filesDrawer.open;
+  renderHead();
+  renderFilesDrawer();
+  if (S.filesDrawer.open) loadSessionFiles();
+}
+
+async function loadSessionFiles() {
+  const id = S.currentId;
+  if (!id) return;
+  S.filesDrawer.loading = true;
+  renderFilesDrawer();
+  const data = await attempt(() => invoke('get_session_files', { id }));
+  if (S.currentId !== id) return;
+  S.filesDrawer.loading = false;
+  if (data) S.filesDrawer.data = data;
+  renderFilesDrawer();
+}
+
+function renderFilesDrawer() {
+  const el = $('#filesDrawer');
+  if (!el) return;
+  if (!S.filesDrawer.open) {
+    el.hidden = true;
+    return;
+  }
+  el.hidden = false;
+  const data = S.filesDrawer.data;
+  const loading = S.filesDrawer.loading;
+  const files = (data && data.files) || [];
+  let body = '';
+  if (loading && !data) {
+    body = `<div class="files-empty"><span class="spin s"></span></div>`;
+  } else if (data && !data.isGitRepo && !files.length) {
+    body = `<p class="files-empty">${esc(t('filesNotGit'))}</p>`;
+  } else if (!files.length) {
+    body = `<p class="files-empty">${esc(t('filesEmpty'))}</p>`;
+  } else {
+    body = `<div class="files-list">${files
+      .map((f) => {
+        const badge = t('fileStatus_' + f.status) || f.status;
+        const stat = (f.added || f.removed)
+          ? `<small class="file-stat" dir="ltr"><i class="add">+${f.added}</i> <i class="del">-${f.removed}</i></small>`
+          : '';
+        return (
+          `<div class="file-row">` +
+          `<button class="file-open" data-preview-file="${esc(f.relativePath)}" title="${esc(f.relativePath)}" type="button">` +
+          `<span class="file-badge st-${esc(f.status)}">${esc(badge)}</span>` +
+          `<span class="file-path" dir="ltr"><b>${esc(f.name)}</b><small>${esc(f.relativePath)}</small></span>${stat}</button>` +
+          `<button class="icon-btn" data-reveal-file="${esc(f.path)}" title="${esc(t('revealFile'))}" aria-label="${esc(t('revealFile'))}" type="button">${IC.ext}</button></div>`
+        );
+      })
+      .join('')}</div>`;
+  }
+  const wsPath = (data && data.workspacePath) || (S.detail && S.detail.workspacePath) || '';
+  paint(
+    el,
+    `<header class="files-head"><strong>${esc(t('filesTitle'))}</strong>` +
+    `<div class="row">` +
+    (wsPath ? `<button class="icon-btn" data-act="open-workspace-folder" title="${esc(t('openFolder'))}" aria-label="${esc(t('openFolder'))}" type="button">${IC.folder}</button>` : '') +
+    `<button class="icon-btn${loading ? ' is-spinning' : ''}" data-act="refresh-files" title="${esc(t('refreshChat'))}" aria-label="${esc(t('refreshChat'))}" type="button">${IC.refresh}</button>` +
+    `<button class="icon-btn" data-act="close-files" title="${esc(t('visualClose'))}" aria-label="${esc(t('visualClose'))}" type="button">${IC.x}</button>` +
+    `</div></header>${body}`
+  );
+}
+
+async function openFilePreviewModal(relPath) {
+  const id = S.currentId;
+  if (!id || !relPath) return;
+  const res = await attempt(() => invoke('read_session_file', { id, path: relPath }));
+  if (!res) return;
+  if (res.isImage && res.dataUrl) {
+    const img = document.createElement('img');
+    img.src = res.dataUrl;
+    img.alt = res.name || relPath;
+    return openImageLightbox(img);
+  }
+  const dlg = document.createElement('dialog');
+  dlg.className = 'visual-modal file-preview-modal';
+  const body = res.isBinary
+    ? `<p class="files-empty">${esc(t('fileBinary'))}</p>`
+    : (res.diff ? `<div class="file-sec"><h4>${esc(t('fileDiff'))}</h4><pre class="diff-pre">${esc(res.diff)}</pre></div>` : '') +
+      `<div class="file-sec"><h4>${esc(t('filePreview'))}${res.truncated ? ` · <small>${esc(t('fileTruncated'))}</small>` : ''}</h4><pre class="diff-pre">${esc(res.content || '')}</pre></div>`;
+  dlg.innerHTML =
+    `<header class="visual-modal-head">` +
+    `<strong dir="ltr">${esc(res.relativePath || relPath)}</strong>` +
+    `<div class="row">` +
+    (res.path ? `<button class="btn sm quiet" data-reveal-file="${esc(res.path)}" type="button">${IC.ext} ${esc(t('revealFile'))}</button>` : '') +
+    `<button class="btn sm" data-modal-close type="button">${esc(t('visualClose'))}</button>` +
+    `</div></header><div class="file-preview-body">${body}</div>`;
+  document.body.appendChild(dlg);
+  dlg.addEventListener('close', () => dlg.remove());
+  dlg.addEventListener('click', (ev) => {
+    if (ev.target === dlg || ev.target.closest('[data-modal-close]')) dlg.close();
+  });
+  dlg.showModal();
 }

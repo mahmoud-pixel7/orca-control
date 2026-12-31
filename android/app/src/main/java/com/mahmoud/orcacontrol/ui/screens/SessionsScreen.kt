@@ -22,11 +22,12 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.NotificationsActive
-import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -52,7 +53,9 @@ import com.mahmoud.orcacontrol.ui.components.AgentMark
 import com.mahmoud.orcacontrol.ui.components.OrcaDivider
 import com.mahmoud.orcacontrol.ui.components.OrcaGroup
 import com.mahmoud.orcacontrol.ui.components.OrcaSegmentedControl
+import com.mahmoud.orcacontrol.ui.components.SpinningRefreshButton
 import com.mahmoud.orcacontrol.ui.components.StatusDot
+import com.mahmoud.orcacontrol.ui.components.fmtResetSmart
 import com.mahmoud.orcacontrol.ui.theme.LocalOrcaColors
 import com.mahmoud.orcacontrol.ui.theme.OrcaType
 import java.text.SimpleDateFormat
@@ -60,12 +63,14 @@ import java.util.Calendar
 import java.util.Date
 import java.util.Locale
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SessionsScreen(
     connection: ConnectionState,
     appState: AppStateSnapshot,
     sessions: List<SessionSummary>,
     sessionsLoaded: Boolean,
+    refreshing: Boolean,
     onRefresh: () -> Unit,
     onOpenChat: (String) -> Unit,
     onNewChat: () -> Unit,
@@ -105,12 +110,11 @@ fun SessionsScreen(
                 Text(stringResource(R.string.app_name), style = OrcaType.largeTitle, color = colors.text)
                 ConnectionPill(connection, appState.orca.running, onRepairConnection)
             }
-            Box(
-                Modifier.size(40.dp).clip(CircleShape).clickable(role = Role.Button, onClick = onRefresh),
-                contentAlignment = Alignment.Center,
-            ) {
-                Icon(Icons.Rounded.Refresh, stringResource(R.string.refresh), tint = colors.secondary, modifier = Modifier.size(22.dp))
-            }
+            SpinningRefreshButton(
+                refreshing = refreshing,
+                tint = colors.secondary,
+                onClick = onRefresh,
+            )
             Spacer(Modifier.width(4.dp))
             Box(
                 Modifier.size(40.dp).clip(CircleShape).background(colors.ink)
@@ -160,11 +164,16 @@ fun SessionsScreen(
             )
         }
 
-        LazyColumn(
-            Modifier.weight(1f).fillMaxWidth(),
-            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 24.dp),
-            verticalArrangement = Arrangement.spacedBy(16.dp),
+        PullToRefreshBox(
+            isRefreshing = refreshing,
+            onRefresh = onRefresh,
+            modifier = Modifier.weight(1f).fillMaxWidth(),
         ) {
+            LazyColumn(
+                Modifier.fillMaxSize(),
+                contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 24.dp),
+                verticalArrangement = Arrangement.spacedBy(16.dp),
+            ) {
             // Urgent Approval Banners
             if (appState.pendingPrompts.isNotEmpty()) {
                 item {
@@ -227,6 +236,7 @@ fun SessionsScreen(
                     }
                 }
             }
+            }
         }
     }
 }
@@ -286,8 +296,12 @@ private fun SessionRow(session: SessionSummary, isAsking: Boolean, onClick: () -
             if (session.atWork.isNotEmpty()) append(": ${session.atWork.joinToString(", ")}")
         }
         session.awaitingGo -> stringResource(if (session.openPlan) R.string.state_plan_waits else R.string.state_go_waits)
-        session.state == "waiting_reset" -> session.resumeAt?.let { stringResource(R.string.state_resumes_at, fmtTimeShort(it)) }
-            ?: stringResource(R.string.state_waiting_reset)
+        session.state == "waiting_reset" -> session.resumeAt?.let {
+            stringResource(
+                R.string.state_resumes_at,
+                fmtResetSmart(it, stringResource(R.string.group_today), stringResource(R.string.tomorrow_label)),
+            )
+        } ?: stringResource(R.string.state_waiting_reset)
         session.state == "limit" -> stringResource(R.string.state_limit)
         session.state == "error" -> stringResource(R.string.state_stopped)
         else -> null

@@ -10,7 +10,10 @@ import com.mahmoud.orcacontrol.core.model.OrcaParsers
 import com.mahmoud.orcacontrol.core.model.PcTranscribeResult
 import com.mahmoud.orcacontrol.core.model.PcVoiceStatus
 import com.mahmoud.orcacontrol.core.model.SessionDetail
+import com.mahmoud.orcacontrol.core.model.SessionFilePreview
+import com.mahmoud.orcacontrol.core.model.SessionFilesResult
 import com.mahmoud.orcacontrol.core.model.SessionSummary
+import com.mahmoud.orcacontrol.core.model.UploadedAttachment
 import com.mahmoud.orcacontrol.core.model.VisualDocument
 import org.json.JSONArray
 import org.json.JSONObject
@@ -267,11 +270,14 @@ class OrcaRemoteClient(
     fun launchSession(
         hosts: List<String>, preferred: String, port: Int, token: String,
         agent: String, workspace: String?, prompt: String, model: String?, effort: String?,
+        attachments: List<String> = emptyList(), clientMessageId: String? = null,
     ): String {
         val args = JSONObject().put("agent", agent).put("prompt", prompt).apply {
             if (!workspace.isNullOrBlank()) put("workspace", workspace)
             if (!model.isNullOrBlank()) put("model", model)
             if (!effort.isNullOrBlank()) put("effort", effort)
+            if (attachments.isNotEmpty()) put("attachments", JSONArray(attachments))
+            if (!clientMessageId.isNullOrBlank()) put("clientMessageId", clientMessageId)
         }
         val result = invokeRaw(hosts, preferred, port, token, "launch_session", args, timeoutMs = 35_000).optJSONObject("result") ?: JSONObject()
         val id = result.optString("id")
@@ -282,6 +288,7 @@ class OrcaRemoteClient(
         hosts: List<String>, preferred: String, port: Int, token: String,
         participants: List<Triple<String, String?, Pair<String?, String>>>,
         workspace: String?, prompt: String, mode: String, autoExecute: Boolean,
+        attachments: List<String> = emptyList(), clientMessageId: String? = null,
     ): String {
         val arr = JSONArray()
         participants.forEach { (agent, model, effortRole) ->
@@ -297,7 +304,11 @@ class OrcaRemoteClient(
             .put("prompt", prompt)
             .put("mode", mode)
             .put("autoExecute", autoExecute)
-            .apply { if (!workspace.isNullOrBlank()) put("workspace", workspace) }
+            .apply {
+                if (!workspace.isNullOrBlank()) put("workspace", workspace)
+                if (attachments.isNotEmpty()) put("attachments", JSONArray(attachments))
+                if (!clientMessageId.isNullOrBlank()) put("clientMessageId", clientMessageId)
+            }
         val result = invokeRaw(hosts, preferred, port, token, "create_room", args, timeoutMs = 35_000).optJSONObject("result") ?: JSONObject()
         return result.optString("id")
     }
@@ -305,11 +316,14 @@ class OrcaRemoteClient(
     fun sendMessage(
         hosts: List<String>, preferred: String, port: Int, token: String,
         id: String, text: String, agent: String? = null, model: String? = null, effort: String? = null,
+        attachments: List<String> = emptyList(), clientMessageId: String? = null,
     ) {
         val args = JSONObject().put("id", id).put("text", text).apply {
             if (!agent.isNullOrBlank()) put("agent", agent)
             if (!model.isNullOrBlank()) put("model", model)
             if (!effort.isNullOrBlank()) put("effort", effort)
+            if (attachments.isNotEmpty()) put("attachments", JSONArray(attachments))
+            if (!clientMessageId.isNullOrBlank()) put("clientMessageId", clientMessageId)
         }
         invokeRaw(hosts, preferred, port, token, "send_message", args, timeoutMs = 30_000)
     }
@@ -317,11 +331,41 @@ class OrcaRemoteClient(
     fun sendRoomMessage(
         hosts: List<String>, preferred: String, port: Int, token: String,
         roomId: String, text: String, targetAgents: List<String>? = null,
+        attachments: List<String> = emptyList(), clientMessageId: String? = null,
     ) {
         val args = JSONObject().put("roomId", roomId).put("text", text).apply {
             if (!targetAgents.isNullOrEmpty()) put("targetAgents", JSONArray(targetAgents))
+            if (attachments.isNotEmpty()) put("attachments", JSONArray(attachments))
+            if (!clientMessageId.isNullOrBlank()) put("clientMessageId", clientMessageId)
         }
         invokeRaw(hosts, preferred, port, token, "send_room_message", args, timeoutMs = 30_000)
+    }
+
+    fun uploadAttachment(
+        hosts: List<String>, preferred: String, port: Int, token: String,
+        name: String, bytes: ByteArray,
+    ): UploadedAttachment {
+        val b64 = Base64.encodeToString(bytes, Base64.NO_WRAP)
+        val args = JSONObject().put("name", name).put("dataBase64", b64)
+        val res = invokeRaw(hosts, preferred, port, token, "upload_attachment", args, timeoutMs = 45_000)
+        return OrcaParsers.parseUploadedAttachment(res.optJSONObject("result") ?: JSONObject())
+    }
+
+    fun getSessionFiles(
+        hosts: List<String>, preferred: String, port: Int, token: String,
+        id: String,
+    ): SessionFilesResult {
+        val res = invokeRaw(hosts, preferred, port, token, "get_session_files", JSONObject().put("id", id), timeoutMs = 15_000)
+        return OrcaParsers.parseSessionFiles(res.optJSONObject("result") ?: JSONObject())
+    }
+
+    fun readSessionFile(
+        hosts: List<String>, preferred: String, port: Int, token: String,
+        id: String, path: String,
+    ): SessionFilePreview {
+        val args = JSONObject().put("id", id).put("path", path)
+        val res = invokeRaw(hosts, preferred, port, token, "read_session_file", args, timeoutMs = 20_000)
+        return OrcaParsers.parseSessionFilePreview(res.optJSONObject("result") ?: JSONObject())
     }
 
     fun getVoiceStatus(

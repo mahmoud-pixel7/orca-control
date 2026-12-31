@@ -1,29 +1,23 @@
 package com.mahmoud.orcacontrol.ui.screens
 
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.Build
 import androidx.compose.material.icons.rounded.Computer
 import androidx.compose.material.icons.rounded.Memory
 import androidx.compose.material.icons.rounded.PlayArrow
-import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Stop
-import androidx.compose.material3.Icon
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Text
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -31,9 +25,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextDirection
 import androidx.compose.ui.unit.dp
@@ -48,10 +40,13 @@ import com.mahmoud.orcacontrol.ui.components.OrcaAlertPanel
 import com.mahmoud.orcacontrol.ui.components.OrcaDivider
 import com.mahmoud.orcacontrol.ui.components.OrcaGroup
 import com.mahmoud.orcacontrol.ui.components.OrcaNavRow
+import com.mahmoud.orcacontrol.ui.components.SpinningRefreshButton
 import com.mahmoud.orcacontrol.ui.components.StatusDot
+import com.mahmoud.orcacontrol.ui.components.fmtResetSmart
 import com.mahmoud.orcacontrol.ui.theme.LocalOrcaColors
 import com.mahmoud.orcacontrol.ui.theme.OrcaType
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun LimitsEngineScreen(
     prefs: AppPreferences,
@@ -59,6 +54,7 @@ fun LimitsEngineScreen(
     latencyMs: Long?,
     appState: AppStateSnapshot,
     busy: Boolean,
+    refreshing: Boolean,
     onRefresh: () -> Unit,
     onStartOrca: (String) -> Unit,
     onStopOrca: () -> Unit,
@@ -75,19 +71,24 @@ fun LimitsEngineScreen(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(stringResource(R.string.limits_title), style = OrcaType.largeTitle, color = colors.text, modifier = Modifier.weight(1f))
-            Box(
-                Modifier.size(40.dp).clip(CircleShape).clickable(enabled = !busy, role = Role.Button, onClick = onRefresh),
-                contentAlignment = Alignment.Center,
-            ) {
-                Icon(Icons.Rounded.Refresh, stringResource(R.string.refresh), tint = colors.live, modifier = Modifier.size(22.dp))
-            }
+            SpinningRefreshButton(
+                refreshing = refreshing,
+                enabled = !busy,
+                tint = colors.live,
+                onClick = onRefresh,
+            )
         }
 
-        LazyColumn(
-            Modifier.weight(1f).fillMaxWidth(),
-            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 28.dp),
-            verticalArrangement = Arrangement.spacedBy(20.dp),
+        PullToRefreshBox(
+            isRefreshing = refreshing,
+            onRefresh = onRefresh,
+            modifier = Modifier.weight(1f).fillMaxWidth(),
         ) {
+            LazyColumn(
+                Modifier.fillMaxSize(),
+                contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 28.dp),
+                verticalArrangement = Arrangement.spacedBy(20.dp),
+            ) {
             // Usage Limits
             item {
                 val visible = appState.limits.filter { it.visible }
@@ -211,6 +212,7 @@ fun LimitsEngineScreen(
                     )
                 }
             }
+            }
         }
     }
 
@@ -270,8 +272,13 @@ private fun ProviderLimitCard(provider: ProviderLimit) {
                     if (w.usedPercent != null) LimitMeter(w.usedPercent)
                     val reset = w.resetsAt
                     if (reset != null && reset > System.currentTimeMillis()) {
+                        val resetText = fmtResetSmart(
+                            ms = reset,
+                            todayLabel = stringResource(R.string.group_today),
+                            tomorrowLabel = stringResource(R.string.tomorrow_label),
+                        )
                         Text(
-                            stringResource(R.string.limit_resets, fmtTimeShort(reset)),
+                            stringResource(R.string.limit_resets, resetText),
                             style = OrcaType.caption,
                             color = colors.tertiary,
                         )

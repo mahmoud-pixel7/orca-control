@@ -368,4 +368,43 @@
     <string name="diagnostic_connection_network">تعذر الوصول إلى %1$s. تحقق من اتصال الهاتف بالإنترنت وحاول مجددًا.</string>
     <string name="diagnostic_connection_storage">تعذر حفظ تفويض %1$s بأمان على هذا الهاتف.</string>
     <string name="diagnostic_connection_rate_limited">يحدّ %1$s من الطلبات مؤقتًا. انتظر قليلًا ثم أعد الربط.</string>
+
+    <!-- v1.1.3 Enhancements -->
+    <string name="tomorrow_label">بكرة</string>
+    <string name="attach_file_button">إرفاق</string>
+    <string name="attach_gallery">صورة من المعرض</string>
+    <string name="attach_camera">تصوير بالكاميرا</string>
+    <string name="attach_file">اختيار ملف</string>
+    <string name="attach_uploading">بيحمل المرفق…</string>
+    <string name="attach_too_large">حجم الملف كبير أوي (الحد الأقصى 15 ميجا)</string>
+    <string name="attach_failed">ما قدرناش نرفع الملف ده</string>
+    <string name="outbox_waiting">مستني الاتصال يرجع…</string>
+    <string name="outbox_retry_now">ابعت دلوقتي</string>
+    <string name="outbox_queued_toast">اتحفظت وهتتبعت تلقائي أول ما الاتصال يرجع</string>
+    <string name="outbox_sent_toast">اتبعتت الرسالة المحفوظة</string>
+    <string name="chat_search_hint">دوّر في كلام المحادثة…</string>
+    <string name="chat_search_no_match">مفيش نتائج</string>
+    <string name="jump_my_messages">رسايلي في المحادثة</string>
+    <string name="no_my_messages">لسه مفيش رسايل منك هنا.</string>
+    <string name="quote_action">اقتباس</string>
+    <string name="quoting_label">رد على جزء من الكلام</string>
+    <string name="clear_quote">شيل الاقتباس</string>
+    <string name="branch_from_here">فرّع محادثة من هنا</string>
+    <string name="branch_ready_toast">جهّزنا محادثة جديدة من النقطة دي</string>
+    <string name="files_title">ملفات الشغل</string>
+    <string name="files_empty">مفيش ملفات اتغيّرت في المشروع دلوقتي.</string>
+    <string name="files_not_git">الفولدر ده مش متتبع بتغييرات ملفات.</string>
+    <string name="file_diff">التغييرات</string>
+    <string name="file_content">محتوى الملف</string>
+    <string name="file_binary">ملف غير نصي — مش متاح لمعاينة النص.</string>
+    <string name="file_truncated">اتعرض أول جزء بس من الملف عشان حجمه كبير</string>
+    <string name="file_status_added">جديد</string>
+    <string name="file_status_modified">معدّل</string>
+    <string name="file_status_deleted">ممسوح</string>
+    <string name="file_status_renamed">اتغيّر اسمه</string>
+    <string name="notif_approve">موافقة</string>
+    <string name="notif_deny">رفض</string>
+    <string name="notif_approved_done">اتبعتت الموافقة</string>
+    <string name="notif_denied_done">اتبعت الرفض</string>
+    <string name="notif_action_failed">ما قدرناش نبعت الرد — افتح التطبيق</string>
 </resources>

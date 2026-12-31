@@ -35,11 +35,13 @@ pub struct CodexTailInfo {
     pub effort: Option<String>,
     /// `"active"` | `"idle"`
     pub last_lifecycle: String,
+    pub found_lifecycle: bool,
     pub is_limit_stop: bool,
     pub limit_resets_at: Option<i64>,
     pub last_error: Option<String>,
     pub turn_sig: String,
     pub last_updated_ms: i64,
+    pub current_activity: Option<Value>,
 }
 
 #[derive(Debug, Clone)]
@@ -247,6 +249,125 @@ fn extract_rate_limit_resets_ms(rate_limits: &Value) -> Option<i64> {
     exhausted.into_iter().max().or_else(|| fallback.into_iter().min())
 }
 
+fn short_path_leaf(raw: &str) -> String {
+    let trimmed = raw.trim().trim_end_matches(['\\', '/']);
+    trimmed
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(trimmed)
+        .to_string()
+}
+
+fn extract_codex_activity(obj: &Value) -> Option<Value> {
+    let t = obj.get("type").and_then(|v| v.as_str()).unwrap_or("");
+    let payload = obj.get("payload").unwrap_or(&Value::Null);
+    match t {
+        "event_msg" => {
+            let pt = payload.get("type").and_then(|v| v.as_str()).unwrap_or("");
+            if pt == "item_started" || pt == "item_completed" {
+                let item = payload.get("item").unwrap_or(&Value::Null);
+                let itype = item.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                if itype == "CommandExecution" {
+                    let cmd_str = item
+                        .pointer("/parsed_cmd/0/cmd")
+                        .and_then(|v| v.as_str())
+                        .or_else(|| {
+                            item.get("command")
+                                .and_then(|v| v.as_array())
+                                .and_then(|a| a.last())
+                                .and_then(|v| v.as_str())
+                        })
+                        .unwrap_or("");
+                    let first_line = cmd_str
+                        .lines()
+                        .map(str::trim)
+                        .find(|l| !l.is_empty())
+                        .unwrap_or("");
+                    return Some(json!({
+                        "tool": "exec",
+                        "detail": crate::orca_rpc::truncate_clean(first_line, 110),
+                    }));
+                } else if itype == "FileChange" {
+                    let file_name = item
+                        .get("changes")
+                        .and_then(|c| {
+                            if let Some(map) = c.as_object() {
+                                map.keys().next().map(|k| short_path_leaf(k))
+                            } else if let Some(arr) = c.as_array() {
+                                arr.first()
+                                    .and_then(|v| v.as_str())
+                                    .map(short_path_leaf)
+                            } else {
+                                None
+                            }
+                        })
+                        .unwrap_or_default();
+                    return Some(json!({
+                        "tool": "edit",
+                        "detail": crate::orca_rpc::truncate_clean(&file_name, 110),
+                    }));
+                }
+            } else if pt == "exec_command_begin" {
+                let cmd_str = payload
+                    .get("command")
+                    .and_then(|v| {
+                        v.as_str().map(str::to_string).or_else(|| {
+                            v.as_array().map(|a| {
+                                a.iter()
+                                    .filter_map(|x| x.as_str())
+                                    .collect::<Vec<_>>()
+                                    .join(" ")
+                            })
+                        })
+                    })
+                    .unwrap_or_default();
+                return Some(json!({
+                    "tool": "exec",
+                    "detail": crate::orca_rpc::truncate_clean(cmd_str.trim(), 110),
+                }));
+            }
+            None
+        }
+        "response_item" => {
+            let pt = payload.get("type").and_then(|v| v.as_str()).unwrap_or("");
+            if pt == "custom_tool_call" {
+                let name = payload.get("name").and_then(|v| v.as_str()).unwrap_or("tool");
+                let input = payload.get("input").and_then(|v| v.as_str()).unwrap_or("");
+                let detail = input
+                    .lines()
+                    .map(str::trim)
+                    .find(|l| !l.is_empty())
+                    .unwrap_or("");
+                return Some(json!({
+                    "tool": name,
+                    "detail": crate::orca_rpc::truncate_clean(detail, 110),
+                }));
+            } else if pt == "function_call" {
+                let name = payload.get("name").and_then(|v| v.as_str()).unwrap_or("tool");
+                let raw_args = payload.get("arguments").and_then(|v| v.as_str()).unwrap_or("");
+                let parsed = serde_json::from_str::<Value>(raw_args).unwrap_or(Value::Null);
+                let detail = ["description", "command", "file_path", "path", "query", "pattern", "url"]
+                    .iter()
+                    .find_map(|k| parsed.get(*k).and_then(|v| v.as_str()))
+                    .map(|s| {
+                        if s.contains('\\') || s.contains('/') {
+                            short_path_leaf(s)
+                        } else {
+                            s.to_string()
+                        }
+                    })
+                    .unwrap_or_default();
+                return Some(json!({
+                    "tool": name,
+                    "detail": crate::orca_rpc::truncate_clean(&detail, 110),
+                }));
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
 /// Inspects a Codex rollout file (head for session_meta + tail for latest turn_context/events).
 pub fn inspect_rollout_path(path: &Path) -> CodexTailInfo {
     let mut thread_id = thread_id_from_filename(path).unwrap_or_default();
@@ -290,8 +411,9 @@ pub fn inspect_rollout_path(path: &Path) -> CodexTailInfo {
         }
     }
 
-    // Tail: latest turn_context, lifecycle, usage-limit error, and exact rate_limits reset
-    let tail_lines = read_tail_lines(path, 600_000);
+    // Tail: latest turn_context, lifecycle, usage-limit error, exact rate_limits reset, and live activity.
+    // For huge rollouts (>600 KB per long turn), expand to 4 MB if no lifecycle marker was found in the first pass.
+    let file_len = path.metadata().map(|m| m.len()).unwrap_or(0);
     let mut last_lifecycle = "idle".to_string();
     let mut found_lifecycle = false;
     let mut is_limit_stop = false;
@@ -300,94 +422,115 @@ pub fn inspect_rollout_path(path: &Path) -> CodexTailInfo {
     let mut last_turn_id = String::new();
     let mut last_complete_ts = String::new();
     let mut saw_tail_context = false;
+    let mut current_activity: Option<Value> = None;
 
-    for line in tail_lines.iter().rev() {
-        let trimmed = line.trim();
-        if trimmed.len() < 12 || !trimmed.starts_with('{') {
-            continue;
-        }
-        let Ok(obj) = serde_json::from_str::<Value>(trimmed) else {
-            continue;
-        };
-        if let Some(ts) = obj
-            .get("timestamp")
-            .and_then(|v| v.as_str())
-            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-            .map(|d| d.timestamp_millis())
-        {
-            last_updated_ms = last_updated_ms.max(ts);
-        }
-        let t = obj.get("type").and_then(|v| v.as_str()).unwrap_or("");
-        let payload = obj.get("payload").unwrap_or(&Value::Null);
+    let windows: &[u64] = if file_len > 600_000 {
+        &[600_000, 4_000_000]
+    } else {
+        &[600_000]
+    };
 
-        if t == "turn_context" && !saw_tail_context {
-            saw_tail_context = true;
-            if let Some(c) = payload.get("cwd").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
-                cwd = c.to_string();
+    for &win_bytes in windows {
+        let tail_lines = read_tail_lines(path, win_bytes);
+        for line in tail_lines.iter().rev() {
+            let trimmed = line.trim();
+            if trimmed.len() < 12 || !trimmed.starts_with('{') {
+                continue;
             }
-            if let Some(m) = payload.get("model").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
-                model = Some(m.to_string());
+            let Ok(obj) = serde_json::from_str::<Value>(trimmed) else {
+                continue;
+            };
+            if let Some(ts) = obj
+                .get("timestamp")
+                .and_then(|v| v.as_str())
+                .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                .map(|d| d.timestamp_millis())
+            {
+                last_updated_ms = last_updated_ms.max(ts);
             }
-            if let Some(e) = payload.get("effort").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
-                effort = Some(e.to_string());
-            }
-        } else if t == "event_msg" {
-            let ptype = payload.get("type").and_then(|v| v.as_str()).unwrap_or("");
-            if !found_lifecycle {
-                match ptype {
-                    "task_started" => {
-                        found_lifecycle = true;
-                        last_lifecycle = "active".to_string();
-                        if let Some(tid) = payload.get("turn_id").and_then(|v| v.as_str()) {
-                            last_turn_id = tid.to_string();
-                        }
-                    }
-                    "task_complete" => {
-                        found_lifecycle = true;
-                        last_lifecycle = "idle".to_string();
-                        if let Some(tid) = payload.get("turn_id").and_then(|v| v.as_str()) {
-                            last_turn_id = tid.to_string();
-                        }
-                        if let Some(ts) = obj.get("timestamp").and_then(|v| v.as_str()) {
-                            last_complete_ts = ts.to_string();
-                        }
-                        if let Some(err) = payload.get("error").filter(|v| !v.is_null()) {
-                            let info_code = err
-                                .get("codex_error_info")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("");
-                            let msg = err
-                                .get("message")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("")
-                                .to_string();
-                            if info_code.eq_ignore_ascii_case("usage_limit_exceeded")
-                                || auto_continue::text_indicates_rate_limit(&msg)
-                            {
-                                is_limit_stop = true;
-                            }
-                            if !msg.is_empty() {
-                                last_error = Some(msg);
-                            }
-                        }
-                    }
-                    "turn_aborted" => {
-                        found_lifecycle = true;
-                        last_lifecycle = "idle".to_string();
-                        if let Some(tid) = payload.get("turn_id").and_then(|v| v.as_str()) {
-                            last_turn_id = tid.to_string();
-                        }
-                    }
-                    _ => {}
+            if current_activity.is_none() {
+                if let Some(act) = extract_codex_activity(&obj) {
+                    current_activity = Some(act);
                 }
             }
-            if ptype == "token_count" && token_resets_ms.is_none() {
-                if let Some(rl) = payload.get("rate_limits").filter(|v| !v.is_null()) {
-                    if let Some(ms) = extract_rate_limit_resets_ms(rl) {
-                        token_resets_ms = Some(ms);
+            let t = obj.get("type").and_then(|v| v.as_str()).unwrap_or("");
+            let payload = obj.get("payload").unwrap_or(&Value::Null);
+
+            if t == "turn_context" && !saw_tail_context {
+                saw_tail_context = true;
+                if let Some(c) = payload.get("cwd").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                    cwd = c.to_string();
+                }
+                if let Some(m) = payload.get("model").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                    model = Some(m.to_string());
+                }
+                if let Some(e) = payload.get("effort").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                    effort = Some(e.to_string());
+                }
+            } else if t == "event_msg" {
+                let ptype = payload.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                if !found_lifecycle {
+                    match ptype {
+                        "task_started" => {
+                            found_lifecycle = true;
+                            last_lifecycle = "active".to_string();
+                            if let Some(tid) = payload.get("turn_id").and_then(|v| v.as_str()) {
+                                last_turn_id = tid.to_string();
+                            }
+                        }
+                        "task_complete" => {
+                            found_lifecycle = true;
+                            last_lifecycle = "idle".to_string();
+                            if let Some(tid) = payload.get("turn_id").and_then(|v| v.as_str()) {
+                                last_turn_id = tid.to_string();
+                            }
+                            if let Some(ts) = obj.get("timestamp").and_then(|v| v.as_str()) {
+                                last_complete_ts = ts.to_string();
+                            }
+                            if let Some(err) = payload.get("error").filter(|v| !v.is_null()) {
+                                let info_code = err
+                                    .get("codex_error_info")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("");
+                                let msg = err
+                                    .get("message")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("")
+                                    .to_string();
+                                if info_code.eq_ignore_ascii_case("usage_limit_exceeded")
+                                    || auto_continue::text_indicates_rate_limit(&msg)
+                                {
+                                    is_limit_stop = true;
+                                }
+                                if !msg.is_empty() {
+                                    last_error = Some(msg);
+                                }
+                            }
+                        }
+                        "turn_aborted" => {
+                            found_lifecycle = true;
+                            last_lifecycle = "idle".to_string();
+                            if let Some(tid) = payload.get("turn_id").and_then(|v| v.as_str()) {
+                                last_turn_id = tid.to_string();
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if ptype == "token_count" && token_resets_ms.is_none() {
+                    if let Some(rl) = payload.get("rate_limits").filter(|v| !v.is_null()) {
+                        if let Some(ms) = extract_rate_limit_resets_ms(rl) {
+                            token_resets_ms = Some(ms);
+                        }
                     }
                 }
             }
+            if found_lifecycle && saw_tail_context && token_resets_ms.is_some() && current_activity.is_some() {
+                break;
+            }
+        }
+        if found_lifecycle {
+            break;
         }
     }
 
@@ -414,11 +557,13 @@ pub fn inspect_rollout_path(path: &Path) -> CodexTailInfo {
         model,
         effort,
         last_lifecycle,
+        found_lifecycle,
         is_limit_stop,
         limit_resets_at,
         last_error,
         turn_sig,
         last_updated_ms,
+        current_activity,
     }
 }
 
@@ -493,12 +638,24 @@ pub fn any_other_codex_turn_active(exclude_thread_id: &str) -> bool {
 /// Builds the exact `codex.exe exec resume` argument list.
 /// Model and effort are omitted unless the caller explicitly selected a value different from
 /// the thread's saved settings, preserving the original Codex Desktop configuration.
+#[cfg(test)]
 pub fn build_resume_args(
     thread_id: &str,
     saved_model: Option<&str>,
     saved_effort: Option<&str>,
     req_model: Option<&str>,
     req_effort: Option<&str>,
+) -> Vec<String> {
+    build_resume_args_with_images(thread_id, saved_model, saved_effort, req_model, req_effort, &[])
+}
+
+pub fn build_resume_args_with_images(
+    thread_id: &str,
+    saved_model: Option<&str>,
+    saved_effort: Option<&str>,
+    req_model: Option<&str>,
+    req_effort: Option<&str>,
+    image_paths: &[String],
 ) -> Vec<String> {
     let mut args = vec![
         "exec".to_string(),
@@ -516,6 +673,13 @@ pub fn build_resume_args(
         if saved_effort != Some(e) {
             args.push("--effort".to_string());
             args.push(e.to_string());
+        }
+    }
+    for img in image_paths {
+        let trimmed = img.trim();
+        if !trimmed.is_empty() {
+            args.push("-i".to_string());
+            args.push(trimmed.to_string());
         }
     }
     args.push(thread_id.to_string());
@@ -547,10 +711,36 @@ pub fn send_direct_message(
     model: Option<&str>,
     effort: Option<&str>,
 ) -> Result<Value, String> {
-    let prompt = text.trim();
-    if prompt.is_empty() {
+    send_direct_message_with_attachments(raw_id, text, model, effort, &[])
+}
+
+pub fn send_direct_message_with_attachments(
+    raw_id: &str,
+    text: &str,
+    model: Option<&str>,
+    effort: Option<&str>,
+    attachments: &[String],
+) -> Result<Value, String> {
+    let mut image_paths = Vec::new();
+    let mut file_paths = Vec::new();
+    for raw in attachments {
+        let p = Path::new(raw.trim());
+        if !p.is_file() {
+            continue;
+        }
+        if crate::visuals::image_mime_for_path(p).is_some() {
+            image_paths.push(p.to_string_lossy().to_string());
+        } else {
+            file_paths.push(p.to_string_lossy().to_string());
+        }
+    }
+
+    let base_prompt = text.trim();
+    if base_prompt.is_empty() && image_paths.is_empty() && file_paths.is_empty() {
         return Err("EMPTY_PROMPT".to_string());
     }
+    let prompt_owned = sessions::format_prompt_with_attachments(base_prompt, &file_paths, false);
+    let prompt = prompt_owned.trim();
     let rollout_path = resolve_codex_rollout(raw_id)?;
     let info = inspect_rollout_path(&rollout_path);
     if info.thread_id.is_empty() {
@@ -571,7 +761,11 @@ pub fn send_direct_message(
         guard.insert(
             raw_id.to_string(),
             RunSnapshot {
-                prompt: prompt.to_string(),
+                prompt: if prompt.is_empty() {
+                    sessions::format_prompt_with_attachments("", &image_paths, false)
+                } else {
+                    prompt.to_string()
+                },
                 started_at: now_ms(),
                 finished_at: None,
                 state: "working".to_string(),
@@ -598,12 +792,13 @@ pub fn send_direct_message(
     } else {
         paths::home_dir()
     };
-    let args = build_resume_args(
+    let args = build_resume_args_with_images(
         &info.thread_id,
         info.model.as_deref(),
         info.effort.as_deref(),
         model,
         effort,
+        &image_paths,
     );
 
     let mut cmd = Command::new(&codex_exe);
@@ -634,8 +829,13 @@ pub fn send_direct_message(
     }
 
     // Write UTF-8 prompt to stdin and close it immediately so codex.exe starts the turn
+    let stdin_prompt = if prompt.is_empty() {
+        "Please inspect the attached image(s)."
+    } else {
+        prompt
+    };
     if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(prompt.as_bytes());
+        let _ = stdin.write_all(stdin_prompt.as_bytes());
         let _ = stdin.flush();
     }
 
@@ -793,9 +993,16 @@ pub fn effective_status(raw_id: &str, info: &CodexTailInfo) -> (String, bool, Op
             return ("working".to_string(), true, None, None);
         }
     }
-    // Check if an external Codex process is actively writing a turn right now
-    if info.last_lifecycle == "active" && !is_thread_lock_free(&info.thread_id) {
-        return ("working".to_string(), true, None, None);
+    // Check if an external Codex process is actively writing a turn right now.
+    // For huge rollouts (>4 MB within one turn), `found_lifecycle` may be false even though
+    // the writer lock is held and the file was updated moments ago.
+    if !is_thread_lock_free(&info.thread_id) {
+        if info.last_lifecycle == "active" {
+            return ("working".to_string(), true, None, None);
+        }
+        if !info.found_lifecycle && now_ms().saturating_sub(info.last_updated_ms) < 120_000 {
+            return ("working".to_string(), true, None, None);
+        }
     }
     if let Some(ref rule) = rule {
         if rule.enabled && rule.status == "waiting_reset" {
@@ -907,5 +1114,61 @@ CODEX_CLI_PATH = 'C:\Program Files\WindowsApps\OpenAI.Codex_26.1218.6710.0_x64__
 "#;
         let found = paths::codex_cli_from_config(cfg).unwrap();
         assert!(found.to_string_lossy().ends_with(r"app\resources\codex.exe"));
+    }
+
+    #[test]
+    fn resume_args_include_image_flags_before_thread_id() {
+        let tid = "01a2c8e1-5c99-7690-8303-12999aa1d146";
+        let imgs = vec![
+            r"C:\Temp\shot1.png".to_string(),
+            r"C:\Temp\shot2.jpg".to_string(),
+        ];
+        let args = build_resume_args_with_images(tid, None, None, None, None, &imgs);
+        assert!(args.windows(2).any(|w| w == ["-i", r"C:\Temp\shot1.png"]));
+        assert!(args.windows(2).any(|w| w == ["-i", r"C:\Temp\shot2.jpg"]));
+        assert_eq!(args[args.len() - 2], tid);
+        assert_eq!(args[args.len() - 1], "-");
+    }
+
+    #[test]
+    fn wide_tail_inspection_finds_task_started_past_600kb_and_extracts_activity() {
+        let dir = std::env::temp_dir().join(format!("orca-codex-wide-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("rollout-2026-12-30T23-35-42-01a2c8e1-5c99-7690-8303-12999aa1d146.jsonl");
+        let mut lines = vec![
+            r#"{"timestamp":"2026-12-30T21:00:00.000Z","type":"session_meta","payload":{"id":"01a2c8e1-5c99-7690-8303-12999aa1d146","cwd":"C:\\Work\\Proj"}}"#.to_string(),
+            r#"{"timestamp":"2026-12-30T21:00:05.000Z","type":"event_msg","payload":{"type":"task_started","turn_id":"t-big"}}"#.to_string(),
+        ];
+        // Pad > 700 KB of tool outputs so task_started is outside the initial 600 KB window
+        let big_pad = "x".repeat(65_000);
+        for i in 0..12 {
+            lines.push(format!(
+                r#"{{"timestamp":"2026-12-30T21:01:{i:02}.000Z","type":"response_item","payload":{{"type":"custom_tool_call_output","call_id":"c{i}","output":"{big_pad}"}}}}"#
+            ));
+        }
+        lines.push(
+            r#"{"timestamp":"2026-12-30T21:02:00.000Z","type":"response_item","payload":{"type":"custom_tool_call","name":"exec","call_id":"c99","input":"cargo test --lib"}}"#.to_string()
+        );
+        std::fs::write(&file, lines.join("\n")).unwrap();
+
+        let info = inspect_rollout_path(&file);
+        assert!(info.found_lifecycle);
+        assert_eq!(info.last_lifecycle, "active");
+        assert_eq!(
+            info.current_activity
+                .as_ref()
+                .and_then(|v| v.get("tool"))
+                .and_then(|v| v.as_str()),
+            Some("exec")
+        );
+        assert_eq!(
+            info.current_activity
+                .as_ref()
+                .and_then(|v| v.get("detail"))
+                .and_then(|v| v.as_str()),
+            Some("cargo test --lib")
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

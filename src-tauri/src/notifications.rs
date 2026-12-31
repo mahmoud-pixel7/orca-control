@@ -18,7 +18,7 @@ use std::os::windows::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
-use tauri::{AppHandle, Manager};
+use tauri::{AppHandle, Emitter, Manager};
 use tauri_winrt_notification::{Duration as ToastDuration, Sound, Toast};
 use windows_sys::Win32::Foundation::ERROR_SUCCESS;
 use windows_sys::Win32::System::Registry::{
@@ -50,8 +50,31 @@ pub struct WatchedChat {
 pub const MAX_SEND_RETRIES: u8 = 3;
 
 static REGISTERED: OnceLock<()> = OnceLock::new();
+static APP_HANDLE: OnceLock<Mutex<Option<AppHandle>>> = OnceLock::new();
 static ACTIVE_CHAT: OnceLock<Mutex<Option<String>>> = OnceLock::new();
 static PENDING_WATCHED: OnceLock<Mutex<HashMap<String, WatchedChat>>> = OnceLock::new();
+
+fn app_handle_store() -> &'static Mutex<Option<AppHandle>> {
+    APP_HANDLE.get_or_init(|| Mutex::new(None))
+}
+
+pub fn set_app_handle(app: AppHandle) {
+    *app_handle_store().lock() = Some(app);
+}
+
+fn activate_window_and_chat(chat_id: Option<&str>) {
+    let Some(app) = app_handle_store().lock().clone() else {
+        return;
+    };
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.unminimize();
+        let _ = win.show();
+        let _ = win.set_focus();
+    }
+    if let Some(cid) = chat_id.filter(|s| !s.trim().is_empty()) {
+        let _ = app.emit("open-chat", json!({ "id": cid }));
+    }
+}
 
 fn active_chat_store() -> &'static Mutex<Option<String>> {
     ACTIVE_CHAT.get_or_init(|| Mutex::new(None))
@@ -470,17 +493,92 @@ pub fn check_windows_warning() -> Option<&'static str> {
 
 /// Sends a native Windows toast notification directly through WinRT using our registered APP_ID.
 pub fn send(title: &str, body: &str) -> Result<(), String> {
+    send_for_chat(title, body, None)
+}
+
+/// Sends a clickable native Windows toast notification that focuses Orca Control (and optionally opens `chat_id`).
+pub fn send_for_chat(title: &str, body: &str, chat_id: Option<&str>) -> Result<(), String> {
     if cfg!(test) {
         return Ok(());
     }
     init_on_startup();
+    let target = chat_id.map(str::to_string);
     let mut toast = Toast::new(APP_ID)
         .title(title)
         .sound(Some(Sound::Default))
-        .duration(ToastDuration::Short);
+        .duration(ToastDuration::Short)
+        .on_activated(move |_| {
+            activate_window_and_chat(target.as_deref());
+            Ok(())
+        });
     if !body.trim().is_empty() {
         toast = toast.text1(body);
     }
+    toast.show().map_err(|e| format!("{e:?}"))
+}
+
+/// Sends an actionable Windows approval notification with inline Approve / Deny buttons when available.
+pub fn send_approval(
+    title: &str,
+    body: &str,
+    chat_id: &str,
+    session_id: &str,
+    item_id: &str,
+    revision: i64,
+    approve_opt: Option<(&str, &str)>,
+    deny_opt: Option<(&str, &str)>,
+) -> Result<(), String> {
+    if cfg!(test) {
+        return Ok(());
+    }
+    init_on_startup();
+    let cid = chat_id.to_string();
+    let sid = session_id.to_string();
+    let iid = item_id.to_string();
+    let approve_id = approve_opt.map(|(id, _)| id.to_string());
+    let deny_id = deny_opt.map(|(id, _)| id.to_string());
+
+    let mut toast = Toast::new(APP_ID)
+        .title(title)
+        .sound(Some(Sound::Default))
+        .duration(ToastDuration::Long);
+    if !body.trim().is_empty() {
+        toast = toast.text1(body);
+    }
+    if let Some((_, label)) = approve_opt {
+        toast = toast.add_button(label, "approve");
+    }
+    if let Some((_, label)) = deny_opt {
+        toast = toast.add_button(label, "deny");
+    }
+    toast = toast.on_activated(move |action| {
+        match action.as_deref() {
+            Some("approve") => {
+                if let Some(opt) = approve_id.clone() {
+                    let (s, i) = (sid.clone(), iid.clone());
+                    std::thread::spawn(move || {
+                        let _ = crate::orca_rpc::respond_to_approval(&s, &i, revision, &opt);
+                    });
+                } else {
+                    activate_window_and_chat(Some(&cid));
+                }
+            }
+            Some("deny") => {
+                if let Some(opt) = deny_id.clone() {
+                    let (s, i) = (sid.clone(), iid.clone());
+                    std::thread::spawn(move || {
+                        let _ = crate::orca_rpc::respond_to_approval(&s, &i, revision, &opt);
+                    });
+                } else {
+                    activate_window_and_chat(Some(&cid));
+                }
+            }
+            _ => {
+                activate_window_and_chat(Some(&cid));
+            }
+        }
+        Ok(())
+    });
     toast.show().map_err(|e| format!("{e:?}"))
 }
 

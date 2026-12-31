@@ -314,10 +314,16 @@ fn resolve_local_image_path(
             }
         }
     }
+    let att_dir = paths::app_data_dir().join("attachments");
+    if let Some(joined) = safe_relative_join(&att_dir, clean) {
+        if joined.is_file() && image_mime_for_path(&joined).is_some() {
+            return Some(joined);
+        }
+    }
     None
 }
 
-fn encode_image_data_url(path: &Path) -> Result<(String, &'static str, usize), String> {
+pub(crate) fn encode_image_data_url(path: &Path) -> Result<(String, &'static str, usize), String> {
     let mime = image_mime_for_path(path).ok_or_else(|| "UNSUPPORTED_IMAGE".to_string())?;
     let meta = std::fs::metadata(path).map_err(|_| "IMAGE_NOT_FOUND".to_string())?;
     if !meta.is_file() {

@@ -84,18 +84,32 @@ async fn launch_session(
     prompt: String,
     model: Option<String>,
     effort: Option<String>,
+    attachments: Option<Vec<String>>,
+    client_message_id: Option<String>,
 ) -> Result<Value, String> {
     tokio::task::spawn_blocking(move || {
+        if let Some(hit) = sessions::check_idempotent_send(client_message_id.as_deref()) {
+            return Ok(hit);
+        }
+        let att = attachments.unwrap_or_default();
+        let full_prompt = sessions::format_prompt_with_attachments(&prompt, &att, false);
+        let op_id = client_message_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(orca_rpc::new_operation_id);
         let res = sessions::launch_orca_session(
             &agent,
             workspace.as_deref(),
-            &prompt,
+            &full_prompt,
             model.as_deref(),
             effort.as_deref(),
-            &orca_rpc::new_operation_id(),
+            &op_id,
         )?;
+        sessions::record_idempotent_send(client_message_id.as_deref(), &res);
         if let Some(sid) = res.get("sessionId").and_then(|v| v.as_str()) {
-            let title = orca_rpc::truncate_clean(prompt.trim(), 70);
+            let title = orca_rpc::truncate_clean(full_prompt.trim(), 70);
             let msg_id = res
                 .get("messageId")
                 .and_then(|v| v.as_str())
@@ -115,35 +129,52 @@ async fn send_message(
     agent: Option<String>,
     model: Option<String>,
     effort: Option<String>,
+    attachments: Option<Vec<String>>,
+    client_message_id: Option<String>,
 ) -> Result<Value, String> {
     tokio::task::spawn_blocking(move || {
+        if let Some(hit) = sessions::check_idempotent_send(client_message_id.as_deref()) {
+            return Ok(hit);
+        }
+        let att = attachments.unwrap_or_default();
         if codex_direct::is_codex_chat_id(&id) {
             auto_continue::notify_user_took_over(&id);
-            return codex_direct::send_direct_message(
+            let res = codex_direct::send_direct_message_with_attachments(
                 &id,
                 &text,
                 model.as_deref(),
                 effort.as_deref(),
-            );
+                &att,
+            )?;
+            sessions::record_idempotent_send(client_message_id.as_deref(), &res);
+            return Ok(res);
         }
         if let Ok(sid) = sessions::parse_orca_session_id(&id) {
             auto_continue::notify_user_took_over(&sid);
         }
+        let full_text = sessions::format_prompt_with_attachments(&text, &att, false);
+        let op_id = client_message_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(orca_rpc::new_operation_id);
         let res = sessions::send_orca_message(
             &id,
-            &text,
+            &full_text,
             agent.as_deref(),
             model.as_deref(),
             effort.as_deref(),
-            &orca_rpc::new_operation_id(),
+            &op_id,
         )?;
+        sessions::record_idempotent_send(client_message_id.as_deref(), &res);
         if let Some(sid) = res.get("sessionId").and_then(|v| v.as_str()) {
             let ag = res
                 .get("agent")
                 .and_then(|v| v.as_str())
                 .unwrap_or("agent")
                 .to_string();
-            let title = orca_rpc::truncate_clean(text.trim(), 70);
+            let title = orca_rpc::truncate_clean(full_text.trim(), 70);
             let msg_id = res
                 .get("messageId")
                 .and_then(|v| v.as_str())
@@ -163,9 +194,18 @@ async fn create_room(
     prompt: String,
     mode: Option<String>,
     auto_execute: Option<bool>,
+    attachments: Option<Vec<String>>,
+    client_message_id: Option<String>,
 ) -> Result<Value, String> {
     tokio::task::spawn_blocking(move || {
-        rooms::create_room(participants, workspace, prompt, mode, auto_execute)
+        if let Some(hit) = sessions::check_idempotent_send(client_message_id.as_deref()) {
+            return Ok(hit);
+        }
+        let att = attachments.unwrap_or_default();
+        let full_prompt = sessions::format_prompt_with_attachments(&prompt, &att, false);
+        let res = rooms::create_room(participants, workspace, full_prompt, mode, auto_execute)?;
+        sessions::record_idempotent_send(client_message_id.as_deref(), &res);
+        Ok(res)
     })
     .await
     .map_err(|e| e.to_string())?
@@ -176,10 +216,21 @@ async fn send_room_message(
     room_id: String,
     text: String,
     target_agents: Option<Vec<String>>,
+    attachments: Option<Vec<String>>,
+    client_message_id: Option<String>,
 ) -> Result<Value, String> {
-    tokio::task::spawn_blocking(move || rooms::send_room_message(&room_id, text, target_agents))
-        .await
-        .map_err(|e| e.to_string())?
+    tokio::task::spawn_blocking(move || {
+        if let Some(hit) = sessions::check_idempotent_send(client_message_id.as_deref()) {
+            return Ok(hit);
+        }
+        let att = attachments.unwrap_or_default();
+        let full_text = sessions::format_prompt_with_attachments(&text, &att, false);
+        let res = rooms::send_room_message(&room_id, full_text, target_agents)?;
+        sessions::record_idempotent_send(client_message_id.as_deref(), &res);
+        Ok(res)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -631,6 +682,108 @@ async fn read_chat_image(
 }
 
 #[tauri::command]
+async fn upload_attachment(name: String, data_base64: String) -> Result<Value, String> {
+    tokio::task::spawn_blocking(move || sessions::save_attachment_base64(&name, &data_base64))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn pick_attachments(initial: Option<String>) -> Result<Vec<Value>, String> {
+    tokio::task::spawn_blocking(move || {
+        let init_dir = initial
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(paths::expand_workspace_path)
+            .filter(|p| p.is_dir())
+            .unwrap_or_else(paths::home_dir);
+        let init_esc = init_dir.to_string_lossy().replace('\'', "''");
+        let ps = format!(
+            r#"
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+Add-Type -AssemblyName System.Windows.Forms
+$dlg = New-Object System.Windows.Forms.OpenFileDialog
+$dlg.Title = 'Attach images or files'
+$dlg.InitialDirectory = '{init_esc}'
+$dlg.Filter = 'All supported files|*.*|Images|*.png;*.jpg;*.jpeg;*.webp;*.gif;*.bmp'
+$dlg.Multiselect = $true
+$owner = New-Object System.Windows.Forms.Form
+$owner.TopMost = $true
+$res = $dlg.ShowDialog($owner)
+$owner.Dispose()
+if ($res -eq [System.Windows.Forms.DialogResult]::OK) {{
+    foreach ($f in $dlg.FileNames) {{
+        Write-Output $f
+    }}
+}}
+"#
+        );
+        let output = Command::new("powershell.exe")
+            .args(["-NoProfile", "-STA", "-Command", &ps])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .map_err(|e| e.to_string())?;
+        let text = String::from_utf8_lossy(&output.stdout);
+        let mut saved = Vec::new();
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Ok(item) = sessions::save_attachment_from_path(trimmed) {
+                saved.push(item);
+            }
+        }
+        Ok(saved)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn get_session_files(id: String) -> Result<Value, String> {
+    tokio::task::spawn_blocking(move || sessions::get_session_files(&id))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn read_session_file(id: String, path: String) -> Result<Value, String> {
+    tokio::task::spawn_blocking(move || sessions::read_session_file(&id, &path))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn open_path_in_explorer(path: String) -> Result<(), String> {
+    let clean = path.trim();
+    if clean.is_empty() {
+        return Err("INVALID_PATH".to_string());
+    }
+    let p = std::path::Path::new(clean);
+    if p.is_file() {
+        Command::new("explorer.exe")
+            .arg(format!("/select,{}", p.to_string_lossy()))
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    } else if p.is_dir() {
+        Command::new("explorer.exe")
+            .arg(p.to_string_lossy().to_string())
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    } else {
+        Err("PATH_NOT_FOUND".to_string())
+    }
+}
+
+#[tauri::command]
 async fn open_visual_in_browser(
     kind: Option<String>,
     session_id: Option<String>,
@@ -1004,6 +1157,7 @@ fn spawn_chat_watcher(app: AppHandle) {
                     ChatOutcome::DoneSilent => {}
                     ChatOutcome::Notify { title, sig } => {
                         let watching = notifications::is_watching(&app, &sid);
+                        let chat_target = format!("orca:{sid}");
                         let retry = deliver_chat_notification(
                             &sid,
                             &mut chat,
@@ -1011,7 +1165,7 @@ fn spawn_chat_watcher(app: AppHandle) {
                             &sig,
                             watching,
                             &mut notified_turns,
-                            notifications::send,
+                            |t, b| notifications::send_for_chat(t, b, Some(&chat_target)),
                         );
                         if retry {
                             at_work.insert(sid, chat);
@@ -1048,7 +1202,60 @@ fn spawn_chat_watcher(app: AppHandle) {
                 } else {
                     (format!("{agent} is waiting for you"), title_txt.to_string())
                 };
-                if notifications::send(&n_title, &n_body).is_ok() {
+                let chat_id = pr
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(sid);
+                let kind = pr.get("kind").and_then(|v| v.as_str()).unwrap_or("");
+                let revision = pr.get("revision").and_then(|v| v.as_i64()).unwrap_or(0);
+                let opts = pr.get("options").and_then(|v| v.as_array());
+                let approve_opt = (kind == "approval").then(|| {
+                    opts.and_then(|a| {
+                        a.iter()
+                            .find(|o| {
+                                let intent = o.get("intent").and_then(|v| v.as_str()).unwrap_or("");
+                                intent != "deny" && intent != "reject" && intent != "cancel"
+                            })
+                            .or_else(|| a.first())
+                            .and_then(|o| {
+                                Some((
+                                    o.get("id")?.as_str()?,
+                                    o.get("label").and_then(|v| v.as_str()).unwrap_or(if p.lang == "ar" { "موافقة" } else { "Approve" }),
+                                ))
+                            })
+                    })
+                }).flatten();
+                let deny_opt = (kind == "approval").then(|| {
+                    opts.and_then(|a| {
+                        a.iter()
+                            .find(|o| {
+                                let intent = o.get("intent").and_then(|v| v.as_str()).unwrap_or("");
+                                intent == "deny" || intent == "reject" || intent == "cancel"
+                            })
+                            .or_else(|| if a.len() >= 2 { a.last() } else { None })
+                            .and_then(|o| {
+                                Some((
+                                    o.get("id")?.as_str()?,
+                                    o.get("label").and_then(|v| v.as_str()).unwrap_or(if p.lang == "ar" { "رفض" } else { "Deny" }),
+                                ))
+                            })
+                    })
+                }).flatten();
+                let delivered = if kind == "approval" && (approve_opt.is_some() || deny_opt.is_some()) {
+                    notifications::send_approval(
+                        &n_title,
+                        &n_body,
+                        chat_id,
+                        sid,
+                        iid,
+                        revision,
+                        approve_opt,
+                        deny_opt,
+                    )
+                } else {
+                    notifications::send_for_chat(&n_title, &n_body, Some(chat_id))
+                };
+                if delivered.is_ok() {
                     notified.insert(key);
                 } else {
                     let count = prompt_retries.entry(key.clone()).or_insert(0);
@@ -1214,6 +1421,7 @@ pub fn run() {
                 let _ = win.set_theme(Some(theme));
             }
             notifications::init_on_startup();
+            notifications::set_app_handle(app.handle().clone());
             codex_direct::set_app_handle(app.handle().clone());
             mobile_bridge::start_with_app(app.handle().clone());
             orca_control::start_with_app(app.handle().clone());
@@ -1282,6 +1490,11 @@ pub fn run() {
             read_visual,
             read_chat_image,
             open_visual_in_browser,
+            upload_attachment,
+            pick_attachments,
+            get_session_files,
+            read_session_file,
+            open_path_in_explorer,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Orca Control");

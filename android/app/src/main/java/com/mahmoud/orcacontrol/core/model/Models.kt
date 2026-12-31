@@ -178,6 +178,7 @@ data class SessionSummary(
     val source: String, // "room" | "orca" | archive
     val isRoom: Boolean,
     val live: Boolean,
+    val directCodex: Boolean = false,
     val title: String,
     val agent: String,
     val agentName: String,
@@ -307,6 +308,7 @@ data class SessionDetail(
     val isRoom: Boolean,
     val live: Boolean,
     val readOnly: Boolean,
+    val directCodex: Boolean = false,
     val title: String,
     val agent: String?,
     val agentName: String?,
@@ -330,6 +332,42 @@ data class SessionDetail(
     val queuedMessages: List<QueuedMessage>,
     val autoContinue: AutoContinueRule?,
     val handoffPrompt: String?,
+)
+
+data class UploadedAttachment(
+    val path: String,
+    val name: String,
+    val isImage: Boolean,
+    val sizeBytes: Long,
+)
+
+data class SessionFileEntry(
+    val path: String,
+    val relativePath: String,
+    val name: String,
+    val status: String, // "added" | "modified" | "deleted" | "renamed"
+    val added: Int = 0,
+    val removed: Int = 0,
+    val isImage: Boolean = false,
+    val sizeBytes: Long = 0L,
+)
+
+data class SessionFilesResult(
+    val workspacePath: String = "",
+    val isGitRepo: Boolean = false,
+    val files: List<SessionFileEntry> = emptyList(),
+)
+
+data class SessionFilePreview(
+    val isImage: Boolean = false,
+    val isBinary: Boolean = false,
+    val name: String = "",
+    val relativePath: String = "",
+    val path: String = "",
+    val diff: String? = null,
+    val content: String = "",
+    val dataUrl: String? = null,
+    val truncated: Boolean = false,
 )
 
 data class FolderEntry(val name: String, val path: String)
@@ -443,6 +481,7 @@ object OrcaParsers {
                 source = source,
                 isRoom = isRoom,
                 live = live,
+                directCodex = it.optBoolean("directCodex", source == "codex"),
                 title = it.optString("title", ""),
                 agent = it.optString("agent", ""),
                 agentName = it.optString("agentName", it.optString("agent", "")),
@@ -587,6 +626,7 @@ object OrcaParsers {
             isRoom = isRoom,
             live = obj.optBoolean("live", true),
             readOnly = obj.optBoolean("readOnly", false),
+            directCodex = obj.optBoolean("directCodex", obj.optString("source") == "codex"),
             title = obj.optString("title", ""),
             agent = obj.optString("agent").takeIf { it.isNotBlank() && it != "null" },
             agentName = obj.optString("agentName").takeIf { it.isNotBlank() && it != "null" },
@@ -641,6 +681,42 @@ object OrcaParsers {
         folders = obj.optJSONArray("folders").mapObjects { f ->
             FolderEntry(f.optString("name"), f.optString("path"))
         }.filter { it.path.isNotEmpty() },
+    )
+
+    fun parseUploadedAttachment(obj: JSONObject): UploadedAttachment = UploadedAttachment(
+        path = obj.optString("path", ""),
+        name = obj.optString("name", "attachment"),
+        isImage = obj.optBoolean("isImage", false),
+        sizeBytes = obj.optLong("sizeBytes", 0L),
+    )
+
+    fun parseSessionFiles(obj: JSONObject): SessionFilesResult = SessionFilesResult(
+        workspacePath = obj.optString("workspacePath", ""),
+        isGitRepo = obj.optBoolean("isGitRepo", false),
+        files = obj.optJSONArray("files").mapObjects { f ->
+            SessionFileEntry(
+                path = f.optString("path", ""),
+                relativePath = f.optString("relativePath", f.optString("name", "")),
+                name = f.optString("name", ""),
+                status = f.optString("status", "modified"),
+                added = f.optInt("added", 0),
+                removed = f.optInt("removed", 0),
+                isImage = f.optBoolean("isImage", false),
+                sizeBytes = f.optLong("sizeBytes", 0L),
+            )
+        }.filter { it.path.isNotEmpty() || it.relativePath.isNotEmpty() },
+    )
+
+    fun parseSessionFilePreview(obj: JSONObject): SessionFilePreview = SessionFilePreview(
+        isImage = obj.optBoolean("isImage", false),
+        isBinary = obj.optBoolean("isBinary", false),
+        name = obj.optString("name", ""),
+        relativePath = obj.optString("relativePath", ""),
+        path = obj.optString("path", ""),
+        diff = obj.optString("diff").takeIf { it.isNotBlank() && it != "null" },
+        content = obj.optString("content", ""),
+        dataUrl = obj.optString("dataUrl").takeIf { it.isNotBlank() && it != "null" },
+        truncated = obj.optBoolean("truncated", false),
     )
 
     private fun parseLimitWindow(label: String, obj: JSONObject?): LimitWindow? {

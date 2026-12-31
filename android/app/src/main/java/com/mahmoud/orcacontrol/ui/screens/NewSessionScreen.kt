@@ -62,7 +62,10 @@ import com.mahmoud.orcacontrol.core.model.FolderListing
 import com.mahmoud.orcacontrol.core.model.PcTranscribeResult
 import com.mahmoud.orcacontrol.core.model.PcVoiceStatus
 import com.mahmoud.orcacontrol.core.model.SessionSummary
+import com.mahmoud.orcacontrol.core.model.UploadedAttachment
 import com.mahmoud.orcacontrol.ui.components.AgentMark
+import com.mahmoud.orcacontrol.ui.components.AttachButtonWithMenu
+import com.mahmoud.orcacontrol.ui.components.AttachmentChipsStrip
 import com.mahmoud.orcacontrol.ui.components.OrcaAlertPanel
 import com.mahmoud.orcacontrol.ui.components.OrcaDivider
 import com.mahmoud.orcacontrol.ui.components.OrcaGroup
@@ -73,6 +76,7 @@ import com.mahmoud.orcacontrol.ui.components.OrcaSegmentedControl
 import com.mahmoud.orcacontrol.ui.components.OrcaSwitchRow
 import com.mahmoud.orcacontrol.ui.components.VoiceMicButton
 import com.mahmoud.orcacontrol.ui.components.VoiceStatusBanner
+import com.mahmoud.orcacontrol.ui.components.rememberAttachmentPicker
 import com.mahmoud.orcacontrol.ui.components.rememberVoiceBinding
 import com.mahmoud.orcacontrol.ui.theme.LocalOrcaColors
 import com.mahmoud.orcacontrol.ui.theme.OrcaType
@@ -100,8 +104,9 @@ fun NewSessionScreen(
     initialDraft: Triple<String, String?, String?>?,
     onEnsureModels: (String) -> Unit,
     onBrowseFolders: (String?) -> Unit,
-    onLaunchSingle: (agent: String, workspace: String?, prompt: String, model: String?, effort: String?) -> Unit,
-    onCreateRoom: (participants: List<Triple<String, String?, Pair<String?, String>>>, workspace: String?, prompt: String, mode: String, autoExecute: Boolean) -> Unit,
+    onLaunchSingle: (agent: String, workspace: String?, prompt: String, model: String?, effort: String?, attachments: List<String>) -> Unit,
+    onCreateRoom: (participants: List<Triple<String, String?, Pair<String?, String>>>, workspace: String?, prompt: String, mode: String, autoExecute: Boolean, attachments: List<String>) -> Unit,
+    onUploadAttachment: suspend (name: String, bytes: ByteArray) -> Result<UploadedAttachment>,
     onTranscribePc: suspend (ByteArray, String, String?) -> Result<PcTranscribeResult>,
     onVoiceToast: (String) -> Unit,
     onRefreshPermissions: () -> Unit,
@@ -110,12 +115,20 @@ fun NewSessionScreen(
     val colors = LocalOrcaColors.current
     val availableAgents = remember(appState.agents) { appState.agents.filter { it.available } }
     val picked = remember { mutableStateListOf<PickedAgent>() }
+    val attachments = remember { mutableStateListOf<UploadedAttachment>() }
     var roomMode by rememberSaveable { mutableStateOf("team") }
     var autoExecute by rememberSaveable { mutableStateOf(false) }
     var workspace by rememberSaveable { mutableStateOf(initialDraft?.second ?: appState.lastWorkspace) }
     var prompt by rememberSaveable { mutableStateOf(initialDraft?.first.orEmpty()) }
     var showFolderBrowser by rememberSaveable { mutableStateOf(false) }
     var confirmBusyFolder by remember { mutableStateOf(false) }
+
+    val attachmentPicker = rememberAttachmentPicker(
+        onUpload = onUploadAttachment,
+        onAdded = { att -> if (attachments.none { it.path == att.path }) attachments.add(att) },
+        onToast = onVoiceToast,
+        onPermissionChanged = onRefreshPermissions,
+    )
 
     val voice = rememberVoiceBinding(
         prefs = prefs,
@@ -146,16 +159,17 @@ fun NewSessionScreen(
 
     fun doStart() {
         val cleanPrompt = prompt.trim()
-        if (cleanPrompt.isEmpty() || picked.isEmpty()) return
+        val attPaths = attachments.map { it.path }
+        if ((cleanPrompt.isEmpty() && attPaths.isEmpty()) || picked.isEmpty()) return
         val ws = workspace.trim().ifEmpty { null }
         if (picked.size == 1) {
             val a = picked.first()
-            onLaunchSingle(a.id, ws, cleanPrompt, a.model.ifBlank { null }, a.effort.ifBlank { null })
+            onLaunchSingle(a.id, ws, cleanPrompt, a.model.ifBlank { null }, a.effort.ifBlank { null }, attPaths)
         } else {
             val list = picked.map { p ->
                 Triple(p.id, p.model.ifBlank { null }, p.effort.ifBlank { null } to p.role)
             }
-            onCreateRoom(list, ws, cleanPrompt, roomMode, autoExecute)
+            onCreateRoom(list, ws, cleanPrompt, roomMode, autoExecute, attPaths)
         }
     }
 
@@ -325,11 +339,17 @@ fun NewSessionScreen(
                             onDiscard = voice.controller::discardKeptRecording,
                         )
                     }
+                    AttachmentChipsStrip(
+                        attachments = attachments,
+                        uploading = attachmentPicker.uploading,
+                        onRemove = { path -> attachments.removeAll { it.path == path } },
+                    )
                     Row(
                         Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.Bottom,
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
+                        AttachButtonWithMenu(binding = attachmentPicker, enabled = !busy)
                         OutlinedTextField(
                             value = prompt,
                             onValueChange = { prompt = it },
@@ -354,7 +374,7 @@ fun NewSessionScreen(
                     OrcaPrimaryButton(
                         label = stringResource(R.string.start_button),
                         icon = Icons.Rounded.PlayArrow,
-                        enabled = !busy && prompt.isNotBlank() && picked.isNotEmpty(),
+                        enabled = !busy && !attachmentPicker.uploading && (prompt.isNotBlank() || attachments.isNotEmpty()) && picked.isNotEmpty(),
                         onClick = {
                             val norm = workspace.trim().trimEnd('\\', '/').lowercase()
                             val isBusy = norm.isNotEmpty() && sessions.any { s ->

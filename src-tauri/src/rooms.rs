@@ -554,6 +554,15 @@ pub fn room_of_session(session_id: &str) -> Option<String> {
         .map(|r| r.id.clone())
 }
 
+pub fn get_room_workspace(room_id: &str) -> Option<String> {
+    store()
+        .lock()
+        .iter()
+        .find(|r| r.id == room_id)
+        .map(|r| r.workspace_path.clone())
+        .filter(|s| !s.trim().is_empty())
+}
+
 /// Returns lowercased room titles + timestamps so archive deduplication can also filter out
 /// local JSONL mirrors of internal room participant threads.
 pub fn all_room_titles() -> Vec<(String, i64)> {

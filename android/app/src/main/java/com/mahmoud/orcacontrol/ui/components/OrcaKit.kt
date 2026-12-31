@@ -1,6 +1,7 @@
 package com.mahmoud.orcacontrol.ui.components
 
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloat
@@ -40,6 +41,7 @@ import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowLeft
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -49,6 +51,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ColorFilter
@@ -83,6 +86,10 @@ import com.mahmoud.orcacontrol.core.model.VisualDocument
 import com.mahmoud.orcacontrol.ui.theme.LocalOrcaColors
 import com.mahmoud.orcacontrol.ui.theme.OrcaColors
 import com.mahmoud.orcacontrol.ui.theme.OrcaType
+import java.text.SimpleDateFormat
+import java.util.Calendar
+import java.util.Date
+import java.util.Locale
 
 @Composable
 fun OrcaGroup(modifier: Modifier = Modifier, title: String? = null, content: @Composable ColumnScope.() -> Unit) {
@@ -514,6 +521,95 @@ fun StatusDot(color: Color, pulsing: Boolean = false, size: Dp = 8.dp) {
         anim
     } else 1f
     Box(Modifier.size(size).alpha(alpha).clip(CircleShape).background(color))
+}
+
+@Composable
+fun SpinningRefreshButton(
+    refreshing: Boolean,
+    enabled: Boolean = true,
+    tint: Color = LocalOrcaColors.current.secondary,
+    size: Dp = 40.dp,
+    iconSize: Dp = 22.dp,
+    onClick: () -> Unit,
+) {
+    val rotation = if (refreshing) {
+        val transition = rememberInfiniteTransition(label = "refreshSpin")
+        val angle by transition.animateFloat(
+            initialValue = 0f,
+            targetValue = 360f,
+            animationSpec = infiniteRepeatable(tween(durationMillis = 720, easing = LinearEasing)),
+            label = "refreshAngle",
+        )
+        angle
+    } else 0f
+    Box(
+        Modifier.size(size).clip(CircleShape)
+            .clickable(enabled = enabled && !refreshing, role = Role.Button, onClick = onClick),
+        contentAlignment = Alignment.Center,
+    ) {
+        Icon(
+            Icons.Rounded.Refresh,
+            stringResource(R.string.refresh),
+            tint = if (refreshing) LocalOrcaColors.current.live else tint,
+            modifier = Modifier.size(iconSize).rotate(rotation),
+        )
+    }
+}
+
+fun fmtResetSmart(
+    ms: Long,
+    todayLabel: String,
+    tomorrowLabel: String,
+    nowMs: Long = System.currentTimeMillis(),
+    locale: Locale = Locale.getDefault(),
+): String {
+    if (ms <= 0L) return ""
+    val target = Calendar.getInstance(locale).apply { timeInMillis = ms }
+    val today = Calendar.getInstance(locale).apply { timeInMillis = nowMs }
+    val tomorrow = Calendar.getInstance(locale).apply {
+        timeInMillis = nowMs
+        add(Calendar.DAY_OF_YEAR, 1)
+    }
+    val timeStr = runCatching { SimpleDateFormat("h:mm a", locale).format(Date(ms)) }.getOrDefault("")
+    val sameDay = target.get(Calendar.YEAR) == today.get(Calendar.YEAR) &&
+        target.get(Calendar.DAY_OF_YEAR) == today.get(Calendar.DAY_OF_YEAR)
+    if (sameDay) return if (todayLabel.isNotBlank()) "$todayLabel · $timeStr" else timeStr
+    val isTomorrow = target.get(Calendar.YEAR) == tomorrow.get(Calendar.YEAR) &&
+        target.get(Calendar.DAY_OF_YEAR) == tomorrow.get(Calendar.DAY_OF_YEAR)
+    if (isTomorrow) return "$tomorrowLabel · $timeStr"
+    val dateStr = runCatching { SimpleDateFormat("EEE d MMM", locale).format(Date(ms)) }.getOrDefault("")
+    return if (dateStr.isNotBlank()) "$dateStr · $timeStr" else timeStr
+}
+
+fun dayKey(ms: Long, locale: Locale = Locale.getDefault()): String {
+    if (ms <= 0L) return ""
+    val c = Calendar.getInstance(locale).apply { timeInMillis = ms }
+    return "${c.get(Calendar.YEAR)}-${c.get(Calendar.DAY_OF_YEAR)}"
+}
+
+fun fmtDayDivider(
+    ms: Long,
+    todayLabel: String,
+    yesterdayLabel: String,
+    nowMs: Long = System.currentTimeMillis(),
+    locale: Locale = Locale.getDefault(),
+): String {
+    if (ms <= 0L) return ""
+    val target = Calendar.getInstance(locale).apply { timeInMillis = ms }
+    val today = Calendar.getInstance(locale).apply { timeInMillis = nowMs }
+    val yesterday = Calendar.getInstance(locale).apply {
+        timeInMillis = nowMs
+        add(Calendar.DAY_OF_YEAR, -1)
+    }
+    val sameDay = target.get(Calendar.YEAR) == today.get(Calendar.YEAR) &&
+        target.get(Calendar.DAY_OF_YEAR) == today.get(Calendar.DAY_OF_YEAR)
+    if (sameDay) return todayLabel
+    val isYesterday = target.get(Calendar.YEAR) == yesterday.get(Calendar.YEAR) &&
+        target.get(Calendar.DAY_OF_YEAR) == yesterday.get(Calendar.DAY_OF_YEAR)
+    if (isYesterday) return yesterdayLabel
+    val sameYear = target.get(Calendar.YEAR) == today.get(Calendar.YEAR)
+    val pattern = if (sameYear) "EEE d MMM" else "d MMM yyyy"
+    return runCatching { SimpleDateFormat(pattern, locale).format(Date(ms)) }.getOrDefault("")
 }
 
 @Composable

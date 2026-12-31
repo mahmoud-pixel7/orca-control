@@ -82,6 +82,10 @@ fun OrcaApp(
     val sessionsLoaded by viewModel.sessionsLoaded.collectAsStateWithLifecycle()
     val detail by viewModel.detail.collectAsStateWithLifecycle()
     val detailLoading by viewModel.detailLoading.collectAsStateWithLifecycle()
+    val refreshingSessions by viewModel.refreshingSessions.collectAsStateWithLifecycle()
+    val refreshingLimits by viewModel.refreshingLimits.collectAsStateWithLifecycle()
+    val refreshingDetail by viewModel.refreshingDetail.collectAsStateWithLifecycle()
+    val outbox by viewModel.outbox.collectAsStateWithLifecycle()
     val models by viewModel.models.collectAsStateWithLifecycle()
     val folders by viewModel.folders.collectAsStateWithLifecycle()
     val permissions by viewModel.permissions.collectAsStateWithLifecycle()
@@ -197,16 +201,36 @@ fun OrcaApp(
                 SubRoute.CHAT -> ChatScreen(
                     detail = detail,
                     loading = detailLoading,
+                    refreshing = refreshingDetail,
                     appState = appState,
                     models = models,
                     prefs = prefs,
                     connection = connection,
                     pcVoiceStatus = pcVoiceStatus,
+                    outbox = outbox,
                     busy = busyAction,
                     onBack = { viewModel.clearDetail(); subRoute = SubRoute.NONE },
+                    onRefresh = { activeChatId?.let { viewModel.manualRefreshDetail(it) } },
                     onEnsureModels = { viewModel.ensureModels(it) },
-                    onSendSingle = { text, a, m, e -> activeChatId?.let { viewModel.sendSingleMessage(it, text, a, m, e) } },
-                    onSendRoom = { text, targets -> activeChatId?.let { viewModel.sendRoomMessage(it, text, targets) } },
+                    onSendSingle = { text, a, m, e, atts -> activeChatId?.let { viewModel.sendSingleMessage(it, text, a, m, e, atts) } },
+                    onSendRoom = { text, targets, atts -> activeChatId?.let { viewModel.sendRoomMessage(it, text, targets, atts) } },
+                    onRetryOutbox = viewModel::retryOutboxEntry,
+                    onCancelOutbox = viewModel::cancelOutboxEntry,
+                    onUploadAttachment = viewModel::uploadAttachment,
+                    onLoadSessionFiles = {
+                        val id = activeChatId.orEmpty()
+                        if (id.isBlank()) Result.failure(IllegalStateException("NO_CHAT"))
+                        else viewModel.loadSessionFiles(id)
+                    },
+                    onReadSessionFile = { path ->
+                        val id = activeChatId.orEmpty()
+                        if (id.isBlank()) Result.failure(IllegalStateException("NO_CHAT"))
+                        else viewModel.readSessionFile(id, path)
+                    },
+                    onBranchMessage = { pr, ws, ag ->
+                        viewModel.setContinueArchiveDraft(pr, ws, ag)
+                        subRoute = SubRoute.NEW_SESSION
+                    },
                     onStop = { activeChatId?.let { viewModel.stopChat(it) } },
                     onRename = { name -> activeChatId?.let { viewModel.renameChat(it, name) } },
                     onDeleteRoom = { activeChatId?.let { viewModel.deleteRoom(it) { subRoute = SubRoute.NONE } } },
@@ -247,8 +271,9 @@ fun OrcaApp(
                         initialDraft = draft,
                         onEnsureModels = { viewModel.ensureModels(it) },
                         onBrowseFolders = { viewModel.browseFolders(it) },
-                        onLaunchSingle = { a, ws, pr, m, e -> viewModel.launchNewSession(a, ws, pr, m, e, ::openChat) },
-                        onCreateRoom = { p, ws, pr, mode, auto -> viewModel.createNewRoom(p, ws, pr, mode, auto, ::openChat) },
+                        onLaunchSingle = { a, ws, pr, m, e, atts -> viewModel.launchNewSession(a, ws, pr, m, e, atts, ::openChat) },
+                        onCreateRoom = { p, ws, pr, mode, auto, atts -> viewModel.createNewRoom(p, ws, pr, mode, auto, atts, ::openChat) },
+                        onUploadAttachment = viewModel::uploadAttachment,
                         onTranscribePc = viewModel::transcribeAudioOnPc,
                         onVoiceToast = viewModel::showToast,
                         onRefreshPermissions = viewModel::refreshPermissions,
@@ -279,7 +304,8 @@ fun OrcaApp(
                                 appState = appState,
                                 sessions = sessions,
                                 sessionsLoaded = sessionsLoaded,
-                                onRefresh = { viewModel.refreshAll(force = true) },
+                                refreshing = refreshingSessions,
+                                onRefresh = viewModel::manualRefreshSessions,
                                 onOpenChat = ::openChat,
                                 onNewChat = { subRoute = SubRoute.NEW_SESSION },
                                 onRepairConnection = { subRoute = SubRoute.CONNECT },
@@ -291,7 +317,8 @@ fun OrcaApp(
                                 latencyMs = latencyMs,
                                 appState = appState,
                                 busy = busyAction,
-                                onRefresh = { viewModel.refreshAll(force = true) },
+                                refreshing = refreshingLimits,
+                                onRefresh = viewModel::manualRefreshLimits,
                                 onStartOrca = viewModel::startOrca,
                                 onStopOrca = viewModel::stopOrca,
                                 onRepairPaths = { viewModel.repairAndOptimizeOrca(repairPaths = true, applyLowRam = false) },

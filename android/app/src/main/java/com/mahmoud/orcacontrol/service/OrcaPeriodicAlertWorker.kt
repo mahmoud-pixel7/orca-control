@@ -65,13 +65,20 @@ object OrcaAlertDispatcher {
                 val key = "${p.sessionId}:${p.itemId}"
                 activePromptKeys += key
                 if (seenPrompts.add(key)) {
+                    val notifId = key.hashCode()
+                    val actions = if (p.kind == "approval" && p.options.isNotEmpty()) {
+                        buildApprovalActions(context, p, notifId)
+                    } else {
+                        emptyList()
+                    }
                     fireAlert(
                         context = context,
                         nm = nm,
-                        id = key.hashCode(),
+                        id = notifId,
                         title = context.getString(R.string.notif_agent_waiting, p.agentName),
                         body = p.title.ifBlank { p.sessionTitle },
                         chatId = p.id,
+                        actions = actions,
                     )
                 }
             }
@@ -143,6 +150,42 @@ object OrcaAlertDispatcher {
     fun hasActiveWork(sessions: List<SessionSummary>): Boolean =
         sessions.any { it.live && isActiveWorkState(it.state) }
 
+    private fun buildApprovalActions(
+        context: Context,
+        prompt: com.mahmoud.orcacontrol.core.model.PendingPrompt,
+        notifId: Int,
+    ): List<NotificationCompat.Action> {
+        val approveOpt = prompt.options.firstOrNull { !it.isDanger } ?: prompt.options.firstOrNull() ?: return emptyList()
+        val denyOpt = prompt.options.firstOrNull { it.isDanger }
+            ?: prompt.options.lastOrNull()?.takeIf { it.id != approveOpt.id }
+
+        fun makeAction(optId: String, label: String, isApprove: Boolean, reqOffset: Int): NotificationCompat.Action {
+            val intent = Intent(context, ApprovalActionReceiver::class.java).apply {
+                action = ApprovalActionReceiver.ACTION_APPROVAL_DECISION
+                putExtra(ApprovalActionReceiver.EXTRA_SESSION_ID, prompt.sessionId)
+                putExtra(ApprovalActionReceiver.EXTRA_ITEM_ID, prompt.itemId)
+                putExtra(ApprovalActionReceiver.EXTRA_REVISION, prompt.revision)
+                putExtra(ApprovalActionReceiver.EXTRA_OPTION_ID, optId)
+                putExtra(ApprovalActionReceiver.EXTRA_NOTIF_ID, notifId)
+                putExtra(ApprovalActionReceiver.EXTRA_IS_APPROVE, isApprove)
+            }
+            val pi = PendingIntent.getBroadcast(
+                context,
+                notifId * 31 + reqOffset,
+                intent,
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+            )
+            return NotificationCompat.Action.Builder(0, label, pi).build()
+        }
+
+        return buildList {
+            add(makeAction(approveOpt.id, context.getString(R.string.notif_approve), isApprove = true, reqOffset = 1))
+            if (denyOpt != null) {
+                add(makeAction(denyOpt.id, context.getString(R.string.notif_deny), isApprove = false, reqOffset = 2))
+            }
+        }
+    }
+
     fun fireAlert(
         context: Context,
         nm: NotificationManager,
@@ -150,6 +193,7 @@ object OrcaAlertDispatcher {
         title: String,
         body: String,
         chatId: String,
+        actions: List<NotificationCompat.Action> = emptyList(),
     ) {
         val intent = Intent(context, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
@@ -161,15 +205,15 @@ object OrcaAlertDispatcher {
             intent,
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
-        val notif = NotificationCompat.Builder(context, OrcaMonitorService.CHANNEL_ALERTS)
+        val builder = NotificationCompat.Builder(context, OrcaMonitorService.CHANNEL_ALERTS)
             .setSmallIcon(R.drawable.ic_stat_orca)
             .setContentTitle(title)
             .setContentText(body)
             .setPriority(NotificationCompat.PRIORITY_HIGH)
             .setAutoCancel(true)
             .setContentIntent(pi)
-            .build()
-        nm.notify(id, notif)
+        actions.forEach { builder.addAction(it) }
+        nm.notify(id, builder.build())
     }
 
     fun schedulePeriodic(context: Context) {
