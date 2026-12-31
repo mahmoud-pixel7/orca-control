@@ -39,14 +39,50 @@ window.MD = (function () {
     return /\.(png|jpe?g|gif|webp|avif|bmp|svg)$/.test(clean) || clean.startsWith('data:image/');
   }
 
+  function isAudioPath(src) {
+    const clean = String(src || '').split(/[?#]/)[0].trim().toLowerCase();
+    return /\.(wav|mp3|ogg|opus|m4a|aac|flac)$/.test(clean) || clean.startsWith('data:audio/');
+  }
+
+  function isVideoPath(src) {
+    const clean = String(src || '').split(/[?#]/)[0].trim().toLowerCase();
+    return /\.(mp4|m4v|webm|mov|mkv|ogv)$/.test(clean) || clean.startsWith('data:video/');
+  }
+
+  function isLocalFileLink(rawPath) {
+    const p = String(rawPath || '').trim().replace(/^<|>$/g, '');
+    if (!p || p.startsWith('#') || /^(https?:|mailto:|tel:|javascript:|data:)/i.test(p)) return false;
+    if (/^(file:\/\/|[a-zA-Z]:[\\/]|\/|\.\.?[\\/])/.test(p)) return true;
+    const clean = p.split(/[?#]/)[0];
+    return /\.[a-zA-Z0-9]{1,8}$/.test(clean);
+  }
+
+  function matchMediaLine(line) {
+    const t = String(line || '').trim();
+    const m = t.match(/^!\[([^\]\n]*)\]\(([^)\n]+?)(?:\s+"[^"]*")?\)$/);
+    if (!m) return null;
+    const src = m[2].trim().replace(/^<|>$/g, '');
+    if (isAudioPath(src)) return { kind: 'audio', src, alt: m[1].trim() };
+    if (isVideoPath(src)) return { kind: 'video', src, alt: m[1].trim() };
+    return null;
+  }
+
+  const FILE_LINK_IC = '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>';
+
   function inline(raw) {
     const kept = [];
     const keep = (html) => `\u0000${kept.push(html) - 1}\u0000`;
     let s = String(raw).replace(/\u0000/g, '');
     s = s.replace(/(`+)(.+?)\1(?!`)/g, (_, _t, c) => keep(`<code>${esc(c.trim() || c)}</code>`));
-    // Markdown images: web images render directly; local image files are hydrated safely by chat.js
+    // Markdown images & inline audio/video: web images render directly; local media are hydrated safely by chat.js
     s = s.replace(/!\[([^\]\n]*)\]\(([^)\n]+?)(?:\s+"[^"]*")?\)/g, (_, alt, rawSrc) => {
       const src = rawSrc.trim().replace(/^<|>$/g, '');
+      if (isAudioPath(src)) {
+        return keep(`<span class="chat-media chat-audio inline" data-local-media="audio" data-media-src="${esc(src)}" data-media-title="${esc(alt.trim())}"></span>`);
+      }
+      if (isVideoPath(src)) {
+        return keep(`<span class="chat-media chat-video inline" data-local-media="video" data-media-src="${esc(src)}" data-media-title="${esc(alt.trim())}"></span>`);
+      }
       if (/^(https?:\/\/|data:image\/)/i.test(src)) {
         return keep(`<span class="chat-img-wrap"><img class="chat-img" src="${esc(src)}" alt="${esc(alt)}" loading="lazy"></span>`);
       }
@@ -58,8 +94,14 @@ window.MD = (function () {
     s = s.replace(/\[([^\]\n]+)\]\((https?:\/\/[^\s)]+(?:\([^\s)]*\)[^\s)]*)*)(?:\s+"[^"]*")?\)/g, (_, label, url) =>
       keep(`<a href="${esc(url)}" title="${esc(url)}">${esc(label)}</a>`)
     );
-    // A link to a file on disk: show its name, the path stays in the tooltip
-    s = s.replace(/\[([^\]\n]+)\]\(([^)\n]+)\)/g, (_, label, path) => keep(`<code title="${esc(path)}">${esc(label)}</code>`));
+    // A link to a local file on disk: clickable button to open (or reveal if executable)
+    s = s.replace(/\[([^\]\n]+)\]\(([^)\n]+)\)/g, (_, label, rawPath) => {
+      const path = rawPath.trim().replace(/^<|>$/g, '');
+      if (isLocalFileLink(path)) {
+        return keep(`<button class="file-link" data-open-local-file="${esc(path)}" title="${esc(path)}" type="button">${FILE_LINK_IC}<span>${esc(label)}</span></button>`);
+      }
+      return keep(`<code title="${esc(path)}">${esc(label)}</code>`);
+    });
     s = s.replace(/https?:\/\/[^\s<>"'`\u0000]+[^\s<>"'`\u0000.,;:!?)\]،؛؟]/g, (url) => keep(`<a href="${esc(url)}">${esc(url)}</a>`));
     s = esc(s)
       .replace(/\*\*(?=\S)(.+?)(?<=\S)\*\*/g, '<strong>$1</strong>')
@@ -113,7 +155,7 @@ window.MD = (function () {
     const out = [];
     let i = 0;
     const special = (l, next) =>
-      !l.trim() || FENCE.test(l) || !!matchVisualLine(l) || /^\s*#{1,6}\s+\S/.test(l) || /^\s*>/.test(l) || ITEM.test(l) ||
+      !l.trim() || FENCE.test(l) || !!matchVisualLine(l) || !!matchMediaLine(l) || /^\s*#{1,6}\s+\S/.test(l) || /^\s*>/.test(l) || ITEM.test(l) ||
       /^\s*([-*_])(\s*\1){2,}\s*$/.test(l) || (l.includes('|') && isRule(next));
     const isRule = (l) => !!l && l.includes('-') && l.includes('|') && /^[\s|:-]+$/.test(l);
 
@@ -121,7 +163,13 @@ window.MD = (function () {
       const line = lines[i];
       const fence = line.match(FENCE);
       const vis = matchVisualLine(line);
+      const media = matchMediaLine(line);
       if (!line.trim()) {
+        i++;
+      } else if (media) {
+        out.push(
+          `<div class="chat-media chat-${media.kind}" data-local-media="${media.kind}" data-media-src="${esc(media.src)}" data-media-title="${esc(media.alt)}"></div>`
+        );
         i++;
       } else if (vis) {
         if (vis.kind === 'orca') {

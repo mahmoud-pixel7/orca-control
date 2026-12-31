@@ -554,6 +554,36 @@ function buildVisualUrl({ kind, sessionId, file, src, theme, vid }) {
   return `http://orcavisual.localhost/render?${q.toString()}`;
 }
 
+function buildMediaUrl({ src, sessionId, workspacePath }) {
+  if (/^(https?:\/\/|data:)/i.test(src)) return src;
+  const q = new URLSearchParams();
+  q.set('src', src);
+  if (sessionId) q.set('sessionId', sessionId);
+  if (workspacePath) q.set('workspacePath', workspacePath);
+  return `http://orcavisual.localhost/media?${q.toString()}`;
+}
+
+function mediaFileName(src) {
+  const clean = String(src || '').split(/[?#]/)[0];
+  const base = clean.split(/[\\/]/).pop() || clean;
+  try {
+    return decodeURIComponent(base);
+  } catch (_) {
+    return base;
+  }
+}
+
+function mediaFormatBadge(src, kind) {
+  const clean = String(src || '').split(/[?#]/)[0];
+  const ext = (clean.match(/\.([a-zA-Z0-9]+)$/) || [])[1];
+  const upper = ext ? ext.toUpperCase() : '';
+  const suffix = t(kind === 'video' ? 'videoKind' : 'audioKind');
+  return upper ? `${upper} · ${suffix}` : suffix;
+}
+
+const AUDIO_WAVE_IC = '<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M4 10v4"/><path d="M8 7v10"/><path d="M12 4v16"/><path d="M16 7v10"/><path d="M20 10v4"/></svg>';
+const VIDEO_PLAY_IC = '<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="4" width="20" height="16" rx="3"/><polygon points="10 9 16 12 10 15 10 9" fill="currentColor" stroke="none"/></svg>';
+
 function hydrateVisuals(root) {
   if (!root) return;
   const detailSid = (S.detail && S.detail.sessionId) || '';
@@ -579,6 +609,41 @@ function hydrateVisuals(root) {
       `<button class="btn sm quiet" data-visual-browser type="button">${esc(t('visualOpenBrowser'))}</button>` +
       `</div></div>` +
       `<iframe class="visual-frame" data-vid="${esc(vid)}" src="${esc(url)}" sandbox="allow-scripts" loading="lazy" title="${esc(title)}"></iframe>`;
+  }
+
+  for (const box of $$('.chat-media[data-local-media]:not([data-media-ready])', root)) {
+    box.dataset.mediaReady = '1';
+    const mdHost = box.closest('[data-session-id]');
+    const sid = (mdHost && mdHost.dataset.sessionId) || detailSid;
+    const kind = box.dataset.localMedia === 'video' ? 'video' : 'audio';
+    const src = box.dataset.mediaSrc || '';
+    const alt = box.dataset.mediaTitle || '';
+    if (!src) continue;
+    const fileName = mediaFileName(src);
+    const title = fileName || alt || t(kind === 'video' ? 'videoKind' : 'audioKind');
+    const sub = mediaFormatBadge(src, kind);
+    const url = buildMediaUrl({ src, sessionId: sid, workspacePath });
+    const isRemote = /^(https?:\/\/|data:)/i.test(src);
+    const revealBtn = !isRemote
+      ? `<button class="icon-btn media-reveal" data-reveal-local-file="${esc(src)}" data-session-id="${esc(sid)}" title="${esc(t('revealFile'))}" aria-label="${esc(t('revealFile'))}" type="button">${IC.folder}</button>`
+      : '';
+    const playerTag = kind === 'video'
+      ? `<video class="media-el video-el" controls preload="metadata" playsinline src="${esc(url)}"></video>`
+      : `<audio class="media-el audio-el" controls preload="metadata" src="${esc(url)}"></audio>`;
+    box.innerHTML =
+      `<div class="media-head">` +
+      `<span class="media-ic">${kind === 'video' ? VIDEO_PLAY_IC : AUDIO_WAVE_IC}</span>` +
+      `<div class="media-meta"><b dir="ltr" title="${esc(alt || fileName)}">${esc(title)}</b><small>${esc(sub)}</small></div>` +
+      `${revealBtn}</div>` +
+      `${playerTag}<div class="media-err" hidden>${esc(t('mediaUnavailable'))}</div>`;
+    const el = $('.media-el', box);
+    if (el) {
+      el.addEventListener('error', () => {
+        el.hidden = true;
+        const err = $('.media-err', box);
+        if (err) err.hidden = false;
+      });
+    }
   }
 
   for (const wrap of $$('.chat-img-wrap[data-local-img]:not([data-img-ready])', root)) {

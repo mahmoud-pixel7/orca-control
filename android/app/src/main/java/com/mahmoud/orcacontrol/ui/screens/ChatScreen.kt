@@ -98,6 +98,7 @@ import com.mahmoud.orcacontrol.core.model.AppStateSnapshot
 import com.mahmoud.orcacontrol.core.model.ChatImageData
 import com.mahmoud.orcacontrol.core.model.ChatItem
 import com.mahmoud.orcacontrol.core.model.ConnectionState
+import com.mahmoud.orcacontrol.core.model.DownloadedChatFile
 import com.mahmoud.orcacontrol.core.model.PcTranscribeResult
 import com.mahmoud.orcacontrol.core.model.PcVoiceStatus
 import com.mahmoud.orcacontrol.core.model.PendingPrompt
@@ -187,6 +188,7 @@ fun ChatScreen(
     onTranscribePc: suspend (ByteArray, String, String?) -> Result<PcTranscribeResult>,
     onLoadVisual: suspend (kind: String, sessionId: String?, file: String?, src: String?, theme: String, visualId: String) -> Result<VisualDocument>,
     onLoadChatImage: suspend (sessionId: String?, src: String, workspacePath: String?) -> Result<ChatImageData>,
+    onLoadChatFile: suspend (sessionId: String?, src: String, workspacePath: String?) -> Result<DownloadedChatFile>,
     onVoiceToast: (String) -> Unit,
     onRefreshPermissions: () -> Unit,
 ) {
@@ -585,6 +587,8 @@ fun ChatScreen(
                                     onDoIdeas = onDoIdeas,
                                     onLoadVisual = onLoadVisual,
                                     onLoadChatImage = onLoadChatImage,
+                                    onLoadChatFile = onLoadChatFile,
+                                    onToast = onVoiceToast,
                                     onCopied = onCopied,
                                     onQuote = if (detail.live && !detail.readOnly && row.item.text.isNotBlank()) {
                                         {
@@ -1005,6 +1009,8 @@ private fun TranscriptItemCard(
     onDoIdeas: (String, List<Int>) -> Unit,
     onLoadVisual: suspend (kind: String, sessionId: String?, file: String?, src: String?, theme: String, visualId: String) -> Result<VisualDocument>,
     onLoadChatImage: suspend (sessionId: String?, src: String, workspacePath: String?) -> Result<ChatImageData>,
+    onLoadChatFile: suspend (sessionId: String?, src: String, workspacePath: String?) -> Result<DownloadedChatFile>,
+    onToast: (String) -> Unit,
     onCopied: () -> Unit,
     onQuote: (() -> Unit)? = null,
     onBranch: (() -> Unit)? = null,
@@ -1062,6 +1068,8 @@ private fun TranscriptItemCard(
                         workspacePath = workspacePath,
                         onLoadVisual = onLoadVisual,
                         onLoadChatImage = onLoadChatImage,
+                        onLoadChatFile = onLoadChatFile,
+                        onToast = onToast,
                         onCopied = onCopied,
                     )
                     if (item.at > 0L) {
@@ -1116,6 +1124,8 @@ private fun TranscriptItemCard(
                             workspacePath = workspacePath,
                             onLoadVisual = onLoadVisual,
                             onLoadChatImage = onLoadChatImage,
+                            onLoadChatFile = onLoadChatFile,
+                            onToast = onToast,
                             onCopied = onCopied,
                         )
                     }
@@ -1234,6 +1244,8 @@ private fun TranscriptItemCard(
                         workspacePath = workspacePath,
                         onLoadVisual = onLoadVisual,
                         onLoadChatImage = onLoadChatImage,
+                        onLoadChatFile = onLoadChatFile,
+                        onToast = onToast,
                         onCopied = onCopied,
                     )
                 }

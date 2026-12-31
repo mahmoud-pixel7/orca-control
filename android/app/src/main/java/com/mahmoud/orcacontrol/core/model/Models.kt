@@ -251,6 +251,14 @@ data class ChatImageData(
     val mime: String = "",
 )
 
+data class DownloadedChatFile(
+    val file: java.io.File,
+    val fileName: String,
+    val mime: String,
+    val mediaKind: String, // "audio" | "video" | "image" | "file"
+    val sizeBytes: Long,
+)
+
 data class ActivityCounts(
     val commands: Int = 0,
     val reads: Int = 0,

@@ -17,6 +17,7 @@ import com.mahmoud.orcacontrol.core.model.AppStateSnapshot
 import com.mahmoud.orcacontrol.core.model.AppearanceMode
 import com.mahmoud.orcacontrol.core.model.ChatImageData
 import com.mahmoud.orcacontrol.core.model.ConnectionState
+import com.mahmoud.orcacontrol.core.model.DownloadedChatFile
 import com.mahmoud.orcacontrol.core.model.FolderListing
 import com.mahmoud.orcacontrol.core.model.PcTranscribeResult
 import com.mahmoud.orcacontrol.core.model.PcVoiceStatus
@@ -51,6 +52,7 @@ import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.security.MessageDigest
 import java.util.UUID
 
 class MainViewModel(application: Application) : AndroidViewModel(application) {
@@ -523,6 +525,36 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
         res.onSuccess { data ->
             if (data.dataUrl.isNotBlank()) synchronized(imageCache) { imageCache[key] = data }
+        }
+        return res
+    }
+
+    private val fileCacheMeta = mutableMapOf<String, DownloadedChatFile>()
+
+    suspend fun loadChatFile(
+        sessionId: String?,
+        src: String,
+        workspacePath: String?,
+    ): Result<DownloadedChatFile> {
+        val key = "${sessionId.orEmpty()}|${workspacePath.orEmpty()}|$src"
+        synchronized(fileCacheMeta) { fileCacheMeta[key] }?.let { cached ->
+            if (cached.file.isFile && cached.file.length() > 0L) return Result.success(cached)
+        }
+        val cacheDir = File(app.cacheDir, "media_cache").apply { mkdirs() }
+        val cleanPath = src.substringBefore('?').substringBefore('#')
+        val ext = cleanPath.substringAfterLast('.', "").lowercase()
+            .takeIf { it.length in 1..6 && it.all(Char::isLetterOrDigit) }
+            .orEmpty()
+        val digest = MessageDigest.getInstance("SHA-256")
+            .digest(key.toByteArray(Charsets.UTF_8))
+            .take(12)
+            .joinToString("") { "%02x".format(it) }
+        val destFile = File(cacheDir, if (ext.isNotEmpty()) "$digest.$ext" else digest)
+        val res = callPc { h, pref, port, tok ->
+            remote.downloadChatFile(h, pref, port, tok, sessionId, src, workspacePath, destFile)
+        }
+        res.onSuccess { item ->
+            synchronized(fileCacheMeta) { fileCacheMeta[key] = item }
         }
         return res
     }

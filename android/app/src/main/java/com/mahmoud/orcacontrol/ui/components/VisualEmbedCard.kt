@@ -82,14 +82,22 @@ sealed interface ChatContentBlock {
         val title: String,
     ) : ChatContentBlock
     data class Image(val src: String, val alt: String) : ChatContentBlock
+    data class Audio(val src: String, val alt: String) : ChatContentBlock
+    data class Video(val src: String, val alt: String) : ChatContentBlock
+    data class FileLinks(val links: List<Pair<String, String>>) : ChatContentBlock
 }
 
 object ChatContentParser {
     private val ATTR_RE = Regex("""([a-zA-Z_-]+)\s*=\s*(?:"([^"]*)"|'([^']*)')""")
     private val ORCA_VISUAL_RE = Regex("""^::orca-visual\{([^}\n]*)\}$""")
     private val AGENT_EMBED_RE = Regex("""^<agent-embed\b([^>\n]*?)(?:/>|>\s*</agent-embed>)$""", RegexOption.IGNORE_CASE)
-    private val MD_IMAGE_RE = Regex("""!\[([^\]\n]*)\]\(([^)\n]+?)(?:\s+"[^"]*")?\)""")
+    private val MD_EMBED_OR_LINK_RE = Regex("""(!?)\[([^\]\n]*)\]\(([^)\n]+?)(?:\s+"[^"]*")?\)""")
     private val IMAGE_EXT_RE = Regex("""\.(png|jpe?g|gif|webp|avif|bmp|svg)$""", RegexOption.IGNORE_CASE)
+    private val AUDIO_EXT_RE = Regex("""\.(wav|mp3|ogg|opus|m4a|aac|flac)$""", RegexOption.IGNORE_CASE)
+    private val VIDEO_EXT_RE = Regex("""\.(mp4|m4v|webm|mov|mkv|ogv)$""", RegexOption.IGNORE_CASE)
+    private val LOCAL_PATH_PREFIX_RE = Regex("""^(file://|[a-zA-Z]:[\\/]|/|\.\.?[\\/])""", RegexOption.IGNORE_CASE)
+    private val FILE_EXT_RE = Regex("""\.[a-zA-Z0-9]{1,8}$""")
+    private val LINK_SEP_RE = Regex("""^[\s·•|,/\\-]+$""")
 
     private fun parseAttrs(raw: String): Map<String, String> {
         val map = mutableMapOf<String, String>()
@@ -140,6 +148,35 @@ object ChatContentParser {
         return IMAGE_EXT_RE.containsMatchIn(withoutQuery)
     }
 
+    private fun isAudioSrc(src: String): Boolean {
+        val clean = src.trim().removePrefix("<").removeSuffix(">")
+        val lower = clean.lowercase()
+        if (lower.startsWith("data:audio/")) return true
+        val withoutQuery = clean.substringBefore('?').substringBefore('#')
+        return AUDIO_EXT_RE.containsMatchIn(withoutQuery)
+    }
+
+    private fun isVideoSrc(src: String): Boolean {
+        val clean = src.trim().removePrefix("<").removeSuffix(">")
+        val lower = clean.lowercase()
+        if (lower.startsWith("data:video/")) return true
+        val withoutQuery = clean.substringBefore('?').substringBefore('#')
+        return VIDEO_EXT_RE.containsMatchIn(withoutQuery)
+    }
+
+    private fun isLocalFileLink(src: String): Boolean {
+        val clean = src.trim().removePrefix("<").removeSuffix(">")
+        val lower = clean.lowercase()
+        if (clean.isEmpty() || clean.startsWith("#") ||
+            lower.startsWith("http://") || lower.startsWith("https://") ||
+            lower.startsWith("mailto:") || lower.startsWith("tel:") ||
+            lower.startsWith("javascript:") || lower.startsWith("data:")
+        ) return false
+        if (LOCAL_PATH_PREFIX_RE.containsMatchIn(clean)) return true
+        val withoutQuery = clean.substringBefore('?').substringBefore('#')
+        return FILE_EXT_RE.containsMatchIn(withoutQuery)
+    }
+
     fun split(raw: String): List<ChatContentBlock> {
         val lines = raw.replace("\r\n", "\n").replace("\r", "\n").split("\n")
         val out = mutableListOf<ChatContentBlock>()
@@ -152,12 +189,34 @@ object ChatContentParser {
             textBuf.clear()
             if (chunk.isBlank()) return
             var cursor = 0
-            for (match in MD_IMAGE_RE.findAll(chunk)) {
-                val src = match.groupValues[2].trim().removePrefix("<").removeSuffix(">")
-                if (!isRenderableImage(src)) continue
-                val before = chunk.substring(cursor, match.range.first).trim()
-                if (before.isNotEmpty()) out += ChatContentBlock.Text(before)
-                out += ChatContentBlock.Image(src = src, alt = match.groupValues[1].trim())
+            for (match in MD_EMBED_OR_LINK_RE.findAll(chunk)) {
+                val isBang = match.groupValues[1] == "!"
+                val label = match.groupValues[2].trim()
+                val src = match.groupValues[3].trim().removePrefix("<").removeSuffix(">")
+
+                val block: ChatContentBlock? = if (isBang) {
+                    when {
+                        isAudioSrc(src) -> ChatContentBlock.Audio(src = src, alt = label)
+                        isVideoSrc(src) -> ChatContentBlock.Video(src = src, alt = label)
+                        isRenderableImage(src) -> ChatContentBlock.Image(src = src, alt = label)
+                        else -> null
+                    }
+                } else if (isLocalFileLink(src)) {
+                    ChatContentBlock.FileLinks(listOf(label to src))
+                } else null
+
+                if (block == null) continue
+                val beforeRaw = chunk.substring(cursor, match.range.first)
+                val before = beforeRaw.trim()
+                if (block is ChatContentBlock.FileLinks && out.lastOrNull() is ChatContentBlock.FileLinks &&
+                    (before.isEmpty() || LINK_SEP_RE.matches(before))
+                ) {
+                    val prev = out.removeAt(out.lastIndex) as ChatContentBlock.FileLinks
+                    out += ChatContentBlock.FileLinks(prev.links + block.links)
+                } else {
+                    if (before.isNotEmpty()) out += ChatContentBlock.Text(before)
+                    out += block
+                }
                 cursor = match.range.last + 1
             }
             val tail = chunk.substring(cursor).trim()

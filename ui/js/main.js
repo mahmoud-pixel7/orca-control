@@ -373,6 +373,18 @@ document.addEventListener('click', async (e) => {
     }
     return;
   }
+  if (d.openLocalFile) {
+    const host = el.closest('[data-session-id]');
+    const sid = (host && host.dataset.sessionId) || (S.detail && S.detail.sessionId) || null;
+    const ws = (S.detail && S.detail.workspacePath) || null;
+    return attempt(() => invoke('open_chat_file', { sessionId: sid, src: d.openLocalFile, workspacePath: ws, reveal: false }), el);
+  }
+  if (d.revealLocalFile) {
+    const host = el.closest('[data-session-id]');
+    const sid = d.sessionId || (host && host.dataset.sessionId) || (S.detail && S.detail.sessionId) || null;
+    const ws = (S.detail && S.detail.workspacePath) || null;
+    return attempt(() => invoke('open_chat_file', { sessionId: sid, src: d.revealLocalFile, workspacePath: ws, reveal: true }), el);
+  }
   if (d.previewFile) return openFilePreviewModal(d.previewFile);
   if (d.revealFile) return attempt(() => invoke('open_path_in_explorer', { path: d.revealFile }));
   if (d.pop) return openPopover(el, d.pop, d.arg);

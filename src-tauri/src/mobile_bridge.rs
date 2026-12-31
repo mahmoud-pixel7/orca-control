@@ -911,6 +911,122 @@ async fn handle_connection(mut stream: TcpStream, addr: SocketAddr) {
             let _ = revoke_device(&device_id);
             write_json(&mut stream, 200, &json!({ "ok": true })).await;
         }
+        ("POST", "/api/v1/file") => {
+            let Some(token) = bearer_from_headers(&req.headers) else {
+                write_json(&mut stream, 401, &json!({ "ok": false, "error": "UNAUTHORIZED" })).await;
+                return;
+            };
+            let Some(_device_id) = authenticate_bearer(token, addr.ip()) else {
+                write_json(&mut stream, 401, &json!({ "ok": false, "error": "UNAUTHORIZED" })).await;
+                return;
+            };
+            let body: Value = match serde_json::from_slice(&req.body) {
+                Ok(v) => v,
+                Err(_) => {
+                    write_json(&mut stream, 400, &json!({ "ok": false, "error": "INVALID_JSON" })).await;
+                    return;
+                }
+            };
+            let src = body.get("src").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let sid = body
+                .get("sessionId")
+                .or_else(|| body.get("session_id"))
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            let ws = body
+                .get("workspacePath")
+                .or_else(|| body.get("workspace_path"))
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+
+            let resolved = tokio::task::spawn_blocking(move || {
+                visuals::resolve_chat_local_file(sid.as_deref(), &src, ws.as_deref())
+            })
+            .await;
+
+            let path = match resolved {
+                Ok(Ok(p)) => p,
+                Ok(Err(e)) => {
+                    write_json(&mut stream, 404, &json!({ "ok": false, "error": e })).await;
+                    return;
+                }
+                Err(e) => {
+                    write_json(&mut stream, 500, &json!({ "ok": false, "error": e.to_string() })).await;
+                    return;
+                }
+            };
+
+            const MAX_DOWNLOAD_BYTES: u64 = 100 * 1024 * 1024;
+            let meta_check = tokio::task::spawn_blocking({
+                let p = path.clone();
+                move || {
+                    let meta = std::fs::metadata(&p).map_err(|_| (404u16, "FILE_NOT_FOUND"))?;
+                    if !meta.is_file() {
+                        return Err((404, "FILE_NOT_FOUND"));
+                    }
+                    if meta.len() > MAX_DOWNLOAD_BYTES {
+                        return Err((413, "FILE_TOO_LARGE"));
+                    }
+                    Ok(meta.len())
+                }
+            })
+            .await;
+
+            let total_len = match meta_check {
+                Ok(Ok(len)) => len,
+                Ok(Err((code, msg))) => {
+                    write_json(&mut stream, code, &json!({ "ok": false, "error": msg })).await;
+                    return;
+                }
+                Err(e) => {
+                    write_json(&mut stream, 500, &json!({ "ok": false, "error": e.to_string() })).await;
+                    return;
+                }
+            };
+
+            let (media_kind, mime) = visuals::file_mime_for_path(&path);
+            let file_name = path
+                .file_name()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "file".to_string());
+            let encoded_name = percent_encoding::utf8_percent_encode(
+                &file_name,
+                percent_encoding::NON_ALPHANUMERIC,
+            )
+            .to_string();
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {total_len}\r\nX-File-Name: {encoded_name}\r\nX-Media-Kind: {media_kind}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
+            );
+            if stream.write_all(header.as_bytes()).await.is_err() {
+                return;
+            }
+            let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(4);
+            let reader_path = path.clone();
+            tokio::task::spawn_blocking(move || {
+                use std::io::Read as _;
+                let Ok(mut f) = std::fs::File::open(&reader_path) else {
+                    return;
+                };
+                let mut buf = vec![0u8; 64 * 1024];
+                loop {
+                    match f.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            if tx.blocking_send(buf[..n].to_vec()).is_err() {
+                                break;
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+            while let Some(chunk) = rx.recv().await {
+                if stream.write_all(&chunk).await.is_err() {
+                    break;
+                }
+            }
+            let _ = stream.shutdown().await;
+        }
         ("POST", "/api/v1/invoke") => {
             let Some(token) = bearer_from_headers(&req.headers) else {
                 write_json(&mut stream, 401, &json!({ "ok": false, "error": "UNAUTHORIZED" })).await;

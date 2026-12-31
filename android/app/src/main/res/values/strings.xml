@@ -407,4 +407,16 @@
     <string name="notif_approved_done">Approval sent</string>
     <string name="notif_denied_done">Denial sent</string>
     <string name="notif_action_failed">Could not send response — open app</string>
+
+    <!-- v1.1.4 Inline Media & File Links -->
+    <string name="media_audio_label">Audio</string>
+    <string name="media_video_label">Video</string>
+    <string name="media_play">Play</string>
+    <string name="media_pause">Pause</string>
+    <string name="media_loading">Loading…</string>
+    <string name="media_unavailable">Could not load media file</string>
+    <string name="file_downloading">Downloading…</string>
+    <string name="file_saved_downloads">Saved to Downloads: %1$s</string>
+    <string name="file_download_failed">Could not download file</string>
+    <string name="save_file">Save</string>
 </resources>

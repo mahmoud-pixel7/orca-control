@@ -415,6 +415,10 @@ window.I18N = {
     fileStatus_modified: 'معدّل',
     fileStatus_deleted: 'ممسوح',
     fileStatus_renamed: 'اتغيّر اسمه',
+    openFile: 'افتح الملف',
+    mediaUnavailable: 'الملف مش موجود أو اتنقل من مكانه.',
+    audioKind: 'صوت',
+    videoKind: 'فيديو',
   },
   en: {
     brand: 'Orca Control',
@@ -816,5 +820,9 @@ window.I18N = {
     fileStatus_modified: 'Modified',
     fileStatus_deleted: 'Deleted',
     fileStatus_renamed: 'Renamed',
+    openFile: 'Open file',
+    mediaUnavailable: 'Media file is unavailable or was moved.',
+    audioKind: 'audio',
+    videoKind: 'video',
   },
 };

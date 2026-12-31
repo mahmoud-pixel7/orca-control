@@ -82,6 +82,7 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.mahmoud.orcacontrol.R
 import com.mahmoud.orcacontrol.core.model.ChatImageData
+import com.mahmoud.orcacontrol.core.model.DownloadedChatFile
 import com.mahmoud.orcacontrol.core.model.VisualDocument
 import com.mahmoud.orcacontrol.ui.theme.LocalOrcaColors
 import com.mahmoud.orcacontrol.ui.theme.OrcaColors
@@ -638,6 +639,8 @@ fun MarkdownBlock(
     workspacePath: String? = null,
     onLoadVisual: (suspend (kind: String, sessionId: String?, file: String?, src: String?, theme: String, visualId: String) -> Result<VisualDocument>)? = null,
     onLoadChatImage: (suspend (sessionId: String?, src: String, workspacePath: String?) -> Result<ChatImageData>)? = null,
+    onLoadChatFile: (suspend (sessionId: String?, src: String, workspacePath: String?) -> Result<DownloadedChatFile>)? = null,
+    onToast: (String) -> Unit = {},
     onCopied: () -> Unit = {},
 ) {
     val colors = LocalOrcaColors.current
@@ -701,6 +704,41 @@ fun MarkdownBlock(
                             sessionId = sessionId,
                             workspacePath = workspacePath,
                             onLoadChatImage = onLoadChatImage,
+                        )
+                    }
+                }
+                is ChatContentBlock.Audio -> {
+                    if (onLoadChatFile != null) {
+                        ChatAudioCard(
+                            src = block.src,
+                            alt = block.alt,
+                            sessionId = sessionId,
+                            workspacePath = workspacePath,
+                            onLoadChatFile = onLoadChatFile,
+                            onToast = onToast,
+                        )
+                    }
+                }
+                is ChatContentBlock.Video -> {
+                    if (onLoadChatFile != null) {
+                        ChatVideoCard(
+                            src = block.src,
+                            alt = block.alt,
+                            sessionId = sessionId,
+                            workspacePath = workspacePath,
+                            onLoadChatFile = onLoadChatFile,
+                            onToast = onToast,
+                        )
+                    }
+                }
+                is ChatContentBlock.FileLinks -> {
+                    if (onLoadChatFile != null) {
+                        ChatFileLinksRow(
+                            links = block.links,
+                            sessionId = sessionId,
+                            workspacePath = workspacePath,
+                            onLoadChatFile = onLoadChatFile,
+                            onToast = onToast,
                         )
                     }
                 }

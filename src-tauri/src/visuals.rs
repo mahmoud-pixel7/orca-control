@@ -105,6 +105,94 @@ pub fn image_mime_for_path(path: &Path) -> Option<&'static str> {
     }
 }
 
+pub fn audio_mime_for_path(path: &Path) -> Option<&'static str> {
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    match ext.as_str() {
+        "wav" => Some("audio/wav"),
+        "mp3" => Some("audio/mpeg"),
+        "ogg" | "opus" => Some("audio/ogg"),
+        "m4a" | "aac" => Some("audio/mp4"),
+        "flac" => Some("audio/flac"),
+        _ => None,
+    }
+}
+
+pub fn video_mime_for_path(path: &Path) -> Option<&'static str> {
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    match ext.as_str() {
+        "mp4" | "m4v" => Some("video/mp4"),
+        "webm" => Some("video/webm"),
+        "mov" => Some("video/quicktime"),
+        "mkv" => Some("video/x-matroska"),
+        "ogv" => Some("video/ogg"),
+        _ => None,
+    }
+}
+
+pub fn media_mime_for_path(path: &Path) -> Option<(&'static str, &'static str)> {
+    if let Some(m) = audio_mime_for_path(path) {
+        return Some(("audio", m));
+    }
+    if let Some(m) = video_mime_for_path(path) {
+        return Some(("video", m));
+    }
+    None
+}
+
+pub fn file_mime_for_path(path: &Path) -> (&'static str, &'static str) {
+    if let Some(m) = image_mime_for_path(path) {
+        return ("image", m);
+    }
+    if let Some(pair) = media_mime_for_path(path) {
+        return pair;
+    }
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    let mime = match ext.as_str() {
+        "pdf" => "application/pdf",
+        "txt" | "log" | "csv" => "text/plain; charset=utf-8",
+        "md" => "text/markdown; charset=utf-8",
+        "json" => "application/json",
+        "html" | "htm" => "text/html; charset=utf-8",
+        "zip" => "application/zip",
+        "apk" => "application/vnd.android.package-archive",
+        _ => "application/octet-stream",
+    };
+    ("file", mime)
+}
+
+pub fn is_dangerous_executable(path: &Path) -> bool {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    matches!(
+        ext.as_str(),
+        "exe"
+            | "bat"
+            | "cmd"
+            | "ps1"
+            | "vbs"
+            | "vbe"
+            | "js"
+            | "jse"
+            | "wsf"
+            | "wsh"
+            | "msi"
+            | "msp"
+            | "scr"
+            | "com"
+            | "pif"
+            | "reg"
+            | "hta"
+            | "cpl"
+    )
+}
+
 pub fn decode_file_uri_or_path(raw: &str) -> PathBuf {
     let trimmed = raw.trim();
     let lower = trimmed.to_ascii_lowercase();
@@ -125,7 +213,17 @@ pub fn decode_file_uri_or_path(raw: &str) -> PathBuf {
         };
         return PathBuf::from(win_path.replace('/', "\\"));
     }
-    PathBuf::from(trimmed)
+    let direct = PathBuf::from(trimmed.replace('/', "\\"));
+    if direct.exists() || !trimmed.contains('%') {
+        return direct;
+    }
+    let decoded = percent_decode_str(trimmed).decode_utf8_lossy().to_string();
+    let dec_path = PathBuf::from(decoded.replace('/', "\\"));
+    if dec_path.exists() {
+        dec_path
+    } else {
+        direct
+    }
 }
 
 fn is_path_inside(candidate: &Path, root: &Path) -> bool {
@@ -1022,6 +1120,180 @@ pub fn read_chat_image_json(
     }))
 }
 
+pub fn resolve_chat_local_file(
+    session_id: Option<&str>,
+    raw_src: &str,
+    workspace_path: Option<&str>,
+) -> Result<PathBuf, String> {
+    let clean = raw_src.split(['?', '#']).next().unwrap_or(raw_src).trim();
+    if clean.is_empty() {
+        return Err("FILE_NOT_FOUND".to_string());
+    }
+    let lower = clean.to_ascii_lowercase();
+    if lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("data:")
+        || lower.starts_with("blob:")
+        || lower.starts_with("javascript:")
+        || lower.starts_with('#')
+    {
+        return Err("INVALID_LOCAL_FILE".to_string());
+    }
+
+    if lower.starts_with("file://")
+        || (clean.len() >= 3
+            && clean.as_bytes()[0].is_ascii_alphabetic()
+            && clean.as_bytes()[1] == b':'
+            && matches!(clean.as_bytes()[2], b'\\' | b'/'))
+    {
+        let decoded = decode_file_uri_or_path(clean);
+        if decoded.is_file() {
+            return Ok(paths::clean_windows_path(&decoded));
+        }
+        return Err("FILE_NOT_FOUND".to_string());
+    }
+
+    let decoded_rel = if clean.contains('%') {
+        percent_decode_str(clean).decode_utf8_lossy().into_owned()
+    } else {
+        clean.to_string()
+    };
+
+    if let Some(sid) = session_id.map(str::trim).filter(|s| !s.is_empty()) {
+        let scratch = orca_session_scratch_dir(sid);
+        if let Some(joined) = safe_relative_join(&scratch, clean)
+            .or_else(|| safe_relative_join(&scratch, &decoded_rel))
+        {
+            if joined.is_file() {
+                return Ok(paths::clean_windows_path(&joined));
+            }
+        }
+    }
+    if let Some(ws) = workspace_path.map(str::trim).filter(|s| !s.is_empty()) {
+        let ws_dir = paths::expand_workspace_path(ws);
+        if let Some(joined) = safe_relative_join(&ws_dir, clean)
+            .or_else(|| safe_relative_join(&ws_dir, &decoded_rel))
+        {
+            if joined.is_file() {
+                return Ok(paths::clean_windows_path(&joined));
+            }
+        }
+    }
+    let att_dir = paths::app_data_dir().join("attachments");
+    if let Some(joined) = safe_relative_join(&att_dir, clean)
+        .or_else(|| safe_relative_join(&att_dir, &decoded_rel))
+    {
+        if joined.is_file() {
+            return Ok(paths::clean_windows_path(&joined));
+        }
+    }
+    Err("FILE_NOT_FOUND".to_string())
+}
+
+pub struct MediaSlice {
+    pub bytes: Vec<u8>,
+    pub total_len: u64,
+    pub start: u64,
+    pub end: u64,
+    pub is_partial: bool,
+    pub mime: &'static str,
+}
+
+const MAX_MEDIA_CHUNK_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_MEDIA_FULL_BYTES: u64 = 64 * 1024 * 1024;
+
+pub fn parse_byte_range(header: &str, total_len: u64) -> Option<(u64, u64)> {
+    if total_len == 0 {
+        return None;
+    }
+    let spec = header.trim().strip_prefix("bytes=")?.split(',').next()?.trim();
+    let (start_s, end_s) = spec.split_once('-')?;
+    if start_s.is_empty() {
+        let suffix: u64 = end_s.trim().parse().ok()?;
+        if suffix == 0 {
+            return None;
+        }
+        let start = total_len.saturating_sub(suffix);
+        return Some((start, total_len - 1));
+    }
+    let start: u64 = start_s.trim().parse().ok()?;
+    if start >= total_len {
+        return None;
+    }
+    let end = if end_s.trim().is_empty() {
+        (start + MAX_MEDIA_CHUNK_BYTES - 1).min(total_len - 1)
+    } else {
+        let parsed: u64 = end_s.trim().parse().ok()?;
+        if parsed < start {
+            return None;
+        }
+        parsed.min(total_len - 1).min(start + MAX_MEDIA_CHUNK_BYTES - 1)
+    };
+    Some((start, end))
+}
+
+pub fn read_media_slice(path: &Path, range_header: Option<&str>) -> Result<MediaSlice, String> {
+    let mime = media_mime_for_path(path)
+        .map(|(_, m)| m)
+        .or_else(|| image_mime_for_path(path))
+        .ok_or_else(|| "UNSUPPORTED_MEDIA".to_string())?;
+    let meta = std::fs::metadata(path).map_err(|_| "FILE_NOT_FOUND".to_string())?;
+    if !meta.is_file() {
+        return Err("FILE_NOT_FOUND".to_string());
+    }
+    let total_len = meta.len();
+    let mut file = File::open(path).map_err(|e| format!("FILE_READ_ERROR: {e}"))?;
+
+    if let Some(hdr) = range_header.map(str::trim).filter(|s| !s.is_empty()) {
+        let (start, end) = parse_byte_range(hdr, total_len)
+            .ok_or_else(|| "INVALID_RANGE".to_string())?;
+        let len = (end - start + 1) as usize;
+        file.seek(SeekFrom::Start(start))
+            .map_err(|e| format!("FILE_READ_ERROR: {e}"))?;
+        let mut buf = vec![0u8; len];
+        file.read_exact(&mut buf)
+            .map_err(|e| format!("FILE_READ_ERROR: {e}"))?;
+        return Ok(MediaSlice {
+            bytes: buf,
+            total_len,
+            start,
+            end,
+            is_partial: true,
+            mime,
+        });
+    }
+
+    if total_len > MAX_MEDIA_FULL_BYTES {
+        // Large file requested without Range: serve initial chunk with 206 so player switches to Range requests
+        let end = (MAX_MEDIA_CHUNK_BYTES - 1).min(total_len - 1);
+        let len = (end + 1) as usize;
+        let mut buf = vec![0u8; len];
+        file.read_exact(&mut buf)
+            .map_err(|e| format!("FILE_READ_ERROR: {e}"))?;
+        return Ok(MediaSlice {
+            bytes: buf,
+            total_len,
+            start: 0,
+            end,
+            is_partial: true,
+            mime,
+        });
+    }
+
+    let mut buf = Vec::with_capacity(total_len as usize);
+    file.read_to_end(&mut buf)
+        .map_err(|e| format!("FILE_READ_ERROR: {e}"))?;
+    let end = total_len.saturating_sub(1);
+    Ok(MediaSlice {
+        bytes: buf,
+        total_len,
+        start: 0,
+        end,
+        is_partial: false,
+        mime,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1127,6 +1399,39 @@ mod tests {
         index_claude_jsonl_lines(&file, &mut idx).unwrap();
         assert!(idx.narration_keys.contains("msg_abc:1"));
         assert!(idx.narration_keys.contains("msg_def:0"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn percent_encoded_windows_media_path_and_range_slicing_work() {
+        let dir = std::env::temp_dir().join(format!("orca media test {}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let wav = dir.join("preview clip.wav");
+        let payload = b"RIFF0123456789ABCDEF";
+        std::fs::write(&wav, payload).unwrap();
+
+        let encoded = wav
+            .to_string_lossy()
+            .replace('\\', "/")
+            .replace(' ', "%20");
+        let resolved = resolve_chat_local_file(None, &encoded, None).expect("resolved percent-encoded wav");
+        assert_eq!(resolved, paths::clean_windows_path(&wav));
+        assert_eq!(audio_mime_for_path(&resolved), Some("audio/wav"));
+        assert!(!is_dangerous_executable(&resolved));
+        assert!(is_dangerous_executable(Path::new("C:/tmp/tool.exe")));
+        assert!(is_dangerous_executable(Path::new("C:/tmp/run.bat")));
+
+        let slice = read_media_slice(&resolved, Some("bytes=4-9")).unwrap();
+        assert!(slice.is_partial);
+        assert_eq!(slice.start, 4);
+        assert_eq!(slice.end, 9);
+        assert_eq!(slice.total_len, payload.len() as u64);
+        assert_eq!(&slice.bytes, b"012345");
+
+        let full = read_media_slice(&resolved, None).unwrap();
+        assert!(!full.is_partial);
+        assert_eq!(&full.bytes, payload);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -407,4 +407,16 @@
     <string name="notif_approved_done">اتبعتت الموافقة</string>
     <string name="notif_denied_done">اتبعت الرفض</string>
     <string name="notif_action_failed">ما قدرناش نبعت الرد — افتح التطبيق</string>
+
+    <!-- v1.1.4 Inline Media & File Links -->
+    <string name="media_audio_label">صوت</string>
+    <string name="media_video_label">فيديو</string>
+    <string name="media_play">تشغيل</string>
+    <string name="media_pause">إيقاف مؤقت</string>
+    <string name="media_loading">جاري التحميل…</string>
+    <string name="media_unavailable">تعذّر تحميل ملف المعاينة</string>
+    <string name="file_downloading">جاري تنزيل الملف…</string>
+    <string name="file_saved_downloads">اتحفظ في التنزيلات: %1$s</string>
+    <string name="file_download_failed">تعذّر تنزيل الملف</string>
+    <string name="save_file">حفظ</string>
 </resources>

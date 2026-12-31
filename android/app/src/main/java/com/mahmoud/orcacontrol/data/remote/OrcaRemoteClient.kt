@@ -5,6 +5,7 @@ import android.util.Base64
 import com.mahmoud.orcacontrol.core.model.AgentModelsCatalog
 import com.mahmoud.orcacontrol.core.model.AppStateSnapshot
 import com.mahmoud.orcacontrol.core.model.ChatImageData
+import com.mahmoud.orcacontrol.core.model.DownloadedChatFile
 import com.mahmoud.orcacontrol.core.model.FolderListing
 import com.mahmoud.orcacontrol.core.model.OrcaParsers
 import com.mahmoud.orcacontrol.core.model.PcTranscribeResult
@@ -18,12 +19,15 @@ import com.mahmoud.orcacontrol.core.model.VisualDocument
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.FileOutputStream
 import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.Inet4Address
 import java.net.Inet6Address
 import java.net.InetAddress
 import java.net.URL
+import java.net.URLDecoder
 
 class RemoteUnauthorizedException : IOException("UNAUTHORIZED")
 class RemoteForbiddenNetworkException : IOException("PUBLIC_IP_BLOCKED")
@@ -459,6 +463,110 @@ class OrcaRemoteClient(
             dataUrl = obj.optString("dataUrl", ""),
             mime = obj.optString("mime", ""),
         )
+    }
+
+    fun downloadChatFile(
+        hosts: List<String>,
+        preferred: String,
+        port: Int,
+        token: String,
+        sessionId: String?,
+        src: String,
+        workspacePath: String?,
+        destFile: File,
+    ): DownloadedChatFile {
+        val ordered = orderHosts(hosts, preferred)
+        if (ordered.isEmpty()) throw IOException("NO_HOSTS")
+        val payload = JSONObject()
+            .put("src", src)
+            .apply {
+                if (!sessionId.isNullOrBlank()) put("sessionId", sessionId)
+                if (!workspacePath.isNullOrBlank()) put("workspacePath", workspacePath)
+            }
+            .toString()
+        val payloadBytes = payload.toByteArray(Charsets.UTF_8)
+        var lastErr: Exception = IOException("UNREACHABLE")
+
+        for (host in ordered) {
+            if (!isAllowedHost(host)) continue
+            val urlHost = if (host.contains(":") && !host.startsWith("[")) "[$host]" else host
+            val conn = URL("http://$urlHost:$port/api/v1/file").openConnection() as HttpURLConnection
+            val tmpFile = File(destFile.parentFile, "${destFile.name}.part")
+            try {
+                val start = System.currentTimeMillis()
+                conn.requestMethod = "POST"
+                conn.connectTimeout = if (ordered.size > 1) 2_500 else 4_500
+                conn.readTimeout = 60_000
+                conn.doOutput = true
+                conn.useCaches = false
+                conn.setRequestProperty("Content-Type", "application/json; charset=utf-8")
+                conn.setRequestProperty("Authorization", "Bearer $token")
+                conn.setFixedLengthStreamingMode(payloadBytes.size)
+                conn.outputStream.use { it.write(payloadBytes) }
+
+                val status = conn.responseCode
+                val latency = (System.currentTimeMillis() - start).coerceAtLeast(1)
+                if (status == 401) {
+                    onDiagnostic("rpc_unauthorized", mapOf("cmd" to "download_file", "route" to routeType(host)))
+                    throw RemoteUnauthorizedException()
+                }
+                if (status != 200) {
+                    val errBody = conn.errorStream?.use { it.readBytes().toString(Charsets.UTF_8) }.orEmpty()
+                    val errCode = runCatching { JSONObject(errBody).optString("error", "HTTP_$status") }.getOrDefault("HTTP_$status")
+                    throw RemoteApiException(errCode)
+                }
+
+                destFile.parentFile?.mkdirs()
+                var total = 0L
+                conn.inputStream.use { input ->
+                    FileOutputStream(tmpFile).use { output ->
+                        val buf = ByteArray(32 * 1024)
+                        while (true) {
+                            val n = input.read(buf)
+                            if (n < 0) break
+                            output.write(buf, 0, n)
+                            total += n
+                        }
+                    }
+                }
+                if (destFile.exists()) destFile.delete()
+                if (!tmpFile.renameTo(destFile)) {
+                    tmpFile.copyTo(destFile, overwrite = true)
+                    tmpFile.delete()
+                }
+
+                val mime = conn.getHeaderField("Content-Type")?.substringBefore(';')?.trim()
+                    .orEmpty().ifEmpty { "application/octet-stream" }
+                val rawName = conn.getHeaderField("X-File-Name").orEmpty()
+                val fileName = runCatching { URLDecoder.decode(rawName, "UTF-8") }
+                    .getOrDefault(rawName)
+                    .ifBlank { destFile.name }
+                val mediaKind = conn.getHeaderField("X-Media-Kind").orEmpty().ifBlank { "file" }
+
+                lastRoute = RouteInfo(host, isTailscaleIp(host), latency)
+                noteOnline(host)
+                return DownloadedChatFile(
+                    file = destFile,
+                    fileName = fileName,
+                    mime = mime,
+                    mediaKind = mediaKind,
+                    sizeBytes = total,
+                )
+            } catch (e: RemoteUnauthorizedException) {
+                tmpFile.delete()
+                throw e
+            } catch (e: RemoteApiException) {
+                tmpFile.delete()
+                throw e
+            } catch (e: Exception) {
+                tmpFile.delete()
+                lastErr = e
+            } finally {
+                conn.disconnect()
+            }
+        }
+        noteUnreachable("download_file", ordered.size)
+        throw lastErr
     }
 
     private fun orderHosts(hosts: List<String>, preferred: String): List<String> = buildList {

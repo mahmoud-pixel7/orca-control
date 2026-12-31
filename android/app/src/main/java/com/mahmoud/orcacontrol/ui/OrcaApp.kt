@@ -254,6 +254,7 @@ fun OrcaApp(
                     onTranscribePc = viewModel::transcribeAudioOnPc,
                     onLoadVisual = viewModel::loadVisual,
                     onLoadChatImage = viewModel::loadChatImage,
+                    onLoadChatFile = viewModel::loadChatFile,
                     onVoiceToast = viewModel::showToast,
                     onRefreshPermissions = viewModel::refreshPermissions,
                 )

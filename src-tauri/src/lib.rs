@@ -784,6 +784,36 @@ async fn open_path_in_explorer(path: String) -> Result<(), String> {
 }
 
 #[tauri::command]
+async fn open_chat_file(
+    session_id: Option<String>,
+    src: String,
+    workspace_path: Option<String>,
+    reveal: Option<bool>,
+) -> Result<(), String> {
+    let path = tokio::task::spawn_blocking(move || {
+        visuals::resolve_chat_local_file(session_id.as_deref(), &src, workspace_path.as_deref())
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    let should_reveal = reveal.unwrap_or(false) || visuals::is_dangerous_executable(&path);
+    if should_reveal {
+        Command::new("explorer.exe")
+            .arg(format!("/select,{}", path.to_string_lossy()))
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    } else {
+        Command::new("explorer.exe")
+            .arg(path.to_string_lossy().to_string())
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+}
+
+#[tauri::command]
 async fn open_visual_in_browser(
     kind: Option<String>,
     session_id: Option<String>,
@@ -833,8 +863,59 @@ fn parse_query_params(query: &str) -> HashMap<String, String> {
 fn handle_visual_protocol_request(
     request: tauri::http::Request<Vec<u8>>,
 ) -> tauri::http::Response<Vec<u8>> {
+    let uri_path = request.uri().path();
     let query = request.uri().query().unwrap_or("");
     let params = parse_query_params(query);
+
+    if uri_path == "/media" {
+        let src = params.get("src").map(String::as_str).unwrap_or("");
+        let session_id = params.get("sessionId").map(String::as_str);
+        let workspace_path = params.get("workspacePath").map(String::as_str);
+        let range_hdr = request
+            .headers()
+            .get("range")
+            .and_then(|v| v.to_str().ok());
+        let resolved = visuals::resolve_chat_local_file(session_id, src, workspace_path);
+        return match resolved.and_then(|p| visuals::read_media_slice(&p, range_hdr)) {
+            Ok(slice) => {
+                let status = if slice.is_partial {
+                    tauri::http::StatusCode::PARTIAL_CONTENT
+                } else {
+                    tauri::http::StatusCode::OK
+                };
+                let mut builder = tauri::http::Response::builder()
+                    .status(status)
+                    .header("Content-Type", slice.mime)
+                    .header("Accept-Ranges", "bytes")
+                    .header("Content-Length", slice.bytes.len().to_string())
+                    .header("Cache-Control", "no-store")
+                    .header("Access-Control-Allow-Origin", "*");
+                if slice.is_partial {
+                    builder = builder.header(
+                        "Content-Range",
+                        format!("bytes {}-{}/{}", slice.start, slice.end, slice.total_len),
+                    );
+                }
+                builder
+                    .body(slice.bytes)
+                    .unwrap_or_else(|_| tauri::http::Response::new(Vec::new()))
+            }
+            Err(err) => {
+                let code = if err == "INVALID_RANGE" {
+                    tauri::http::StatusCode::RANGE_NOT_SATISFIABLE
+                } else {
+                    tauri::http::StatusCode::NOT_FOUND
+                };
+                tauri::http::Response::builder()
+                    .status(code)
+                    .header("Content-Type", "text/plain; charset=utf-8")
+                    .header("Access-Control-Allow-Origin", "*")
+                    .body(err.into_bytes())
+                    .unwrap_or_else(|_| tauri::http::Response::new(Vec::new()))
+            }
+        };
+    }
+
     let kind = params.get("kind").map(String::as_str).unwrap_or("orca");
     let session_id = params.get("sessionId").map(String::as_str);
     let file = params.get("file").map(String::as_str);
@@ -1495,6 +1576,7 @@ pub fn run() {
             get_session_files,
             read_session_file,
             open_path_in_explorer,
+            open_chat_file,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Orca Control");
