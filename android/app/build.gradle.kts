@@ -32,8 +32,8 @@ android {
         applicationId = "com.mahmoud.orcacontrol"
         minSdk = 26
         targetSdk = 35
-        versionCode = 115
-        versionName = "1.1.5"
+        versionCode = 116
+        versionName = "1.1.6"
         buildConfigField("String", "DIAGNOSTICS_GITHUB_CLIENT_ID", "\"$diagnosticsGitHubClientId\"")
         resourceConfigurations += listOf("en", "ar")
         vectorDrawables.useSupportLibrary = true

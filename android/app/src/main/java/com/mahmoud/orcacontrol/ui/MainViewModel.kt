@@ -936,16 +936,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
     fun retryDiagnosticReports() = viewModelScope.launch { DiagnosticCenter.retryPending(app) }
 
-    fun diagnosticConfig(): Map<String, String> = mapOf(
-        "language" to _prefs.value.language.name,
-        "appearance" to _prefs.value.appearance.name,
-        "notifications" to _prefs.value.notificationsEnabled.toString(),
-        "backgroundMonitor" to _prefs.value.backgroundMonitorEnabled.toString(),
+    fun diagnosticConfig(): Map<String, String> = reportConfig(_prefs.value) + mapOf(
         "connectionState" to _connection.value.name,
-        "hostCount" to _prefs.value.pcHosts.size.toString(),
         "desktopVersion" to _appState.value.desktopVersion,
-        "voicePrimary" to _prefs.value.voicePrimary.name,
-        "voiceAutoFallback" to _prefs.value.voiceAutoFallback.toString(),
     )
 
     fun showToast(msg: String) {
@@ -978,3 +971,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 }
+
+internal fun reportConfig(preferences: AppPreferences): Map<String, String> = mapOf(
+    "language" to preferences.language.name,
+    "appearance" to preferences.appearance.name,
+    "notifications" to preferences.notificationsEnabled.toString(),
+    "backgroundMonitor" to preferences.backgroundMonitorEnabled.toString(),
+    "hostCount" to preferences.pcHosts.size.toString(),
+    "voicePrimary" to preferences.voicePrimary.name,
+    "voiceAutoFallback" to preferences.voiceAutoFallback.toString(),
+)

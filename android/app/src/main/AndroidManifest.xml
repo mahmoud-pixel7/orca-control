@@ -61,5 +61,11 @@
                 android:name="android.support.FILE_PROVIDER_PATHS"
                 android:resource="@xml/file_paths" />
         </provider>
+
+        <!-- Gives the problem report to the owner's update center only, when they press the button there. -->
+        <provider
+            android:name=".DiagnosisProvider"
+            android:authorities="${applicationId}.diagnosis"
+            android:exported="true" />
     </application>
 </manifest>
