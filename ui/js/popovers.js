@@ -208,6 +208,9 @@ const PANELS = {
 
   'chat-menu'() {
     const d = S.detail;
+    if (d.directCodex) {
+      return `<div class="menu"><button data-act="continue-archive" type="button">${esc(t('continueNew'))}</button></div>`;
+    }
     return (
       `<div class="menu"><button data-act="rename" type="button">${esc(t('rename'))}</button>` +
       (d.isRoom ? `<button class="danger" data-act="delete-room" type="button">${IC.trash} ${esc(t('deleteRoom'))}</button>` : `<button data-act="reveal" type="button">${IC.ext} ${esc(t('openInOrca'))}</button>`) +
@@ -279,6 +282,27 @@ const PANELS = {
     const d = S.detail;
     if (!d || d.isRoom) return '';
     const rule = autoRule();
+    if (d.directCodex) {
+      if (!p.draft) {
+        p.draft = {
+          mode: 'wait',
+          agent: '',
+          model: '',
+          effort: '',
+          prompt: (rule && rule.prompt) || '',
+          rounds: (rule && rule.maxRounds) || 3,
+          awake: !rule || rule.keepAwake !== false,
+        };
+      }
+      const f = p.draft;
+      return (
+        `<h2>${esc(t('autoTitle'))}</h2><p>${esc(t('autoHintDirectCodex'))}</p>` +
+        `<input class="input any" data-draft-text="prompt" data-focus="ac-prompt" placeholder="${esc(t('autoPrompt'))}" aria-label="${esc(t('autoPrompt'))}" value="${esc(f.prompt)}">` +
+        `<div><label class="pop-line"><span>${esc(t('autoRounds'))}</span><select class="sel" style="width:70px" data-draft-num="rounds" data-focus="ac-rounds">${[1, 2, 3, 5, 8].map((n) => option(n, n, n === f.rounds)).join('')}</select></label>` +
+        `${toggle('awake', t('autoAwake'), f.awake)}</div><p>${esc(t('autoNeedsOpenDirect'))}</p>` +
+        `<div class="row"><button class="btn sm primary" data-act="auto-save" type="button">${esc(t(rule ? 'save' : 'turnOn'))}</button>${rule ? `<button class="btn sm danger" data-act="clear-auto" type="button">${esc(t('turnOff'))}</button>` : ''}</div>`
+      );
+    }
     const known0 = autoRule() && autoRule().backupAgent;
     const others = shownAgents(known0).filter((a) => a.available && a.id !== d.agent);
     if (!p.draft) {

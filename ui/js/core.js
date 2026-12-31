@@ -144,6 +144,11 @@ const ERROR_TEXT = {
   HEX_ALREADY_RECORDING: 'errHexBusy',
   'service-capture-busy': 'errHexBusy',
   BACKUP_AGENT_REQUIRED: 'autoNeedBackup',
+  CODEX_CLI_MISSING: 'errCodexMissing',
+  CODEX_DESKTOP_BUSY: 'errCodexDesktopBusy',
+  CODEX_THREAD_LOCKED: 'errCodexLocked',
+  CODEX_CHAT_BUSY: 'errCodexBusy',
+  CODEX_SESSION_INVALID: 'errCodexGone',
 };
 
 function friendlyError(err) {

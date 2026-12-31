@@ -34,7 +34,7 @@ function renderChrome() {
 
 /* ---------- Conversations ---------- */
 const isRoomRow = (it) => it.source === 'room';
-const isLiveRow = (it) => it.source === 'orca' || it.source === 'room';
+const isLiveRow = (it) => it.source === 'orca' || it.source === 'room' || (!!it.directCodex && (it.state === 'working' || it.state === 'waiting_reset'));
 const rowAgents = (it) => (it.agentsUsed && it.agentsUsed.length ? it.agentsUsed : [it.agent]);
 
 function visibleRows() {

@@ -1037,6 +1037,11 @@ fn dispatch_command(cmd: &str, args: &Value) -> Result<Value, (u16, String)> {
             let agent = arg_str(args, "agent");
             let model = arg_str(args, "model");
             let effort = arg_str(args, "effort");
+            if crate::codex_direct::is_codex_chat_id(id) {
+                auto_continue::notify_user_took_over(id);
+                return crate::codex_direct::send_direct_message(id, text, model, effort)
+                    .map_err(map_err);
+            }
             if let Ok(sid) = sessions::parse_orca_session_id(id) {
                 auto_continue::notify_user_took_over(&sid);
             }
@@ -1190,6 +1195,9 @@ fn dispatch_command(cmd: &str, args: &Value) -> Result<Value, (u16, String)> {
             let id = req_str(args, "id")?;
             if id.starts_with("room:") {
                 rooms::cancel_room(id).map_err(map_err)
+            } else if crate::codex_direct::is_codex_chat_id(id) {
+                auto_continue::notify_user_took_over(id);
+                crate::codex_direct::cancel_direct_chat(id).map_err(map_err)
             } else {
                 let sid = sessions::parse_orca_session_id(id).map_err(map_err)?;
                 auto_continue::notify_user_took_over(&sid);

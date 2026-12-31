@@ -1,4 +1,5 @@
 mod auto_continue;
+mod codex_direct;
 mod guard;
 mod hex_dictation;
 mod limits;
@@ -116,6 +117,15 @@ async fn send_message(
     effort: Option<String>,
 ) -> Result<Value, String> {
     tokio::task::spawn_blocking(move || {
+        if codex_direct::is_codex_chat_id(&id) {
+            auto_continue::notify_user_took_over(&id);
+            return codex_direct::send_direct_message(
+                &id,
+                &text,
+                model.as_deref(),
+                effort.as_deref(),
+            );
+        }
         if let Ok(sid) = sessions::parse_orca_session_id(&id) {
             auto_continue::notify_user_took_over(&sid);
         }
@@ -291,6 +301,9 @@ async fn cancel_chat(id: String) -> Result<Value, String> {
     tokio::task::spawn_blocking(move || {
         if id.starts_with("room:") {
             rooms::cancel_room(&id)
+        } else if codex_direct::is_codex_chat_id(&id) {
+            auto_continue::notify_user_took_over(&id);
+            codex_direct::cancel_direct_chat(&id)
         } else {
             let sid = sessions::parse_orca_session_id(&id)?;
             auto_continue::notify_user_took_over(&sid);
@@ -1060,9 +1073,10 @@ static REOPEN: AtomicBool = AtomicBool::new(false);
 /// `(chats and rooms working now, those waiting for a limit to come back)`.
 fn unfinished_work() -> (usize, usize) {
     // Nothing can be going on in an Orca that is still coming up or does not answer
+    let direct_working = codex_direct::working_count();
     let up = !orca_control::is_starting() && orca_rpc::runtime_rpc("status.get", json!({}), 1_500).is_ok();
     if !up {
-        return (0, auto_continue::waiting_count());
+        return (direct_working, auto_continue::waiting_count());
     }
     let sessions = sessions::get_all_sessions(false);
     let rows = sessions["items"].as_array().map(Vec::as_slice).unwrap_or(&[]);
@@ -1071,7 +1085,11 @@ fn unfinished_work() -> (usize, usize) {
             .filter(|r| r["live"] == json!(true) && r["state"].as_str().map_or(false, |s| states.contains(&s)))
             .count()
     };
-    (count(&["working", "waiting"]), count(&["waiting_reset"]) + auto_continue::waiting_count())
+    let rooms_waiting = rows
+        .iter()
+        .filter(|r| r["source"] == json!("room") && r["state"] == json!("waiting_reset"))
+        .count();
+    (count(&["working", "waiting"]).max(direct_working), rooms_waiting + auto_continue::waiting_count())
 }
 
 /// Closes the app, after asking on the page when that would cut something off.
@@ -1196,6 +1214,7 @@ pub fn run() {
                 let _ = win.set_theme(Some(theme));
             }
             notifications::init_on_startup();
+            codex_direct::set_app_handle(app.handle().clone());
             mobile_bridge::start_with_app(app.handle().clone());
             orca_control::start_with_app(app.handle().clone());
             spawn_chat_watcher(app.handle().clone());

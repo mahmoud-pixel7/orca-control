@@ -2418,18 +2418,11 @@ fn load_codex_archives() -> Vec<Value> {
                 }
             }
         }
-        for line in read_tail_lines(&path, 500_000) {
-            if let Ok(obj) = serde_json::from_str::<Value>(line.trim()) {
-                if let Some(ts) = obj
-                    .get("timestamp")
-                    .and_then(|v| v.as_str())
-                    .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-                    .map(|d| d.timestamp_millis())
-                {
-                    last_seen = last_seen.max(ts);
-                }
-            }
+        let info = crate::codex_direct::inspect_rollout_path(&path);
+        if !info.cwd.is_empty() {
+            cwd = info.cwd.clone();
         }
+        last_seen = last_seen.max(info.last_updated_ms);
         if title.is_empty() {
             title = path
                 .file_stem()
@@ -2440,19 +2433,29 @@ fn load_codex_archives() -> Vec<Value> {
             .strip_prefix(&base)
             .map(|r| r.to_string_lossy().replace('\\', "/"))
             .unwrap_or_else(|_| path.file_name().unwrap_or_default().to_string_lossy().to_string());
+        let id = format!("codex:{rel}");
+        let (state, working, resume_at, limit_resets_at) =
+            crate::codex_direct::effective_status(&id, &info);
         items.push(json!({
-            "id": format!("codex:{rel}"),
+            "id": id,
+            "sessionId": id,
             "source": "codex",
+            "directCodex": true,
             "agent": "codex",
             "agentName": "Codex",
             "monogram": "CX",
-            "live": false,
-            "readOnly": true,
+            "live": true,
+            "readOnly": false,
             "title": title,
             "updatedAt": last_seen,
             "workspace": paths::path_label(&cwd),
             "workspacePath": cwd,
-            "state": "archive",
+            "model": info.model,
+            "effort": info.effort,
+            "working": working,
+            "state": state,
+            "resumeAt": resume_at,
+            "limitResetsAt": limit_resets_at,
         }));
     }
     items
@@ -2649,6 +2652,10 @@ fn load_antigravity_archives() -> Vec<Value> {
     items
 }
 
+pub fn invalidate_archives_cache() {
+    orca_rpc::cache_invalidate("archives:all");
+}
+
 pub fn get_archives(force: bool) -> Value {
     cache_get_or_load("archives:all", Duration::from_secs(30), force, || {
         let mut items = Vec::new();
@@ -2733,6 +2740,37 @@ pub fn get_all_sessions(force: bool) -> Value {
                     .iter()
                     .any(|(lt, from, to)| lt == &title && upd > from - 300_000 && upd < to + 300_000));
         if !is_dup {
+            let mut item = item;
+            if item.get("directCodex").and_then(|v| v.as_bool()) == Some(true) {
+                if let Some(cid) = item.get("id").and_then(|v| v.as_str()).map(str::to_string) {
+                    if let Some(obj) = item.as_object_mut() {
+                        if let Some(run) = crate::codex_direct::get_run_snapshot(&cid) {
+                            if run.state == "working" {
+                                obj.insert("state".into(), json!("working"));
+                                obj.insert("working".into(), json!(true));
+                                obj.insert("updatedAt".into(), json!(run.started_at));
+                            } else if run.state == "limit" {
+                                obj.insert("state".into(), json!("limit"));
+                                obj.insert("working".into(), json!(false));
+                                if let Some(rt) = run.limit_resets_at {
+                                    obj.insert("limitResetsAt".into(), json!(rt));
+                                }
+                            } else if run.state == "error" {
+                                obj.insert("state".into(), json!("error"));
+                                obj.insert("working".into(), json!(false));
+                            }
+                        }
+                        if obj.get("state").and_then(|v| v.as_str()) != Some("working") {
+                            if let Some(rule) = crate::auto_continue::get_rule(&cid) {
+                                if rule.enabled && rule.status == "waiting_reset" {
+                                    obj.insert("state".into(), json!("waiting_reset"));
+                                    obj.insert("resumeAt".into(), json!(rule.resume_at));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             deduped_arch.push(item);
         }
     }
@@ -2958,9 +2996,11 @@ pub fn build_archive_detail(raw_id: &str) -> Result<Value, String> {
             })
         });
 
-    let (items, truncated) = match source {
+    let mut codex_info: Option<crate::codex_direct::CodexTailInfo> = None;
+    let (mut items, truncated) = match source {
         "codex" => {
             let p = resolve_under(&paths::codex_sessions_dir(), rest, ".jsonl")?;
+            codex_info = Some(crate::codex_direct::inspect_rollout_path(&p));
             build_codex_transcript(&p)
         }
         "claude" => {
@@ -2971,6 +3011,29 @@ pub fn build_archive_detail(raw_id: &str) -> Result<Value, String> {
         "antigravity" => (Vec::new(), false),
         _ => return Err("Unknown archive source".to_string()),
     };
+
+    if source == "codex" {
+        if let Some(run) = crate::codex_direct::get_run_snapshot(raw_id) {
+            if run.state == "working" {
+                let already_shown = items
+                    .iter()
+                    .rev()
+                    .take(4)
+                    .any(|it| {
+                        it.get("role").and_then(|v| v.as_str()) == Some("user")
+                            && it.get("text").and_then(|v| v.as_str()).map(str::trim)
+                                == Some(run.prompt.trim())
+                    });
+                if !already_shown {
+                    items.push(json!({
+                        "type": "message",
+                        "role": "user",
+                        "text": run.prompt,
+                    }));
+                }
+            }
+        }
+    }
 
     // Build a real handoff summary so "Continue in New Session" carries real context!
     let mut handoff_lines = Vec::new();
@@ -3010,8 +3073,30 @@ pub fn build_archive_detail(raw_id: &str) -> Result<Value, String> {
 
     let mut out = meta;
     if let Some(obj) = out.as_object_mut() {
-        obj.insert("live".into(), json!(false));
-        obj.insert("readOnly".into(), json!(true));
+        if let Some(info) = codex_info {
+            let (state, working, resume_at, limit_resets_at) =
+                crate::codex_direct::effective_status(raw_id, &info);
+            obj.insert("sessionId".into(), json!(raw_id));
+            obj.insert("directCodex".into(), json!(true));
+            obj.insert("live".into(), json!(true));
+            obj.insert("readOnly".into(), json!(false));
+            obj.insert("working".into(), json!(working));
+            obj.insert("state".into(), json!(state));
+            obj.insert("model".into(), json!(info.model));
+            obj.insert("effort".into(), json!(info.effort));
+            obj.insert("resumeAt".into(), json!(resume_at));
+            obj.insert("limitResetsAt".into(), json!(limit_resets_at));
+            obj.insert("queuedMessages".into(), json!([]));
+            obj.insert("pendingPrompts".into(), json!([]));
+            obj.insert("autoContinue".into(), json!(crate::auto_continue::get_rule(raw_id)));
+            if !info.cwd.is_empty() {
+                obj.insert("workspace".into(), json!(paths::path_label(&info.cwd)));
+                obj.insert("workspacePath".into(), json!(info.cwd));
+            }
+        } else {
+            obj.insert("live".into(), json!(false));
+            obj.insert("readOnly".into(), json!(true));
+        }
         obj.insert("truncated".into(), json!(truncated));
         obj.insert("items".into(), json!(items));
         obj.insert("handoffPrompt".into(), json!(handoff_prompt));

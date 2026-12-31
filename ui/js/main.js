@@ -223,6 +223,7 @@ const ACTIONS = {
     if (last) putInBox(S.currentId, last.text);
   },
   'continue-archive': () => {
+    closePopover();
     const d = S.detail;
     if (d.workspacePath) S.workspace = d.workspacePath;
     const a = installedAgents().find((x) => x.available && agentKey(x.id) === agentKey(d.agent));
@@ -452,7 +453,12 @@ function listen() {
   });
   on('auto-continue-updated', () => {
     refreshState(false);
+    refreshSessions(false);
     refreshDetail();
+  });
+  on('codex-direct-updated', ({ id }) => {
+    refreshSessions(false);
+    if (!id || id === S.currentId) refreshDetail();
   });
   on('orca-changed', async ({ ok, error }) => {
     await refreshState(true);

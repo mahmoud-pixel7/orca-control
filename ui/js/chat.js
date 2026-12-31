@@ -111,6 +111,7 @@ function renderHead() {
   if ($('#chatHead input')) return; // being renamed
   const sub = [];
   if (!d.isRoom) sub.push(`<span>${esc(d.agentName || agentName(d.agent))}</span>`);
+  if (d.directCodex) sub.push(`<span>${esc(t('directCodexTag'))}</span>`);
   if (d.workspace && d.workspace !== '~') sub.push(`<span dir="ltr" title="${esc(d.workspacePath || d.workspace)}">${esc(d.workspace)}</span>`);
   if (d.contextUsage) sub.push(`<span>${esc(t('memoryFull', Math.round(d.contextUsage.percentage)))}</span>`);
   const rule = autoRule();
@@ -119,7 +120,7 @@ function renderHead() {
   let actions = '';
   if (d.live && !d.isRoom) actions += btn('auto', rule ? '<i class="dot ok"></i>' : IC.repeat, t('autoTitle'));
   if (d.live && d.isRoom) actions += btn('room', IC.gear, t('roomSettings'));
-  if (d.live) actions += btn('add-agent', IC.plus, t('addAgent'));
+  if (d.live && !d.directCodex) actions += btn('add-agent', IC.plus, t('addAgent'));
   if (d.live) actions += `<button class="icon-btn" data-pop="chat-menu" data-focus="chat-menu" title="${esc(t('more'))}" aria-label="${esc(t('more'))}" type="button">${IC.more}</button>`;
   paint(
     $('#chatHead'),
@@ -670,7 +671,8 @@ function statusHtml() {
     return `<p>${esc(t('willSwitch', agentName(S.sel.agent)))}</p>${act('cancel-handoff', t('cancel'), 'quiet')}`;
   }
   if (d.state === 'limit') {
-    return `<span class="dot bad"></span><p>${esc(t('limitNow', agentName(d.agent), fmtReset(d.limitResetsAt)))}</p><button class="btn sm primary" data-pop="auto" data-focus="auto-now" type="button">${esc(t('continueAfter'))}</button>`;
+    const msg = d.directCodex ? t('limitNowDirect', agentName(d.agent), fmtReset(d.limitResetsAt)) : t('limitNow', agentName(d.agent), fmtReset(d.limitResetsAt));
+    return `<span class="dot bad"></span><p>${esc(msg)}</p><button class="btn sm primary" data-pop="auto" data-focus="auto-now" type="button">${esc(t('continueAfter'))}</button>`;
   }
   if (d.state === 'error') return `<span class="dot bad"></span><p>${esc(t('turnBroke'))}</p>${act('reuse-last', t('reuseLast'))}`;
   return '';
@@ -724,6 +726,14 @@ function renderTools() {
     return;
   }
   if (!S.sel.touched) S.sel = { agent: d.agent, model: d.model || '', effort: d.effort || '', touched: false };
+  if (d.directCodex) {
+    paint($('#tools'), `<span class="hint">${esc(d.agentName || 'Codex')} · ${esc(t('directCodexTag'))}</span>${modelPickers(S.sel, 'chat')}`);
+    const before = S.models.codex;
+    ensureModels('codex').then((now) => {
+      if (now !== before) renderTools();
+    });
+    return;
+  }
   const agents = shownAgents(S.sel.agent).map(
     (a) => `<option value="${esc(a.id)}"${a.id === S.sel.agent ? ' selected' : ''}${a.available ? '' : ' disabled'}>${esc(a.name)}</option>`
   );
@@ -740,8 +750,9 @@ function syncSend() {
   if (!field) return;
   const mic = micHere();
   const empty = !field.value.trim() && !mic;
+  const direct = S.mode === 'chat' && !!(S.detail && S.detail.directCodex);
   const working = S.mode === 'chat' && isWorking();
-  const off = empty || S.starting || (S.state && !orcaUp());
+  const off = empty || S.starting || (direct && working) || (!direct && S.state && !orcaUp());
   const stop = working && !S.stopping.has(S.currentId) ? act('stop', t('stop'), 'danger') : '';
   const label = t(mic ? 'sendVoice' : S.mode === 'new' ? 'start' : working ? 'sendWhileWorking' : 'send');
   const spin = S.starting || (mic && S.hex.sendAfter);
@@ -767,7 +778,8 @@ async function sendMessage() {
   const field = $('#field');
   const text = field ? field.value.trim() : '';
   if (!d || !d.live || !text) return;
-  if (!orcaUp()) return toast(t('errOrcaDown'), true);
+  if (d.directCodex && isWorking()) return;
+  if (!d.directCodex && !orcaUp()) return toast(t('errOrcaDown'), true);
   field.value = '';
   field.dispatchEvent(new Event('input'));
   clearTimeout(saveDraft.timer);
@@ -776,11 +788,13 @@ async function sendMessage() {
   const other = !d.working && busyInFolder(d.workspacePath, id);
   if (other) toast(t('folderBusyBody', other.title || ''), true);
   const sel = S.sel;
+  const sendModel = d.directCodex ? (sel.touched ? sel.model || null : null) : sel.model || null;
+  const sendEffort = d.directCodex ? (sel.touched ? sel.effort || null : null) : sel.effort || null;
   renderChat(true);
   try {
     const res = d.isRoom
       ? await invoke('send_room_message', { roomId: id, text, targetAgents: null })
-      : await invoke('send_message', { id, text, agent: sel.agent || d.agent, model: sel.model || null, effort: sel.effort || null });
+      : await invoke('send_message', { id, text, agent: sel.agent || d.agent, model: sendModel, effort: sendEffort });
     entry.sending = false;
     entry.at = Date.now();
     showWarnings(res || {});
@@ -828,7 +842,7 @@ async function roomCommand(cmd, button) {
 
 function renameChat() {
   const title = $('#chatTitle');
-  if (!title || !S.detail.live || $('input', title)) return;
+  if (!title || !S.detail.live || S.detail.directCodex || $('input', title)) return;
   const id = S.currentId;
   const old = S.detail.title || '';
   title.innerHTML = '<input dir="auto">';

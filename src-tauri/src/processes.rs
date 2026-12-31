@@ -247,6 +247,59 @@ pub fn hidden_browser() -> Vec<u32> {
         .collect()
 }
 
+fn is_codex_desktop_proc(path_lower: &str, cmd_lower: Option<&str>) -> bool {
+    if !path_lower.contains(r"\openai.codex_") {
+        return false;
+    }
+    if path_lower.ends_with(r"\app\chatgpt.exe") {
+        return true;
+    }
+    if path_lower.ends_with(r"\app\resources\codex.exe") {
+        if let Some(cmd) = cmd_lower {
+            return (cmd.contains("app-server") || cmd.contains("exec-server"))
+                && !cmd.contains("exec resume");
+        }
+    }
+    false
+}
+
+/// Processes belonging to the Codex Desktop app (and its bundled app-server/exec-server).
+/// Never matches standalone `codex.exe exec resume` invocations started by Orca Control.
+pub fn codex_desktop_processes() -> Vec<Proc> {
+    snapshot()
+        .into_iter()
+        .filter(|p| {
+            if !p.path.contains(r"\openai.codex_") {
+                return false;
+            }
+            if p.path.ends_with(r"\app\chatgpt.exe") {
+                return true;
+            }
+            if p.path.ends_with(r"\app\resources\codex.exe") {
+                let cmd = command_line(p.pid).map(|c| c.to_ascii_lowercase());
+                return is_codex_desktop_proc(&p.path, cmd.as_deref());
+            }
+            false
+        })
+        .collect()
+}
+
+/// Closes the Codex Desktop app so its exclusive thread writer locks are released.
+/// Returns the number of root processes closed.
+pub fn stop_codex_desktop(wait: Duration) -> usize {
+    let procs = codex_desktop_processes();
+    if procs.is_empty() {
+        return 0;
+    }
+    let pids: Vec<u32> = procs.iter().map(|p| p.pid).collect();
+    kill_trees(&pids);
+    let per_wait = Duration::from_millis((wait.as_millis() as u64 / pids.len().max(1) as u64).clamp(100, 1_500));
+    for pid in &pids {
+        let _ = wait_exit(*pid, per_wait);
+    }
+    pids.len()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

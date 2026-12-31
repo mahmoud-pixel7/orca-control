@@ -65,8 +65,16 @@ pub fn orca_session_db() -> PathBuf {
         .join("agent-session-domain.db")
 }
 
+pub fn codex_home_dir() -> PathBuf {
+    home_dir().join(".codex")
+}
+
 pub fn codex_sessions_dir() -> PathBuf {
-    home_dir().join(".codex").join("sessions")
+    codex_home_dir().join("sessions")
+}
+
+pub fn codex_locks_dir() -> PathBuf {
+    codex_home_dir().join("thread-writer-locks")
 }
 
 pub fn claude_projects_dir() -> PathBuf {
@@ -211,6 +219,92 @@ pub fn detect_antigravity_cli() -> Option<PathBuf> {
         return Some(default_agy);
     }
     find_on_path("agy.exe")
+}
+
+/// Extracts `CODEX_CLI_PATH` recorded by Codex Desktop inside `~/.codex/config.toml`.
+pub fn codex_cli_from_config(config_text: &str) -> Option<PathBuf> {
+    for line in config_text.lines() {
+        let trimmed = line.trim();
+        let Some(rest) = trimmed.strip_prefix("CODEX_CLI_PATH") else {
+            continue;
+        };
+        let Some((_, rhs)) = rest.split_once('=') else {
+            continue;
+        };
+        let val = rhs.trim();
+        let unquoted = if val.starts_with('\'') && val.ends_with('\'') && val.len() >= 2 {
+            val[1..val.len() - 1].to_string()
+        } else if val.starts_with('"') && val.ends_with('"') && val.len() >= 2 {
+            val[1..val.len() - 1].replace("\\\\", "\\")
+        } else {
+            val.to_string()
+        };
+        if !unquoted.is_empty() {
+            return Some(PathBuf::from(unquoted));
+        }
+    }
+    None
+}
+
+/// Auto-discovers the active Codex CLI executable, preferring Codex Desktop's bundled binary
+/// so resumed Desktop threads use the exact same version and storage format.
+pub fn detect_codex_cli() -> Option<PathBuf> {
+    let cfg_path = codex_home_dir().join("config.toml");
+    if let Ok(cfg) = std::fs::read_to_string(&cfg_path) {
+        if let Some(exe) = codex_cli_from_config(&cfg) {
+            if exe.is_file() {
+                return Some(exe);
+            }
+        }
+    }
+
+    // Fallback: query the installed OpenAI.Codex WindowsApp package location dynamically
+    if !cfg!(test) {
+        use std::os::windows::process::CommandExt;
+        use std::process::{Command, Stdio};
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        if let Ok(out) = Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-Command",
+                "(Get-AppxPackage -Name 'OpenAI.Codex' -ErrorAction SilentlyContinue | Sort-Object Version -Descending | Select-Object -First 1).InstallLocation",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+        {
+            let loc = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !loc.is_empty() {
+                let candidate = PathBuf::from(loc)
+                    .join("app")
+                    .join("resources")
+                    .join("codex.exe");
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
+        }
+    }
+
+    let npm_vendor = roaming_app_data()
+        .join("npm")
+        .join("node_modules")
+        .join("@openai")
+        .join("codex")
+        .join("node_modules")
+        .join("@openai")
+        .join("codex-win32-x64")
+        .join("vendor")
+        .join("x86_64-pc-windows-msvc")
+        .join("bin")
+        .join("codex.exe");
+    if npm_vendor.is_file() {
+        return Some(npm_vendor);
+    }
+
+    find_on_path("codex.exe")
 }
 
 /// Returns a clean display label for a workspace path (`~` for home, basename otherwise).

@@ -134,6 +134,47 @@ pub fn all_rules_value() -> Value {
 }
 
 pub fn save_rule(input: AutoContinueInput) -> Result<AutoContinueRule, String> {
+    if crate::codex_direct::is_codex_chat_id(&input.id) {
+        let info = crate::codex_direct::inspect_chat(&input.id)?;
+        let sid = input.id.trim().to_string();
+        let max_rounds = input.max_rounds.unwrap_or(3).clamp(1, 10);
+        let keep_awake = input.keep_awake.unwrap_or(true);
+        let prompt = input.prompt.unwrap_or_default().trim().to_string();
+        let rule = AutoContinueRule {
+            session_id: sid.clone(),
+            enabled: input.enabled,
+            mode: "wait".to_string(),
+            primary_agent: "codex".to_string(),
+            primary_model: info.model,
+            primary_effort: info.effort,
+            backup_agent: None,
+            backup_model: None,
+            backup_effort: None,
+            prompt,
+            keep_awake,
+            max_rounds,
+            rounds_used: 0,
+            status: if input.enabled {
+                "armed".to_string()
+            } else {
+                "stopped".to_string()
+            },
+            resume_at: None,
+            resume_agent: None,
+            resume_model: None,
+            resume_effort: None,
+            last_handled_sig: None,
+            last_event: None,
+            updated_at: now_ms(),
+        };
+        {
+            let mut guard = store().write();
+            guard.insert(sid, rule.clone());
+            persist_map(&guard);
+        }
+        return Ok(rule);
+    }
+
     let sid = sessions::parse_orca_session_id(&input.id)?;
     let mode = match input.mode.trim().to_ascii_lowercase().as_str() {
         "wait" => "wait".to_string(),
@@ -563,6 +604,31 @@ pub fn spawn_watcher(app: AppHandle) {
             if active_rules.is_empty() {
                 continue;
             }
+
+            let (codex_rules, orca_rules): (Vec<AutoContinueRule>, Vec<AutoContinueRule>) =
+                active_rules
+                    .into_iter()
+                    .partition(|r| crate::codex_direct::is_codex_chat_id(&r.session_id));
+
+            let user_prefs = prefs::get_prefs();
+
+            if !codex_rules.is_empty() {
+                let accounts = get_accounts(false);
+                let installed = get_installed_agents(false);
+                let installed_rows = installed
+                    .get("agents")
+                    .and_then(|v| v.as_array())
+                    .cloned()
+                    .unwrap_or_default();
+                let limits = build_dynamic_limits(&accounts, &installed_rows, true, &user_prefs);
+                for rule in codex_rules {
+                    process_codex_direct_rule(&app, rule, &installed_rows, &user_prefs, &limits);
+                }
+            }
+
+            if orca_rules.is_empty() {
+                continue;
+            }
             if !paths::orca_runtime_json().is_file() {
                 continue;
             }
@@ -578,12 +644,11 @@ pub fn spawn_watcher(app: AppHandle) {
                 .and_then(|v| v.as_array())
                 .cloned()
                 .unwrap_or_default();
-            let user_prefs = prefs::get_prefs();
             let limits = build_dynamic_limits(&accounts, &installed_rows, true, &user_prefs);
             let (live_rows, _) = sessions::load_live_agents();
             let (records, _) = sessions::load_orca_session_records();
 
-            for mut rule in active_rules {
+            for mut rule in orca_rules {
                 let sid = rule.session_id.clone();
                 let seen = rule.updated_at;
 
@@ -916,6 +981,182 @@ pub fn spawn_watcher(app: AppHandle) {
     });
 }
 
+/// Handles auto-continue for a native Codex Desktop conversation (`codex:...`) directly via
+/// `codex_direct`, without requiring the Orca background engine to be running.
+fn process_codex_direct_rule(
+    app: &AppHandle,
+    mut rule: AutoContinueRule,
+    installed_rows: &[Value],
+    user_prefs: &prefs::UserPrefs,
+    limits: &Value,
+) {
+    let sid = rule.session_id.clone();
+    let seen = rule.updated_at;
+
+    let Ok(info) = crate::codex_direct::inspect_chat(&sid) else {
+        return;
+    };
+    let run = crate::codex_direct::get_run_snapshot(&sid);
+    let (_, working, _, _) = crate::codex_direct::effective_status(&sid, &info);
+    if working {
+        return;
+    }
+
+    let run_is_limit = run.as_ref().map_or(false, |r| {
+        r.state == "limit" && r.finished_at.unwrap_or(0) >= info.last_updated_ms.saturating_sub(2_000)
+    });
+    let current_sig = if run_is_limit {
+        format!("{}:run{}", info.turn_sig, run.as_ref().map(|r| r.run_seq).unwrap_or(0))
+    } else {
+        info.turn_sig.clone()
+    };
+
+    // --- Phase 1: Waiting for Codex limit reset ---
+    if rule.status == "waiting_reset" {
+        let Some(target_at) = rule.resume_at else {
+            rule.status = "armed".to_string();
+            save_if_current(&rule, seen);
+            return;
+        };
+        if now_ms() < target_at {
+            return;
+        }
+
+        // If the user already continued the conversation manually (rollout moved past the limit stop), disarm cleanly.
+        if let Some(ref prev_sig) = rule.last_handled_sig {
+            if prev_sig != &current_sig && !info.is_limit_stop && !run_is_limit {
+                rule.status = "armed".to_string();
+                rule.resume_at = None;
+                rule.resume_agent = None;
+                rule.resume_model = None;
+                rule.resume_effort = None;
+                rule.last_handled_sig = Some(current_sig);
+                rule.updated_at = now_ms();
+                save_if_current(&rule, seen);
+                let _ = app.emit("auto-continue-updated", &rule);
+                return;
+            }
+        }
+
+        let fresh_accounts = get_accounts(true);
+        let fresh_limits = build_dynamic_limits(&fresh_accounts, installed_rows, true, user_prefs);
+        let tel = inspect_provider_telemetry("codex", rule.primary_model.as_deref(), &fresh_limits);
+        if tel.available && tel.exhausted {
+            let next_at = tel
+                .resets_at
+                .map(|t| t + SAFETY_BUFFER_MS)
+                .unwrap_or_else(|| now_ms() + STILL_EXHAUSTED_RETRY_MS);
+            rule.resume_at = Some(next_at);
+            rule.updated_at = now_ms();
+            save_if_current(&rule, seen);
+            let _ = app.emit("auto-continue-updated", &rule);
+            return;
+        }
+
+        let msg = continuation_text(&rule, None);
+        if !is_current(&rule, seen) {
+            return;
+        }
+
+        match crate::codex_direct::send_direct_message(&sid, &msg, None, None) {
+            Ok(_) => {
+                rule.rounds_used += 1;
+                rule.resume_at = None;
+                rule.resume_agent = None;
+                rule.resume_model = None;
+                rule.resume_effort = None;
+                rule.last_handled_sig = Some(current_sig);
+                rule.last_event = Some("resumed:codex".to_string());
+                rule.updated_at = now_ms();
+                if rule.rounds_used >= rule.max_rounds {
+                    rule.status = "completed".to_string();
+                    rule.enabled = false;
+                } else {
+                    rule.status = "armed".to_string();
+                }
+                save_if_current(&rule, seen);
+                emit_and_notify(
+                    app,
+                    &rule,
+                    "تم استئناف المحادثة مع Codex",
+                    "Resumed conversation with Codex",
+                    "رجع الحد المتاح ومحادثة Codex الأصلية كملت تلقائيًا.",
+                    "Limit reset confirmed and the Codex conversation resumed automatically.",
+                );
+            }
+            Err(_) => {
+                // Codex Desktop busy on another turn, lock still releasing, or transient issue -> retry in 3 min
+                rule.resume_at = Some(now_ms() + STILL_EXHAUSTED_RETRY_MS);
+                rule.updated_at = now_ms();
+                save_if_current(&rule, seen);
+            }
+        }
+        return;
+    }
+
+    // --- Phase 2: Armed — watch for a usage-limit stop on this Codex rollout ---
+    if !info.is_limit_stop && !run_is_limit {
+        return;
+    }
+    if rule.last_handled_sig.as_deref() == Some(current_sig.as_str()) {
+        return;
+    }
+    if rule.rounds_used >= rule.max_rounds {
+        rule.status = "stopped".to_string();
+        rule.enabled = false;
+        rule.last_handled_sig = Some(current_sig);
+        rule.last_event = Some("max_rounds".to_string());
+        rule.updated_at = now_ms();
+        save_if_current(&rule, seen);
+        emit_and_notify(
+            app,
+            &rule,
+            "توقف الإكمال التلقائي",
+            "Auto-continue paused",
+            "تم الوصول للحد الأقصى لعدد المحاولات التلقائية.",
+            "Maximum automatic continuation rounds reached.",
+        );
+        return;
+    }
+
+    let tel = inspect_provider_telemetry("codex", info.model.as_deref(), limits);
+    let run_resets = run.as_ref().and_then(|r| r.limit_resets_at);
+    let pick_reset = run_resets.or(info.limit_resets_at).or(tel.resets_at);
+    let now = now_ms();
+    let resume_at = match pick_reset {
+        Some(t) if t > now => t + SAFETY_BUFFER_MS,
+        Some(_) => {
+            if tel.available && tel.exhausted {
+                tel.resets_at
+                    .map(|t| t + SAFETY_BUFFER_MS)
+                    .unwrap_or(now + STILL_EXHAUSTED_RETRY_MS)
+            } else {
+                now
+            }
+        }
+        None => now + FALLBACK_RETRY_MS,
+    };
+
+    rule.status = "waiting_reset".to_string();
+    rule.resume_at = Some(resume_at);
+    rule.resume_agent = Some("codex".to_string());
+    rule.resume_model = None;
+    rule.resume_effort = None;
+    rule.last_handled_sig = Some(current_sig);
+    rule.last_event = Some("waiting_reset:codex".to_string());
+    rule.updated_at = now_ms();
+    save_if_current(&rule, seen);
+
+    emit_and_notify(
+        app,
+        &rule,
+        "في انتظار تجديد حد Codex",
+        "Waiting for Codex limit reset",
+        "هتستأنف محادثة Codex الأصلية تلقائيًا فور تجديد الحد.",
+        "The Codex conversation will resume automatically once the limit resets.",
+    );
+}
+
 /// Saves what the watcher decided, unless the user changed or removed the rule in the meantime.
 fn save_if_current(rule: &AutoContinueRule, seen: i64) {
     let mut guard = store().write();
@@ -1041,5 +1282,21 @@ mod tests {
         assert!(tel.available);
         assert!(tel.exhausted);
         assert_eq!(tel.resets_at, Some(five_h));
+    }
+
+    #[test]
+    fn direct_codex_rule_rejects_traversal_and_invalid_paths() {
+        let bad = AutoContinueInput {
+            id: "codex:../../secret.jsonl".to_string(),
+            enabled: true,
+            mode: "smart".to_string(),
+            backup_agent: Some("claude".to_string()),
+            backup_model: None,
+            backup_effort: None,
+            prompt: Some("كمّل".to_string()),
+            keep_awake: Some(true),
+            max_rounds: Some(2),
+        };
+        assert!(save_rule(bad).is_err());
     }
 }
