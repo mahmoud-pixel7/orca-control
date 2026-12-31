@@ -63,6 +63,7 @@ fn main() {
     });
     if let Some(version) = shown.filter(|_| std::env::var_os("TAURI_CONFIG").is_none()) {
         std::env::set_var("TAURI_CONFIG", format!("{{\"version\":\"{version}\"}}"));
+        std::env::set_var("CARGO_PKG_VERSION", version); // the texts beside the number, only in this build step
     }
 
     tauri_build::build()
