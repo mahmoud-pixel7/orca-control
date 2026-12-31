@@ -56,5 +56,14 @@ fn main() {
     println!("cargo:rustc-env=ORCA_CONTROL_BUILD_TS_MS={built_at_ms}");
     println!("cargo:rustc-env=ORCA_CONTROL_DIRTY={}", if dirty { "1" } else { "0" });
 
+    // The file itself carries the version that the app shows, so other programs can tell which build it is.
+    let shown = std::env::var("CARGO_PKG_VERSION").ok().and_then(|package| {
+        let (major_minor, _) = package.rsplit_once('.')?;
+        count.parse::<u64>().ok().filter(|&n| n > 0).map(|n| format!("{major_minor}.{n}"))
+    });
+    if let Some(version) = shown.filter(|_| std::env::var_os("TAURI_CONFIG").is_none()) {
+        std::env::set_var("TAURI_CONFIG", format!("{{\"version\":\"{version}\"}}"));
+    }
+
     tauri_build::build()
 }
