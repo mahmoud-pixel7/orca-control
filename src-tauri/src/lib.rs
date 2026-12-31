@@ -1380,6 +1380,9 @@ fn unfinished_work() -> (usize, usize) {
     (count(&["working", "waiting"]).max(direct_working), rooms_waiting + auto_continue::waiting_count())
 }
 
+/// What the owner's App Center starts this program with to ask the open one to close for an update.
+const CLOSE_ARGUMENT: &str = "--close";
+
 /// Closes the app, after asking on the page when that would cut something off.
 fn request_close(app: AppHandle) {
     std::thread::spawn(move || {
@@ -1441,14 +1444,19 @@ pub fn run() {
         })
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_window_state::Builder::default().build())
-        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
-            if CLOSING.load(Ordering::SeqCst) {
+        .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
+            if args.iter().any(|arg| arg == CLOSE_ARGUMENT) {
+                request_close(app.clone());
+            } else if CLOSING.load(Ordering::SeqCst) {
                 REOPEN.store(true, Ordering::SeqCst);
             } else {
                 show_main_window(app);
             }
         }))
         .setup(|app| {
+            if std::env::args().any(|arg| arg == CLOSE_ARGUMENT) {
+                std::process::exit(0); // nothing is open to close
+            }
             let show_i = MenuItem::with_id(app, "show", "Open Orca Control", true, None::<&str>)?;
             let headless_i =
                 MenuItem::with_id(app, "start_headless", "Start Orca (Low RAM)", true, None::<&str>)?;
