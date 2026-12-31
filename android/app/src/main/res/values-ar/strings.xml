@@ -280,6 +280,7 @@
     <string name="voice_backup_badge">احتياطي</string>
     <string name="section_support">الدعم والتشخيص</string>
     <string name="diagnostics_center">مركز التشخيص</string>
+    <string name="app_update">تحديث</string>
     <string name="about">حول التطبيق</string>
     <string name="language_system">لغة الموبايل</string>
     <string name="language_english">English</string>

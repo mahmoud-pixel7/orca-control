@@ -46,6 +46,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import com.mahmoud.orcacontrol.BuildConfig
 import com.mahmoud.orcacontrol.R
+import com.mahmoud.orcacontrol.UpdateCenter
 import com.mahmoud.orcacontrol.core.model.AppLanguage
 import com.mahmoud.orcacontrol.core.model.AppPreferences
 import com.mahmoud.orcacontrol.core.model.AppearanceMode
@@ -211,6 +212,15 @@ fun SettingsTabScreen(
             }
             item {
                 OrcaGroup(title = stringResource(R.string.section_support)) {
+                    val context = LocalContext.current
+                    if (UpdateCenter.isHere(context)) {
+                        OrcaNavRow(
+                            label = stringResource(R.string.app_update),
+                            icon = Icons.Rounded.Sync,
+                            onClick = { UpdateCenter.open(context) },
+                        )
+                        OrcaDivider()
+                    }
                     OrcaNavRow(
                         label = stringResource(R.string.diagnostics_center),
                         icon = Icons.Rounded.BugReport,

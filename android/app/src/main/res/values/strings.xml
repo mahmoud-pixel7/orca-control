@@ -280,6 +280,7 @@
     <string name="voice_backup_badge">Backup</string>
     <string name="section_support">Support</string>
     <string name="diagnostics_center">Diagnostics Center</string>
+    <string name="app_update">Update</string>
     <string name="about">About</string>
     <string name="language_system">Phone language</string>
     <string name="language_english">English</string>
