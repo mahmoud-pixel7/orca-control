@@ -412,7 +412,8 @@ pub fn inspect_rollout_path(path: &Path) -> CodexTailInfo {
     }
 
     // Tail: latest turn_context, lifecycle, usage-limit error, exact rate_limits reset, and live activity.
-    // For huge rollouts (>600 KB per long turn), expand to 4 MB if no lifecycle marker was found in the first pass.
+    // Long persistent turns can easily span several megabytes, so expand progressively until BOTH
+    // the latest lifecycle marker AND the latest turn_context (model/effort) have been found.
     let file_len = path.metadata().map(|m| m.len()).unwrap_or(0);
     let mut last_lifecycle = "idle".to_string();
     let mut found_lifecycle = false;
@@ -424,13 +425,18 @@ pub fn inspect_rollout_path(path: &Path) -> CodexTailInfo {
     let mut saw_tail_context = false;
     let mut current_activity: Option<Value> = None;
 
-    let windows: &[u64] = if file_len > 600_000 {
-        &[600_000, 4_000_000]
-    } else {
-        &[600_000]
-    };
+    let mut windows: Vec<u64> = vec![600_000];
+    if file_len > 600_000 {
+        windows.push(4_000_000);
+    }
+    if file_len > 4_000_000 {
+        windows.push(16_000_000);
+    }
+    if file_len > 16_000_000 {
+        windows.push(file_len);
+    }
 
-    for &win_bytes in windows {
+    for &win_bytes in &windows {
         let tail_lines = read_tail_lines(path, win_bytes);
         for line in tail_lines.iter().rev() {
             let trimmed = line.trim();
@@ -529,7 +535,7 @@ pub fn inspect_rollout_path(path: &Path) -> CodexTailInfo {
                 break;
             }
         }
-        if found_lifecycle {
+        if found_lifecycle && saw_tail_context {
             break;
         }
     }
@@ -1168,6 +1174,35 @@ CODEX_CLI_PATH = 'C:\Program Files\WindowsApps\OpenAI.Codex_26.1218.6710.0_x64__
                 .and_then(|v| v.as_str()),
             Some("cargo test --lib")
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wide_tail_inspection_finds_latest_effort_past_600kb_even_when_task_complete_is_near_end() {
+        let dir = std::env::temp_dir().join(format!("orca-codex-effort-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("rollout-2027-01-01T00-00-00-01a2ce0d-d326-7223-9fab-3e55c8b7aaed.jsonl");
+        let mut lines = vec![
+            r#"{"timestamp":"2026-12-31T21:43:19.000Z","type":"session_meta","payload":{"id":"01a2ce0d-d326-7223-9fab-3e55c8b7aaed","cwd":"C:\\Work\\Proj"}}"#.to_string(),
+            r#"{"timestamp":"2026-12-31T21:43:20.000Z","type":"turn_context","payload":{"cwd":"C:\\Work\\Proj","model":"gpt-6.3-astra","effort":"xhigh"}}"#.to_string(),
+            r#"{"timestamp":"2027-01-01T11:30:56.000Z","type":"turn_context","payload":{"cwd":"C:\\Work\\Proj","model":"gpt-6.3-astra","effort":"persistent"}}"#.to_string(),
+        ];
+        let big_pad = "y".repeat(65_000);
+        for i in 0..14 {
+            lines.push(format!(
+                r#"{{"timestamp":"2027-01-01T11:35:{i:02}.000Z","type":"response_item","payload":{{"type":"custom_tool_call_output","call_id":"c{i}","output":"{big_pad}"}}}}"#
+            ));
+        }
+        lines.push(
+            r#"{"timestamp":"2027-01-01T11:47:06.000Z","type":"event_msg","payload":{"type":"task_complete","turn_id":"t-end"}}"#.to_string()
+        );
+        std::fs::write(&file, lines.join("\n")).unwrap();
+
+        let info = inspect_rollout_path(&file);
+        assert!(info.found_lifecycle);
+        assert_eq!(info.last_lifecycle, "idle");
+        assert_eq!(info.effort.as_deref(), Some("persistent"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

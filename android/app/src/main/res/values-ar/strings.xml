@@ -248,6 +248,10 @@
     <string name="voice_engine_pc">صوت الكمبيوتر</string>
     <string name="voice_engine_pc_short">الكمبيوتر</string>
     <string name="voice_engine_pc_desc">يبعت التسجيل للكمبيوتر عشان دقة أعلى في المصري والإنجليزي</string>
+    <string name="voice_language_section">لغة الكلام بالمايك</string>
+    <string name="voice_lang_arabic">العربية (مصر)</string>
+    <string name="voice_lang_english">English</string>
+    <string name="voice_lang_system">لغة الموبايل</string>
     <string name="voice_backup_section">البديل الاحتياطي</string>
     <string name="voice_auto_fallback">تحويل تلقائي للبديل لو الأساسي وقف</string>
     <string name="voice_backup_hint_pc">لو صوت أندرويد ما اشتغلش، التطبيق يحوّل تلقائي للكمبيوتر.</string>
@@ -326,6 +330,10 @@
     <string name="err_orca_down">أوركا مقفولة على الكمبيوتر. شغّلها وجرّب تاني.</string>
     <string name="err_orca_timeout">أوركا اتأخرت في الرد. جرّب تاني كمان شوية.</string>
     <string name="err_chat_reloading">المحادثة بتتحدّث دلوقتي، جرّب تاني كمان لحظة.</string>
+    <string name="err_agent_busy">المحادثة شغالة دلوقتي. استنى الرد يخلص أو وقّفه الأول.</string>
+    <string name="err_effort_unsupported">النموذج ده مش بيدعم مستوى التفكير ده. جرّب مستوى أقل.</string>
+    <string name="err_limit_reached">حد الاستخدام للوكيل ده خلص حالياً.</string>
+    <string name="err_claude_signin">Claude محتاج تسجيل دخول على الكمبيوتر الأول.</string>
     <string name="err_action_failed">ما قدرناش ننفّذ الطلب، جرّب تاني.</string>
 
     <!-- Diagnostics Center -->

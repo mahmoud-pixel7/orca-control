@@ -18,6 +18,12 @@ enum class VoiceEngine {
     fun backup(): VoiceEngine = if (this == ANDROID) PC else ANDROID
 }
 
+enum class VoiceLanguage(val localeTag: String) {
+    ARABIC("ar-EG"),
+    ENGLISH("en-US"),
+    SYSTEM(""),
+}
+
 data class PcVoiceStatus(
     val available: Boolean = false,
     val hexRunning: Boolean = false,
@@ -43,6 +49,7 @@ data class AppPreferences(
     val diagnosticTimeRange: String = "LAST_7_DAYS",
     val voicePrimary: VoiceEngine = VoiceEngine.ANDROID,
     val voiceAutoFallback: Boolean = true,
+    val voiceLanguage: VoiceLanguage = VoiceLanguage.ARABIC,
 )
 
 data class PairingQrPayload(

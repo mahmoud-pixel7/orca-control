@@ -1049,12 +1049,14 @@ async fn handle_connection(mut stream: TcpStream, addr: SocketAddr) {
                 .unwrap_or("")
                 .to_string();
             let args = body.get("args").cloned().unwrap_or_else(|| json!({}));
+            let cmd_for_log = cmd.clone();
             let outcome = tokio::task::spawn_blocking(move || dispatch_command(&cmd, &args)).await;
             match outcome {
                 Ok(Ok(result)) => {
                     write_json(&mut stream, 200, &json!({ "ok": true, "result": result })).await;
                 }
                 Ok(Err((status, msg))) => {
+                    log_bridge_error(&cmd_for_log, status, &msg);
                     write_json(&mut stream, status, &json!({ "ok": false, "error": msg })).await;
                 }
                 Err(e) => {
@@ -1070,6 +1072,25 @@ async fn handle_connection(mut stream: TcpStream, addr: SocketAddr) {
         _ => {
             write_json(&mut stream, 404, &json!({ "ok": false, "error": "NOT_FOUND" })).await;
         }
+    }
+}
+
+fn log_bridge_error(cmd: &str, status: u16, msg: &str) {
+    use std::io::Write as _;
+    let path = paths::app_data_dir().join("bridge_errors.log");
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(meta) = std::fs::metadata(&path) {
+        if meta.len() > 256 * 1024 {
+            let _ = std::fs::write(&path, "");
+        }
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+        let ts = chrono::Local::now().format("%Y-%m-%d %H:%M:%S");
+        let clean = msg.replace(['\r', '\n'], " ");
+        let truncated: String = clean.chars().take(240).collect();
+        let _ = writeln!(f, "[{ts}] cmd={cmd} status={status} err={truncated}");
     }
 }
 
@@ -1141,11 +1162,7 @@ fn dispatch_command(cmd: &str, args: &Value) -> Result<Value, (u16, String)> {
             if full_prompt.trim().is_empty() {
                 return Err((400, "EMPTY_PROMPT".to_string()));
             }
-            let op_id = client_msg_id
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-                .unwrap_or_else(orca_rpc::new_operation_id);
+            let op_id = orca_rpc::resolve_operation_id(client_msg_id);
             let res = sessions::launch_orca_session(
                 agent,
                 workspace,
@@ -1201,11 +1218,7 @@ fn dispatch_command(cmd: &str, args: &Value) -> Result<Value, (u16, String)> {
             if full_text.trim().is_empty() {
                 return Err((400, "EMPTY_PROMPT".to_string()));
             }
-            let op_id = client_msg_id
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-                .unwrap_or_else(orca_rpc::new_operation_id);
+            let op_id = orca_rpc::resolve_operation_id(client_msg_id);
             let res = sessions::send_orca_message(
                 id,
                 &full_text,

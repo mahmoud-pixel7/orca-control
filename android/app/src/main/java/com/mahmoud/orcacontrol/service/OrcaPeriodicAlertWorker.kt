@@ -241,6 +241,12 @@ class OrcaPeriodicAlertWorker(
     context: Context,
     params: WorkerParameters,
 ) : CoroutineWorker(context, params) {
+    companion object {
+        private const val BACKOFF_PREFS = "orca_periodic_backoff"
+        private const val KEY_OFFLINE_STREAK = "offline_streak"
+        private const val KEY_NEXT_ALLOWED_MS = "next_allowed_ms"
+    }
+
     override suspend fun doWork(): Result {
         val app = applicationContext as? OrcaApplication ?: return Result.success()
         if (app.isForeground || OrcaMonitorService.isRunning) return Result.success()
@@ -250,16 +256,32 @@ class OrcaPeriodicAlertWorker(
             OrcaAlertDispatcher.cancelPeriodic(app)
             return Result.success()
         }
+        val backoff = app.getSharedPreferences(BACKOFF_PREFS, Context.MODE_PRIVATE)
+        val now = System.currentTimeMillis()
+        if (now < backoff.getLong(KEY_NEXT_ALLOWED_MS, 0L)) {
+            return Result.success()
+        }
         return try {
             val state = app.remote.getAppState(prefs.pcHosts, prefs.lastWorkingHost, prefs.pcPort, token, false)
             val sessions = app.remote.getSessions(prefs.pcHosts, prefs.lastWorkingHost, prefs.pcPort, token, false)
+            backoff.edit().putInt(KEY_OFFLINE_STREAK, 0).putLong(KEY_NEXT_ALLOWED_MS, 0L).apply()
             OrcaAlertDispatcher.processAndNotify(app, state, sessions, allowAlerts = !app.isForeground)
             Result.success()
         } catch (_: RemoteUnauthorizedException) {
             OrcaAlertDispatcher.cancelPeriodic(app)
             Result.success()
         } catch (_: Exception) {
-            // PC is likely asleep/off — succeed quietly so WorkManager waits for the next normal window
+            // PC is likely asleep/off — back off up to 60 minutes to save battery overnight.
+            val streak = (backoff.getInt(KEY_OFFLINE_STREAK, 0) + 1).coerceAtMost(4)
+            val waitMin = when (streak) {
+                1 -> 15L
+                2 -> 30L
+                else -> 60L
+            }
+            backoff.edit()
+                .putInt(KEY_OFFLINE_STREAK, streak)
+                .putLong(KEY_NEXT_ALLOWED_MS, now + waitMin * 60_000L - 60_000L)
+                .apply()
             Result.success()
         }
     }

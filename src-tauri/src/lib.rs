@@ -93,12 +93,7 @@ async fn launch_session(
         }
         let att = attachments.unwrap_or_default();
         let full_prompt = sessions::format_prompt_with_attachments(&prompt, &att, false);
-        let op_id = client_message_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .unwrap_or_else(orca_rpc::new_operation_id);
+        let op_id = orca_rpc::resolve_operation_id(client_message_id.as_deref());
         let res = sessions::launch_orca_session(
             &agent,
             workspace.as_deref(),
@@ -153,12 +148,7 @@ async fn send_message(
             auto_continue::notify_user_took_over(&sid);
         }
         let full_text = sessions::format_prompt_with_attachments(&text, &att, false);
-        let op_id = client_message_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .unwrap_or_else(orca_rpc::new_operation_id);
+        let op_id = orca_rpc::resolve_operation_id(client_message_id.as_deref());
         let res = sessions::send_orca_message(
             &id,
             &full_text,

@@ -54,6 +54,7 @@ import com.mahmoud.orcacontrol.core.model.ConnectionState
 import com.mahmoud.orcacontrol.core.model.PcVoiceStatus
 import com.mahmoud.orcacontrol.core.model.PermissionSnapshot
 import com.mahmoud.orcacontrol.core.model.VoiceEngine
+import com.mahmoud.orcacontrol.core.model.VoiceLanguage
 import com.mahmoud.orcacontrol.ui.components.OrcaAlertPanel
 import com.mahmoud.orcacontrol.ui.components.OrcaCheckRow
 import com.mahmoud.orcacontrol.ui.components.OrcaDivider
@@ -332,6 +333,7 @@ fun VoiceSettingsScreen(
     connection: ConnectionState,
     pcVoiceStatus: PcVoiceStatus,
     onSelectPrimary: (VoiceEngine) -> Unit,
+    onSelectVoiceLanguage: (VoiceLanguage) -> Unit,
     onToggleAutoFallback: (Boolean) -> Unit,
     onRequestMic: () -> Unit,
     onRefreshPcVoice: () -> Unit,
@@ -361,6 +363,27 @@ fun VoiceSettingsScreen(
                     checked = prefs.voicePrimary == VoiceEngine.PC,
                     subtitle = stringResource(R.string.voice_engine_pc_desc),
                     onClick = { onSelectPrimary(VoiceEngine.PC) },
+                )
+            }
+        }
+        item {
+            OrcaGroup(title = stringResource(R.string.voice_language_section)) {
+                OrcaCheckRow(
+                    label = stringResource(R.string.voice_lang_arabic),
+                    checked = prefs.voiceLanguage == VoiceLanguage.ARABIC,
+                    onClick = { onSelectVoiceLanguage(VoiceLanguage.ARABIC) },
+                )
+                OrcaDivider()
+                OrcaCheckRow(
+                    label = stringResource(R.string.voice_lang_english),
+                    checked = prefs.voiceLanguage == VoiceLanguage.ENGLISH,
+                    onClick = { onSelectVoiceLanguage(VoiceLanguage.ENGLISH) },
+                )
+                OrcaDivider()
+                OrcaCheckRow(
+                    label = stringResource(R.string.voice_lang_system),
+                    checked = prefs.voiceLanguage == VoiceLanguage.SYSTEM,
+                    onClick = { onSelectVoiceLanguage(VoiceLanguage.SYSTEM) },
                 )
             }
         }

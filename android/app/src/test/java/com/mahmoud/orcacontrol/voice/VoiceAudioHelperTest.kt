@@ -80,4 +80,36 @@ class VoiceAudioHelperTest {
         assertTrue(loudRms > 0.45f)
         assertTrue(VoiceAudioHelper.rmsToVisualLevel(loudRms) > VoiceAudioHelper.rmsToVisualLevel(quietRms))
     }
+
+    @Test
+    fun phantomTranscriptCleanerStripsKnownHallucinationsOnly() {
+        assertEquals("", VoiceAudioHelper.cleanPhantomTranscript("انا بحبك انت بحبني"))
+        assertEquals("", VoiceAudioHelper.cleanPhantomTranscript("أنا بحبك وأنت بتحبني"))
+        assertEquals(
+            "افتح الملف وعدّل السطر",
+            VoiceAudioHelper.cleanPhantomTranscript("افتح الملف أنا بحبك وأنت بتحبني وعدّل السطر"),
+        )
+        assertEquals(
+            "راجع التقارير كلها",
+            VoiceAudioHelper.cleanPhantomTranscript("راجع التقارير كلها انا بحبك انت بحبني"),
+        )
+    }
+
+    @Test
+    fun trimSilenceRemovesLongLeadingAndTrailingSilence() {
+        // 1s silence + 200ms loud speech + 1s silence at 16kHz 16-bit mono
+        val sampleRate = 16_000
+        val totalSamples = sampleRate * 2 + sampleRate / 5
+        val pcm = ByteArray(totalSamples * 2)
+        val speechStart = sampleRate
+        val speechEnd = sampleRate + sampleRate / 5
+        for (i in speechStart until speechEnd) {
+            val v = if (i % 2 == 0) 12_000 else -12_000
+            pcm[i * 2] = (v and 0xFF).toByte()
+            pcm[i * 2 + 1] = ((v ushr 8) and 0xFF).toByte()
+        }
+        val trimmed = VoiceAudioHelper.trimSilence(pcm)
+        assertTrue("Expected trimmed PCM (${trimmed.size}) to be much smaller than raw (${pcm.size})", trimmed.size < pcm.size / 2)
+        assertTrue("Expected trimmed PCM to retain active speech", trimmed.size >= (speechEnd - speechStart) * 2)
+    }
 }

@@ -405,6 +405,27 @@ pub fn new_operation_id() -> String {
     format!("{}-{}", now_ms(), Uuid::new_v4().simple())
 }
 
+/// Orca server strictly requires clientOperationId in `<13-digit-ms>-<32-hex>` format.
+pub fn is_valid_operation_id(raw: &str) -> bool {
+    let Some((ts, hex_part)) = raw.trim().split_once('-') else {
+        return false;
+    };
+    (10..=16).contains(&ts.len())
+        && ts.bytes().all(|b| b.is_ascii_digit())
+        && hex_part.len() == 32
+        && hex_part.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Uses a caller-supplied operation ID only when it matches Orca's required format;
+/// otherwise generates a fresh valid ID (idempotency for mobile retries is handled separately).
+pub fn resolve_operation_id(client_id: Option<&str>) -> String {
+    client_id
+        .map(str::trim)
+        .filter(|s| is_valid_operation_id(s))
+        .map(str::to_string)
+        .unwrap_or_else(new_operation_id)
+}
+
 pub fn operation_envelope(session_id: &str, fingerprint_method: &str, fields: Value) -> Value {
     operation_envelope_with_id(session_id, fingerprint_method, fields, &new_operation_id())
 }
@@ -869,5 +890,20 @@ mod tests {
             t.join().unwrap();
         }
         assert_eq!(loads.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn operation_id_validation_and_resolution_rejects_short_mobile_tags() {
+        let valid = new_operation_id();
+        assert!(is_valid_operation_id(&valid));
+        assert_eq!(resolve_operation_id(Some(&valid)), valid);
+
+        assert!(!is_valid_operation_id("m_4993bd0cc06442d5"));
+        assert!(!is_valid_operation_id(""));
+        assert!(!is_valid_operation_id("123-short"));
+
+        let resolved = resolve_operation_id(Some("m_4993bd0cc06442d5"));
+        assert!(is_valid_operation_id(&resolved));
+        assert_ne!(resolved, "m_4993bd0cc06442d5");
     }
 }

@@ -8,10 +8,10 @@ import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import androidx.annotation.StringRes
 import com.mahmoud.orcacontrol.R
-import com.mahmoud.orcacontrol.core.model.AppLanguage
 import com.mahmoud.orcacontrol.core.model.PcTranscribeResult
 import com.mahmoud.orcacontrol.core.model.PcVoiceStatus
 import com.mahmoud.orcacontrol.core.model.VoiceEngine
+import com.mahmoud.orcacontrol.core.model.VoiceLanguage
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -54,16 +54,19 @@ sealed interface VoiceUiState {
 }
 
 /**
- * Coordinates dual-engine dictation (Android SpeechRecognizer preferring Google Speech Services
- * + uncompressed 16 kHz PCM WAV capture to PC Hex transcription) with automatic mutual fallback
- * and privacy-preserving voice telemetry for Diagnostics Center.
+ * Coordinates dual-engine dictation:
+ * - Continuous tap-to-start / tap-to-stop Android SpeechRecognizer (explicit voice language
+ *   decoupled from UI language, defaulting to ar-EG, seamlessly restarting across pauses until
+ *   the user taps Stop).
+ * - Uncompressed 16 kHz PCM WAV capture to PC Hex transcription with silence rejection, silence
+ *   trimming, and phantom-phrase stripping.
  */
 class VoiceDictationController(
     private val context: Context,
     private val scope: CoroutineScope,
     private val getPrimary: () -> VoiceEngine,
     private val getAutoFallback: () -> Boolean,
-    private val getAppLanguage: () -> AppLanguage,
+    private val getVoiceLanguage: () -> VoiceLanguage,
     private val isPcConnected: () -> Boolean,
     private val getPcVoiceStatus: () -> PcVoiceStatus,
     private val transcribeOnPc: suspend (ByteArray, String, String?) -> Result<PcTranscribeResult>,
@@ -73,9 +76,12 @@ class VoiceDictationController(
 ) {
     companion object {
         private const val MAX_PC_RECORD_SEC = 180
+        private const val MAX_ANDROID_SESSION_MS = 300_000L
+        private const val MAX_ANDROID_EMPTY_CYCLES = 60
+        private const val ANDROID_RESTART_DELAY_MS = 220L
         private const val MIN_AUDIO_BYTES = 512
-        private const val COMPLETE_SILENCE_MS = 3_500L
-        private const val POSSIBLY_COMPLETE_SILENCE_MS = 2_500L
+        private const val COMPLETE_SILENCE_MS = 4_500L
+        private const val POSSIBLY_COMPLETE_SILENCE_MS = 3_500L
         private const val MINIMUM_SPEECH_MS = 2_000L
     }
 
@@ -88,14 +94,21 @@ class VoiceDictationController(
     private var tickerJob: Job? = null
     private var transcribeJob: Job? = null
     private var stopFallbackJob: Job? = null
+    private var restartJob: Job? = null
     private var keptAudioBytes: ByteArray? = null
     private var activeIsBackup: Boolean = false
     private var activeAndroidService: String = "default"
     private var usedExplicitGoogleService: Boolean = false
+    private var forceDefaultAndroidService: Boolean = false
+    private val accumulatedSegments = mutableListOf<String>()
     private var lastPartialText: String = ""
     private var startedAtMs: Long = 0L
+    private var segmentStartedAtMs: Long = 0L
     private var peakAndroidRms: Float = -10f
     private var ignoreAndroidEvents: Boolean = false
+    private var androidStopRequested: Boolean = false
+    private var consecutiveEmptyCycles: Int = 0
+    private var sessionGeneration: Int = 0
 
     fun isAndroidAvailable(): Boolean = runCatching {
         SpeechRecognizer.isRecognitionAvailable(appContext)
@@ -156,7 +169,7 @@ class VoiceDictationController(
         }
 
         when (plan.engine) {
-            VoiceEngine.ANDROID -> startAndroidListening(isBackup = plan.isBackup, forceDefaultService = false)
+            VoiceEngine.ANDROID -> startAndroidContinuousSession(isBackup = plan.isBackup)
             VoiceEngine.PC -> startPcRecording(isBackup = plan.isBackup)
         }
     }
@@ -167,7 +180,7 @@ class VoiceDictationController(
             onToast(appContext.getString(R.string.voice_failed_android))
             return
         }
-        startAndroidListening(isBackup = isBackup, forceDefaultService = false)
+        startAndroidContinuousSession(isBackup = isBackup)
     }
 
     fun retryPcTranscription() {
@@ -195,16 +208,22 @@ class VoiceDictationController(
     }
 
     fun cancel() {
+        sessionGeneration++
         tickerJob?.cancel()
         tickerJob = null
         stopFallbackJob?.cancel()
         stopFallbackJob = null
+        restartJob?.cancel()
+        restartJob = null
         transcribeJob?.cancel()
         transcribeJob = null
         releaseAndroidRecognizer()
         wavRecorder.cancel()
         keptAudioBytes = null
+        accumulatedSegments.clear()
         lastPartialText = ""
+        androidStopRequested = false
+        consecutiveEmptyCycles = 0
         _state.value = VoiceUiState.Idle
     }
 
@@ -212,17 +231,66 @@ class VoiceDictationController(
         cancel()
     }
 
-    // ---- Android SpeechRecognizer (prefers Google Speech Services) ----
+    // ---- Continuous Tap-to-Start / Tap-to-Stop Android SpeechRecognizer ----
 
-    private fun startAndroidListening(isBackup: Boolean, forceDefaultService: Boolean) {
+    private fun startAndroidContinuousSession(isBackup: Boolean) {
         cancel()
+        val gen = ++sessionGeneration
         activeIsBackup = isBackup
+        forceDefaultAndroidService = false
+        accumulatedSegments.clear()
         lastPartialText = ""
         startedAtMs = System.currentTimeMillis()
         peakAndroidRms = -10f
+        androidStopRequested = false
+        consecutiveEmptyCycles = 0
+
+        val langTag = resolveAndroidLanguageTag()
+        _state.value = VoiceUiState.ListeningAndroid(isBackup = isBackup)
+
+        onDiagnostic(
+            "voice_start",
+            mapOf(
+                "engine" to "ANDROID",
+                "isBackup" to isBackup.toString(),
+                "langTag" to langTag,
+                "continuous" to "true",
+            ),
+        )
+
+        tickerJob = scope.launch {
+            while (isActive) {
+                delay(400L)
+                val cur = _state.value
+                if (cur is VoiceUiState.ListeningAndroid) {
+                    val elapsedMs = (System.currentTimeMillis() - startedAtMs).coerceAtLeast(0L)
+                    val sec = (elapsedMs / 1000L).toInt()
+                    _state.value = cur.copy(elapsedSec = sec)
+                    if (elapsedMs >= MAX_ANDROID_SESSION_MS && !androidStopRequested) {
+                        stopAndroidListening()
+                        break
+                    }
+                } else {
+                    break
+                }
+            }
+        }
+
+        startAndroidSegment(gen)
+    }
+
+    private fun startAndroidSegment(gen: Int) {
+        if (gen != sessionGeneration || androidStopRequested) return
+        releaseAndroidRecognizer()
+        lastPartialText = ""
+        segmentStartedAtMs = System.currentTimeMillis()
         ignoreAndroidEvents = false
 
-        val preferredComp = if (forceDefaultService) null else VoiceAudioHelper.resolvePreferredSpeechComponent(appContext)
+        val preferredComp = if (forceDefaultAndroidService) {
+            null
+        } else {
+            VoiceAudioHelper.resolvePreferredSpeechComponent(appContext)
+        }
         val sr = if (preferredComp != null) {
             runCatching { SpeechRecognizer.createSpeechRecognizer(context, preferredComp) }.getOrNull()
                 ?.also {
@@ -237,12 +305,15 @@ class VoiceDictationController(
         }
 
         if (sr == null) {
-            handleAndroidStartFailure(isBackup)
+            if (accumulatedSegments.isNotEmpty()) {
+                finishAndroidSuccess(joinedAndroidText())
+            } else {
+                handleAndroidStartFailure(activeIsBackup)
+            }
             return
         }
-        speechRecognizer = sr
-        _state.value = VoiceUiState.ListeningAndroid(isBackup = isBackup)
 
+        speechRecognizer = sr
         sr.setRecognitionListener(object : RecognitionListener {
             override fun onReadyForSpeech(params: Bundle?) = Unit
             override fun onBeginningOfSpeech() = Unit
@@ -251,7 +322,7 @@ class VoiceDictationController(
             override fun onEvent(eventType: Int, params: Bundle?) = Unit
 
             override fun onRmsChanged(rmsdB: Float) {
-                if (ignoreAndroidEvents) return
+                if (ignoreAndroidEvents || gen != sessionGeneration) return
                 if (rmsdB > peakAndroidRms) peakAndroidRms = rmsdB
                 val norm = ((rmsdB + 2f) / 12f).coerceIn(0.12f, 1f)
                 val cur = _state.value
@@ -261,7 +332,7 @@ class VoiceDictationController(
             }
 
             override fun onPartialResults(partialResults: Bundle?) {
-                if (ignoreAndroidEvents) return
+                if (ignoreAndroidEvents || gen != sessionGeneration) return
                 val text = partialResults
                     ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                     ?.firstOrNull()
@@ -269,41 +340,40 @@ class VoiceDictationController(
                     .trim()
                 if (text.isNotEmpty()) {
                     lastPartialText = text
-                    val cur = _state.value
-                    if (cur is VoiceUiState.ListeningAndroid) {
-                        _state.value = cur.copy(partialText = text)
-                    }
+                    updateAndroidPreview()
                 }
             }
 
             override fun onResults(results: Bundle?) {
-                if (ignoreAndroidEvents) return
+                if (ignoreAndroidEvents || gen != sessionGeneration) return
                 val text = results
                     ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                     ?.firstOrNull()
                     .orEmpty()
                     .trim()
-                    .ifEmpty { lastPartialText }
-                finishAndroidSuccess(text)
+                    .ifEmpty { lastPartialText.trim() }
+                ignoreAndroidEvents = true
+                releaseAndroidRecognizer()
+                if (text.isNotEmpty()) {
+                    appendSegment(text)
+                    consecutiveEmptyCycles = 0
+                }
+                lastPartialText = ""
+                if (androidStopRequested) {
+                    finishAndroidSuccess(joinedAndroidText())
+                } else {
+                    updateAndroidPreview()
+                    scheduleAndroidRestart(gen)
+                }
             }
 
             override fun onError(error: Int) {
-                if (ignoreAndroidEvents) return
-                handleAndroidRuntimeError(error, isBackup)
+                if (ignoreAndroidEvents || gen != sessionGeneration) return
+                handleAndroidRuntimeError(error, gen)
             }
         })
 
         val langTag = resolveAndroidLanguageTag()
-        onDiagnostic(
-            "voice_start",
-            mapOf(
-                "engine" to "ANDROID",
-                "isBackup" to isBackup.toString(),
-                "service" to activeAndroidService,
-                "langTag" to langTag,
-            ),
-        )
-
         val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
             putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
@@ -321,51 +391,93 @@ class VoiceDictationController(
 
         val started = runCatching { sr.startListening(intent) }.isSuccess
         if (!started) {
-            if (usedExplicitGoogleService && !forceDefaultService) {
-                startAndroidListening(isBackup = isBackup, forceDefaultService = true)
+            releaseAndroidRecognizer()
+            if (usedExplicitGoogleService && !forceDefaultAndroidService) {
+                forceDefaultAndroidService = true
+                startAndroidSegment(gen)
+            } else if (accumulatedSegments.isNotEmpty()) {
+                finishAndroidSuccess(joinedAndroidText())
             } else {
-                handleAndroidStartFailure(isBackup)
+                handleAndroidStartFailure(activeIsBackup)
             }
+        }
+    }
+
+    private fun scheduleAndroidRestart(gen: Int) {
+        if (gen != sessionGeneration || androidStopRequested) return
+        val elapsedMs = System.currentTimeMillis() - startedAtMs
+        if (elapsedMs >= MAX_ANDROID_SESSION_MS || consecutiveEmptyCycles >= MAX_ANDROID_EMPTY_CYCLES) {
+            finishAndroidSuccess(joinedAndroidText())
             return
         }
-
-        tickerJob = scope.launch {
-            while (isActive) {
-                delay(400L)
-                val cur = _state.value
-                if (cur is VoiceUiState.ListeningAndroid) {
-                    val sec = ((System.currentTimeMillis() - startedAtMs) / 1000L).toInt().coerceAtLeast(0)
-                    _state.value = cur.copy(elapsedSec = sec)
-                } else {
-                    break
-                }
+        restartJob?.cancel()
+        restartJob = scope.launch {
+            delay(ANDROID_RESTART_DELAY_MS)
+            if (gen == sessionGeneration && !androidStopRequested && _state.value is VoiceUiState.ListeningAndroid) {
+                startAndroidSegment(gen)
             }
         }
     }
 
     private fun stopAndroidListening() {
-        val sr = speechRecognizer ?: run {
-            cancel()
+        androidStopRequested = true
+        restartJob?.cancel()
+        restartJob = null
+        val sr = speechRecognizer
+        if (sr == null) {
+            finishAndroidSuccess(joinedAndroidText(includePartial = true))
             return
         }
         runCatching { sr.stopListening() }
         stopFallbackJob?.cancel()
+        val gen = sessionGeneration
         stopFallbackJob = scope.launch {
-            delay(1_800L)
-            if (_state.value is VoiceUiState.ListeningAndroid) {
-                finishAndroidSuccess(lastPartialText)
+            delay(1_500L)
+            if (gen == sessionGeneration && _state.value is VoiceUiState.ListeningAndroid) {
+                finishAndroidSuccess(joinedAndroidText(includePartial = true))
             }
+        }
+    }
+
+    private fun appendSegment(segment: String) {
+        val clean = segment.trim()
+        if (clean.isNotEmpty()) {
+            accumulatedSegments.add(clean)
+        }
+    }
+
+    private fun joinedAndroidText(includePartial: Boolean = false): String {
+        val base = accumulatedSegments.joinToString(" ").trim()
+        if (!includePartial) return base
+        return VoiceRouting.mergeDictatedText(base, lastPartialText)
+    }
+
+    private fun updateAndroidPreview() {
+        val cur = _state.value
+        if (cur is VoiceUiState.ListeningAndroid) {
+            _state.value = cur.copy(partialText = joinedAndroidText(includePartial = true))
         }
     }
 
     private fun finishAndroidSuccess(text: String) {
         ignoreAndroidEvents = true
+        sessionGeneration++
         stopFallbackJob?.cancel()
+        stopFallbackJob = null
+        restartJob?.cancel()
+        restartJob = null
         tickerJob?.cancel()
+        tickerJob = null
         val durationMs = (System.currentTimeMillis() - startedAtMs).coerceAtLeast(0L)
         releaseAndroidRecognizer()
+        accumulatedSegments.clear()
+        lastPartialText = ""
+        androidStopRequested = false
+        consecutiveEmptyCycles = 0
         _state.value = VoiceUiState.Idle
-        if (text.isNotBlank()) {
+
+        val clean = text.trim()
+        if (clean.isNotBlank()) {
             onDiagnostic(
                 "voice_done",
                 mapOf(
@@ -374,10 +486,10 @@ class VoiceDictationController(
                     "isBackup" to activeIsBackup.toString(),
                     "durationMs" to durationMs.toString(),
                     "peakRmsDb" to String.format(Locale.US, "%.1f", peakAndroidRms),
-                    "charCount" to text.length.toString(),
+                    "charCount" to clean.length.toString(),
                 ),
             )
-            onTextReady(text)
+            onTextReady(clean)
         } else {
             onDiagnostic(
                 "voice_no_speech",
@@ -390,10 +502,12 @@ class VoiceDictationController(
             )
             onToast(appContext.getString(R.string.voice_no_speech))
         }
-        lastPartialText = ""
     }
 
     private fun handleAndroidStartFailure(isBackup: Boolean) {
+        sessionGeneration++
+        tickerJob?.cancel()
+        restartJob?.cancel()
         releaseAndroidRecognizer()
         _state.value = VoiceUiState.Idle
         val canPc = !isBackup && getAutoFallback() && VoiceRouting.canUsePc(isPcConnected(), getPcVoiceStatus())
@@ -414,11 +528,9 @@ class VoiceDictationController(
         }
     }
 
-    private fun handleAndroidRuntimeError(error: Int, isBackup: Boolean) {
+    private fun handleAndroidRuntimeError(error: Int, gen: Int) {
         ignoreAndroidEvents = true
-        stopFallbackJob?.cancel()
-        tickerJob?.cancel()
-        val durationMs = (System.currentTimeMillis() - startedAtMs).coerceAtLeast(0L)
+        val segDurationMs = (System.currentTimeMillis() - segmentStartedAtMs).coerceAtLeast(0L)
         val captured = lastPartialText.trim()
         val wasExplicitGoogle = usedExplicitGoogleService
         releaseAndroidRecognizer()
@@ -429,24 +541,33 @@ class VoiceDictationController(
                     error == SpeechRecognizer.ERROR_CLIENT
                 )
         ) {
-            _state.value = VoiceUiState.Idle
-            onDiagnostic(
-                "voice_done",
-                mapOf(
-                    "engine" to "ANDROID",
-                    "service" to activeAndroidService,
-                    "recoveredFromError" to error.toString(),
-                    "durationMs" to durationMs.toString(),
-                    "charCount" to captured.length.toString(),
-                ),
-            )
-            onTextReady(captured)
-            lastPartialText = ""
+            appendSegment(captured)
+            consecutiveEmptyCycles = 0
+        }
+        lastPartialText = ""
+
+        // User explicitly tapped Stop -> finalize whatever was captured.
+        if (androidStopRequested) {
+            finishAndroidSuccess(joinedAndroidText())
             return
         }
 
-        // If binding Google explicitly failed instantly (<1.5s), try system default recognizer once before giving up
-        if (wasExplicitGoogle && durationMs < 1_500L && (
+        // Pause / silence -> NEVER auto-stop; keep listening continuously until the user taps Stop.
+        if (error == SpeechRecognizer.ERROR_NO_MATCH || error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT) {
+            consecutiveEmptyCycles++
+            updateAndroidPreview()
+            scheduleAndroidRestart(gen)
+            return
+        }
+
+        // Transient recognizer busy / client interruption mid-session -> retry segment cleanly.
+        if (error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY && accumulatedSegments.isNotEmpty()) {
+            scheduleAndroidRestart(gen)
+            return
+        }
+
+        // If binding Google explicitly failed instantly (<1.5s) on first attempt, retry with system default.
+        if (wasExplicitGoogle && !forceDefaultAndroidService && segDurationMs < 1_500L && accumulatedSegments.isEmpty() && (
                 error == SpeechRecognizer.ERROR_CLIENT ||
                     error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY ||
                     error == 11 || error == 12 || error == 13
@@ -456,23 +577,27 @@ class VoiceDictationController(
                 "voice_retry_default_service",
                 mapOf("prevService" to activeAndroidService, "code" to error.toString()),
             )
-            startAndroidListening(isBackup = isBackup, forceDefaultService = true)
+            forceDefaultAndroidService = true
+            startAndroidSegment(gen)
             return
         }
 
+        // If we already captured spoken segments before a later error, deliver them rather than losing speech.
+        if (accumulatedSegments.isNotEmpty()) {
+            finishAndroidSuccess(joinedAndroidText())
+            return
+        }
+
+        val durationMs = (System.currentTimeMillis() - startedAtMs).coerceAtLeast(0L)
         val willFallback = VoiceRouting.shouldFallbackFromAndroidError(
             errorCode = error,
             autoFallback = getAutoFallback(),
-            alreadyBackup = isBackup,
+            alreadyBackup = activeIsBackup,
             pcConnected = isPcConnected(),
             pcVoiceStatus = getPcVoiceStatus(),
         )
         onDiagnostic(
-            if (error == SpeechRecognizer.ERROR_NO_MATCH || error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT) {
-                "voice_no_speech"
-            } else {
-                "voice_error"
-            },
+            "voice_error",
             mapOf(
                 "engine" to "ANDROID",
                 "service" to activeAndroidService,
@@ -484,17 +609,18 @@ class VoiceDictationController(
         )
 
         if (willFallback) {
+            tickerJob?.cancel()
+            restartJob?.cancel()
             onToast(appContext.getString(R.string.voice_switched_to_pc))
             startPcRecording(isBackup = true)
             return
         }
 
+        sessionGeneration++
+        tickerJob?.cancel()
+        restartJob?.cancel()
         _state.value = VoiceUiState.Idle
-        lastPartialText = ""
         val msg = when (error) {
-            SpeechRecognizer.ERROR_NO_MATCH,
-            SpeechRecognizer.ERROR_SPEECH_TIMEOUT,
-            -> R.string.voice_no_speech
             SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> R.string.voice_mic_permission_needed
             else -> R.string.voice_failed_android
         }
@@ -511,14 +637,21 @@ class VoiceDictationController(
         }
     }
 
-    private fun resolveAndroidLanguageTag(): String = when (getAppLanguage()) {
-        AppLanguage.ARABIC -> "ar-EG"
-        AppLanguage.ENGLISH -> "en-US"
-        AppLanguage.SYSTEM -> {
+    /** Recognizer locale comes ONLY from [VoiceLanguage], never from app display language. */
+    private fun resolveAndroidLanguageTag(): String = when (val lang = getVoiceLanguage()) {
+        VoiceLanguage.ARABIC -> lang.localeTag
+        VoiceLanguage.ENGLISH -> lang.localeTag
+        VoiceLanguage.SYSTEM -> {
             val sys = Locale.getDefault()
             if (sys.language.equals("ar", ignoreCase = true)) "ar-EG"
             else sys.toLanguageTag().ifBlank { "ar-EG" }
         }
+    }
+
+    private fun resolvePcLanguageCode(): String? = when (getVoiceLanguage()) {
+        VoiceLanguage.ARABIC -> "ar"
+        VoiceLanguage.ENGLISH -> "en"
+        VoiceLanguage.SYSTEM -> null
     }
 
     // ---- PC Recording (AudioRecord 16 kHz uncompressed WAV -> PC Hex CLI) ----
@@ -542,7 +675,7 @@ class VoiceDictationController(
             )
             if (canAndroid) {
                 onToast(appContext.getString(R.string.voice_switched_to_android))
-                startAndroidListening(isBackup = true, forceDefaultService = false)
+                startAndroidContinuousSession(isBackup = true)
             } else {
                 _state.value = VoiceUiState.Idle
                 onToast(appContext.getString(R.string.voice_failed_pc))
@@ -600,6 +733,20 @@ class VoiceDictationController(
                 onToast(appContext.getString(R.string.voice_no_speech))
                 return@launch
             }
+            if (peak < VoiceAudioHelper.MIN_SPEECH_PEAK_RMS) {
+                onDiagnostic(
+                    "voice_no_speech",
+                    mapOf(
+                        "engine" to "PC",
+                        "reason" to "too_quiet",
+                        "durationMs" to durationMs.toString(),
+                        "peakRms" to String.format(Locale.US, "%.4f", peak),
+                    ),
+                )
+                _state.value = VoiceUiState.Idle
+                onToast(appContext.getString(R.string.voice_no_speech))
+                return@launch
+            }
             keptAudioBytes = wavBytes
             submitAudioToPc(wavBytes, isBackup = isBackup, elapsedSec = elapsedSec, peakRms = peak, durationMs = durationMs)
         }
@@ -615,11 +762,12 @@ class VoiceDictationController(
         _state.value = VoiceUiState.TranscribingPc(isBackup = isBackup, elapsedSec = elapsedSec)
         transcribeJob?.cancel()
         transcribeJob = scope.launch {
-            val result = transcribeOnPc(bytes, "wav", null)
+            val result = transcribeOnPc(bytes, "wav", resolvePcLanguageCode())
             result.onSuccess { res ->
                 keptAudioBytes = null
                 _state.value = VoiceUiState.Idle
-                if (res.noSpeech || res.transcript.isBlank()) {
+                val cleaned = VoiceAudioHelper.cleanPhantomTranscript(res.transcript)
+                if (res.noSpeech || cleaned.isBlank()) {
                     onDiagnostic(
                         "voice_no_speech",
                         mapOf(
@@ -640,10 +788,10 @@ class VoiceDictationController(
                             "bytes" to bytes.size.toString(),
                             "durationMs" to durationMs.toString(),
                             "peakRms" to String.format(Locale.US, "%.4f", peakRms),
-                            "charCount" to res.transcript.length.toString(),
+                            "charCount" to cleaned.length.toString(),
                         ),
                     )
-                    onTextReady(res.transcript)
+                    onTextReady(cleaned)
                 }
             }.onFailure { err ->
                 onDiagnostic(

@@ -29,6 +29,7 @@ import com.mahmoud.orcacontrol.core.model.SessionSummary
 import com.mahmoud.orcacontrol.core.model.UploadedAttachment
 import com.mahmoud.orcacontrol.core.model.VisualDocument
 import com.mahmoud.orcacontrol.core.model.VoiceEngine
+import com.mahmoud.orcacontrol.core.model.VoiceLanguage
 import com.mahmoud.orcacontrol.core.reporting.DiagnosticCenter
 import com.mahmoud.orcacontrol.core.reporting.DiagnosticTimeRange
 import com.mahmoud.orcacontrol.data.outbox.OutboxEntry
@@ -255,6 +256,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun setDiagnosticRange(range: DiagnosticTimeRange) = viewModelScope.launch { prefsRepo.setDiagnosticTimeRange(range.name) }
     fun setVoicePrimary(engine: VoiceEngine) = viewModelScope.launch { prefsRepo.setVoicePrimary(engine) }
     fun setVoiceAutoFallback(enabled: Boolean) = viewModelScope.launch { prefsRepo.setVoiceAutoFallback(enabled) }
+    fun setVoiceLanguage(lang: VoiceLanguage) = viewModelScope.launch { prefsRepo.setVoiceLanguage(lang) }
 
     fun refreshVoiceStatus() = viewModelScope.launch {
         if (!isPaired()) {
@@ -645,12 +647,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _outbox.value = outboxStore.remove(entryId)
     }
 
+    private fun newClientOperationId(): String =
+        "${System.currentTimeMillis()}-${UUID.randomUUID().toString().replace("-", "")}"
+
     fun launchNewSession(
         agent: String, workspace: String?, prompt: String, model: String?, effort: String?,
         attachments: List<String> = emptyList(),
         onOpened: (String) -> Unit,
     ) = runAction {
-        val msgId = "m_${UUID.randomUUID().toString().replace("-", "").take(16)}"
+        val msgId = newClientOperationId()
         callPc { h, pref, port, tok -> remote.launchSession(h, pref, port, tok, agent, workspace, prompt, model, effort, attachments, msgId) }
             .onSuccess { id ->
                 refreshSessionsOnly(true)
@@ -665,7 +670,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         attachments: List<String> = emptyList(),
         onOpened: (String) -> Unit,
     ) = runAction {
-        val msgId = "m_${UUID.randomUUID().toString().replace("-", "").take(16)}"
+        val msgId = newClientOperationId()
         callPc { h, pref, port, tok -> remote.createRoom(h, pref, port, tok, participants, workspace, prompt, mode, autoExecute, attachments, msgId) }
             .onSuccess { id ->
                 refreshSessionsOnly(true)
@@ -679,7 +684,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         attachments: List<String> = emptyList(),
         onSent: () -> Unit = {},
     ) = runAction {
-        val msgId = "m_${UUID.randomUUID().toString().replace("-", "").take(16)}"
+        val msgId = newClientOperationId()
         callPc { h, pref, port, tok -> remote.sendMessage(h, pref, port, tok, id, text, agent, model, effort, attachments, msgId) }
             .onSuccess {
                 onSent()
@@ -713,7 +718,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         attachments: List<String> = emptyList(),
         onSent: () -> Unit = {},
     ) = runAction {
-        val msgId = "m_${UUID.randomUUID().toString().replace("-", "").take(16)}"
+        val msgId = newClientOperationId()
         callPc { h, pref, port, tok -> remote.sendRoomMessage(h, pref, port, tok, roomId, text, targets, attachments, msgId) }
             .onSuccess {
                 onSent()
@@ -959,6 +964,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             lower.contains("unreachable") || lower.contains("failed to connect") || lower.contains("timeout") ->
                 app.getString(R.string.status_offline)
             lower.contains("journal") && lower.contains("closed") -> app.getString(R.string.err_chat_reloading)
+            lower.contains("codex_desktop_busy") || lower.contains("codex_chat_busy") || lower.contains("codex_thread_locked") || lower.contains("room_busy") ->
+                app.getString(R.string.err_agent_busy)
+            lower.contains("does not support effort") -> app.getString(R.string.err_effort_unsupported)
+            lower.contains("usage limit") || lower.contains("rate limit") || lower.contains("quota") ->
+                app.getString(R.string.err_limit_reached)
+            lower.contains("claude_signin_required") -> app.getString(R.string.err_claude_signin)
+            err is RemoteApiException && raw.isNotBlank() && raw != "ERROR" && !raw.startsWith("HTTP_") ->
+                "${app.getString(R.string.err_action_failed)} (${raw.take(90)})"
             else -> app.getString(R.string.err_action_failed)
         }
         _toast.tryEmit(msg)
@@ -980,4 +993,5 @@ internal fun reportConfig(preferences: AppPreferences): Map<String, String> = ma
     "hostCount" to preferences.pcHosts.size.toString(),
     "voicePrimary" to preferences.voicePrimary.name,
     "voiceAutoFallback" to preferences.voiceAutoFallback.toString(),
+    "voiceLanguage" to preferences.voiceLanguage.name,
 )

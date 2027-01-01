@@ -8,6 +8,7 @@
 use crate::orca_rpc::CREATE_NO_WINDOW;
 use crate::paths;
 use parking_lot::Mutex;
+use regex::Regex;
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -447,12 +448,11 @@ pub fn finish_dictation() -> Result<Value, String> {
             125,
         ) {
             Ok((_, res)) => {
-                let transcript = res
+                let raw_transcript = res
                     .get("transcript")
                     .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .trim()
-                    .to_string();
+                    .unwrap_or("");
+                let transcript = clean_hallucinated_transcript(raw_transcript);
                 let duration_ms = res.get("durationMs").and_then(|v| v.as_i64()).unwrap_or(0);
                 return Ok(json!({
                     "ok": true,
@@ -577,6 +577,27 @@ pub fn get_mobile_voice_status() -> Value {
     })
 }
 
+/// Strips known silence/pause hallucination phrases produced by QwenCleo-ASR 1.7B
+/// (e.g. "أنا بحبك وأنت بتحبني" / "انا بحبك انت بحبني" repeated during pauses or silence).
+pub fn clean_hallucinated_transcript(raw: &str) -> String {
+    static RE_PHANTOM: OnceLock<Regex> = OnceLock::new();
+    let re = RE_PHANTOM.get_or_init(|| {
+        Regex::new(
+            r"(?:[،,.!؟?–—-]*\s*(?:(?:[اأإآ]نا\s+)?(?:ب?حبك|أحبك|احبك)\s+(?:و\s*)?(?:[اأإآ]نت[ي]?|انت[ي]?)\s+(?:ب?تحبني|بتحبين?ي|بحبني|تحبني))[\s،,.!؟?–—-]*)+",
+        )
+        .unwrap()
+    });
+    let stripped = re.replace_all(raw, " ");
+    let collapsed = stripped
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    collapsed
+        .trim_matches(|c: char| matches!(c, ' ' | '،' | ',' | '.' | '!' | '؟' | '?' | '-' | '–' | '—'))
+        .trim()
+        .to_string()
+}
+
 pub fn parse_hex_transcribe_stdout(stdout: &str) -> Result<Value, String> {
     let trimmed = stdout.trim();
     if trimmed.is_empty() {
@@ -592,12 +613,11 @@ pub fn parse_hex_transcribe_stdout(stdout: &str) -> Result<Value, String> {
 
     let status = val.get("status").and_then(|v| v.as_str()).unwrap_or("");
     if status == "transcript" {
-        let text = val
+        let raw_text = val
             .get("text")
             .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .trim()
-            .to_string();
+            .unwrap_or("");
+        let text = clean_hallucinated_transcript(raw_text);
         let no_speech = text.is_empty();
         return Ok(json!({
             "ok": true,
@@ -750,6 +770,28 @@ mod tests {
         assert_eq!(
             transcribe_audio_bytes(&[], "m4a", None).unwrap_err(),
             "EMPTY_AUDIO"
+        );
+    }
+
+    #[test]
+    fn clean_hallucinated_transcript_strips_silence_phantom_phrases() {
+        assert_eq!(clean_hallucinated_transcript("انا بحبك انت بحبني"), "");
+        assert_eq!(clean_hallucinated_transcript("أنا بحبك وأنت بتحبني."), "");
+        assert_eq!(
+            clean_hallucinated_transcript("راجع التقارير كلها وقولي ردك انا بحبك انت بحبني"),
+            "راجع التقارير كلها وقولي ردك"
+        );
+        assert_eq!(
+            clean_hallucinated_transcript("افتح الملف أنا بحبك وأنت بتحبني وعدل السطر التاني"),
+            "افتح الملف وعدل السطر التاني"
+        );
+        assert_eq!(
+            clean_hallucinated_transcript("أنا بحبك وأنت بتحبني أنا بحبك وأنت بتحبني"),
+            ""
+        );
+        assert_eq!(
+            clean_hallucinated_transcript("افتح مشروع مصاريفي وعدل البنود الثابتة"),
+            "افتح مشروع مصاريفي وعدل البنود الثابتة"
         );
     }
 }

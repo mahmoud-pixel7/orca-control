@@ -92,7 +92,7 @@ fun rememberVoiceBinding(
             scope = scope,
             getPrimary = { prefsState.voicePrimary },
             getAutoFallback = { prefsState.voiceAutoFallback },
-            getAppLanguage = { prefsState.language },
+            getVoiceLanguage = { prefsState.voiceLanguage },
             isPcConnected = {
                 connState == ConnectionState.CONNECTED_WIFI ||
                     connState == ConnectionState.CONNECTED_TAILSCALE

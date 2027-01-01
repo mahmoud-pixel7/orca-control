@@ -10,6 +10,7 @@ import com.mahmoud.orcacontrol.core.model.AppLanguage
 import com.mahmoud.orcacontrol.core.model.AppPreferences
 import com.mahmoud.orcacontrol.core.model.AppearanceMode
 import com.mahmoud.orcacontrol.core.model.VoiceEngine
+import com.mahmoud.orcacontrol.core.model.VoiceLanguage
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 
@@ -28,6 +29,7 @@ class PreferencesRepository(private val context: Context) {
         val DIAG_RANGE = stringPreferencesKey("diag_range")
         val VOICE_PRIMARY = stringPreferencesKey("voice_primary")
         val VOICE_AUTO_FALLBACK = booleanPreferencesKey("voice_auto_fallback")
+        val VOICE_LANGUAGE = stringPreferencesKey("voice_language")
     }
 
     val preferences: Flow<AppPreferences> = context.dataStore.data.map { p ->
@@ -43,6 +45,7 @@ class PreferencesRepository(private val context: Context) {
             diagnosticTimeRange = p[Keys.DIAG_RANGE] ?: "LAST_7_DAYS",
             voicePrimary = runCatching { VoiceEngine.valueOf(p[Keys.VOICE_PRIMARY] ?: "") }.getOrDefault(VoiceEngine.ANDROID),
             voiceAutoFallback = p[Keys.VOICE_AUTO_FALLBACK] ?: true,
+            voiceLanguage = runCatching { VoiceLanguage.valueOf(p[Keys.VOICE_LANGUAGE] ?: "") }.getOrDefault(VoiceLanguage.ARABIC),
         )
     }
 
@@ -72,6 +75,10 @@ class PreferencesRepository(private val context: Context) {
 
     suspend fun setVoiceAutoFallback(enabled: Boolean) {
         context.dataStore.edit { it[Keys.VOICE_AUTO_FALLBACK] = enabled }
+    }
+
+    suspend fun setVoiceLanguage(language: VoiceLanguage) {
+        context.dataStore.edit { it[Keys.VOICE_LANGUAGE] = language.name }
     }
 
     suspend fun savePcConnection(pcName: String, port: Int, hosts: List<String>, activeHost: String, token: String) {

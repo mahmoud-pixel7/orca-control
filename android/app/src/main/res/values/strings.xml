@@ -248,6 +248,10 @@
     <string name="voice_engine_pc">Computer voice</string>
     <string name="voice_engine_pc_short">PC</string>
     <string name="voice_engine_pc_desc">Sends recording to your PC for higher accuracy in Arabic &amp; English</string>
+    <string name="voice_language_section">Voice language</string>
+    <string name="voice_lang_arabic">Arabic (Egypt)</string>
+    <string name="voice_lang_english">English</string>
+    <string name="voice_lang_system">Phone language</string>
     <string name="voice_backup_section">Automatic backup</string>
     <string name="voice_auto_fallback">Switch automatically to backup</string>
     <string name="voice_backup_hint_pc">If Android voice is unavailable, automatically switch to your computer.</string>
@@ -326,6 +330,10 @@
     <string name="err_orca_down">Orca is off on your PC. Start it and try again.</string>
     <string name="err_orca_timeout">Orca took too long to respond. Try again shortly.</string>
     <string name="err_chat_reloading">Chat is refreshing. Please try again in a moment.</string>
+    <string name="err_agent_busy">This chat is busy right now. Wait for it to finish or stop it first.</string>
+    <string name="err_effort_unsupported">Selected model does not support this thinking level. Try a lower one.</string>
+    <string name="err_limit_reached">Usage limit reached for this agent.</string>
+    <string name="err_claude_signin">Claude needs sign-in on your PC first.</string>
     <string name="err_action_failed">Could not complete the request. Try again.</string>
 
     <!-- Diagnostics Center -->

@@ -287,6 +287,7 @@ fun OrcaApp(
                     connection = connection,
                     pcVoiceStatus = pcVoiceStatus,
                     onSelectPrimary = viewModel::setVoicePrimary,
+                    onSelectVoiceLanguage = viewModel::setVoiceLanguage,
                     onToggleAutoFallback = viewModel::setVoiceAutoFallback,
                     onRequestMic = { onRequestPermission(PermissionKind.MICROPHONE) },
                     onRefreshPcVoice = viewModel::refreshVoiceStatus,

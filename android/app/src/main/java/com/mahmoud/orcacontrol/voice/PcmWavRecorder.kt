@@ -27,6 +27,11 @@ object VoiceAudioHelper {
     const val CHANNELS = 1
     const val BITS_PER_SAMPLE = 16
     const val MAX_PCM_BYTES = SAMPLE_RATE * 2 * 185 // ~185s of 16kHz 16-bit mono (~5.9 MB)
+    const val MIN_SPEECH_PEAK_RMS = 0.015f // ~-36 dBFS; rejects dead silence/noise floor
+
+    private val PHANTOM_ARABIC_REGEX = Regex(
+        """(?:[،,\.\!\؟\?\-–—]*\s*(?:(?:[اأإآ]نا\s+)?(?:ب?حبك|أحبك|احبك)\s+(?:و\s*)?(?:[اأإآ]نت[ي]?|انت[ي]?)\s+(?:ب?تحبني|بتحبين?ي|بحبني|تحبني))[\s،,\.\!\؟\?\-–—]*)+""",
+    )
 
     private val PREFERRED_INPUT_TYPES = listOf(
         AudioDeviceInfo.TYPE_WIRED_HEADSET,
@@ -81,6 +86,51 @@ object VoiceAudioHelper {
             sumSq += v * v
         }
         return sqrt(sumSq / n).toFloat().coerceIn(0f, 1f)
+    }
+
+    /** Strips known QwenCleo-ASR silence/pause hallucination phrases defensively. */
+    fun cleanPhantomTranscript(raw: String): String {
+        val stripped = PHANTOM_ARABIC_REGEX.replace(raw, " ")
+        return stripped
+            .replace(Regex("\\s+"), " ")
+            .trim(' ', '،', ',', '.', '!', '؟', '?', '-', '–', '—')
+            .trim()
+    }
+
+    /** Trims leading and trailing low-energy silence from 16-bit mono PCM while keeping a short pad. */
+    fun trimSilence(
+        pcmBytes: ByteArray,
+        sampleRate: Int = SAMPLE_RATE,
+        thresholdRms: Float = 0.010f,
+        padMs: Int = 220,
+    ): ByteArray {
+        val frameSamples = (sampleRate / 50).coerceAtLeast(160) // 20ms frame
+        val frameBytes = frameSamples * 2
+        if (pcmBytes.size < frameBytes * 4) return pcmBytes
+
+        val frameCount = pcmBytes.size / frameBytes
+        val scratch = ShortArray(frameSamples)
+        var firstActive = -1
+        var lastActive = -1
+
+        for (f in 0 until frameCount) {
+            val base = f * frameBytes
+            for (i in 0 until frameSamples) {
+                val lo = pcmBytes[base + i * 2].toInt() and 0xFF
+                val hi = pcmBytes[base + i * 2 + 1].toInt()
+                scratch[i] = ((hi shl 8) or lo).toShort()
+            }
+            if (computeRms(scratch, frameSamples) >= thresholdRms) {
+                if (firstActive < 0) firstActive = f
+                lastActive = f
+            }
+        }
+        if (firstActive < 0 || lastActive < firstActive) return pcmBytes
+
+        val padFrames = (padMs / 20).coerceAtLeast(1)
+        val startByte = ((firstActive - padFrames).coerceAtLeast(0)) * frameBytes
+        val endByte = (((lastActive + padFrames + 1).coerceAtMost(frameCount)) * frameBytes).coerceAtMost(pcmBytes.size)
+        return if (startByte == 0 && endByte == pcmBytes.size) pcmBytes else pcmBytes.copyOfRange(startByte, endByte)
     }
 
     /** Maps RMS amplitude onto a visually responsive 0.12..1.0 bar meter level. */
@@ -272,7 +322,8 @@ class PcmWavRecorder(private val context: Context) {
             arr
         }
         if (pcm.size < 640) return null // < 20ms of audio
-        return VoiceAudioHelper.wrapPcmAsWav(pcm)
+        val trimmed = VoiceAudioHelper.trimSilence(pcm)
+        return VoiceAudioHelper.wrapPcmAsWav(trimmed)
     }
 
     fun cancel() {
