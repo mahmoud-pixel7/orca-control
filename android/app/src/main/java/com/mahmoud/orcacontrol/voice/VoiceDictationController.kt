@@ -2,7 +2,10 @@ package com.mahmoud.orcacontrol.voice
 
 import android.content.Context
 import android.content.Intent
+import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
@@ -78,14 +81,13 @@ class VoiceDictationController(
         private const val MAX_PC_RECORD_SEC = 180
         private const val MAX_ANDROID_SESSION_MS = 300_000L
         private const val MAX_ANDROID_EMPTY_CYCLES = 60
-        private const val ANDROID_RESTART_DELAY_MS = 220L
+        private const val ANDROID_RESTART_DELAY_MS = 250L
         private const val MIN_AUDIO_BYTES = 512
-        private const val COMPLETE_SILENCE_MS = 4_500L
-        private const val POSSIBLY_COMPLETE_SILENCE_MS = 3_500L
-        private const val MINIMUM_SPEECH_MS = 2_000L
+        private const val MAX_SEGMENT_ERROR_RETRIES = 1
     }
 
     private val appContext = context.applicationContext
+    private val mainHandler = Handler(Looper.getMainLooper())
     private val _state = MutableStateFlow<VoiceUiState>(VoiceUiState.Idle)
     val state: StateFlow<VoiceUiState> = _state.asStateFlow()
 
@@ -97,13 +99,13 @@ class VoiceDictationController(
     private var restartJob: Job? = null
     private var keptAudioBytes: ByteArray? = null
     private var activeIsBackup: Boolean = false
-    private var activeAndroidService: String = "default"
-    private var usedExplicitGoogleService: Boolean = false
-    private var forceDefaultAndroidService: Boolean = false
+    private var activeAndroidService: String = "system_default"
+    private var usingOnDeviceRecognizer: Boolean = false
+    private var segmentRetryCount: Int = 0
+    private var partialEventCount: Int = 0
     private val accumulatedSegments = mutableListOf<String>()
     private var lastPartialText: String = ""
     private var startedAtMs: Long = 0L
-    private var segmentStartedAtMs: Long = 0L
     private var peakAndroidRms: Float = -10f
     private var ignoreAndroidEvents: Boolean = false
     private var androidStopRequested: Boolean = false
@@ -237,7 +239,9 @@ class VoiceDictationController(
         cancel()
         val gen = ++sessionGeneration
         activeIsBackup = isBackup
-        forceDefaultAndroidService = false
+        usingOnDeviceRecognizer = false
+        segmentRetryCount = 0
+        partialEventCount = 0
         accumulatedSegments.clear()
         lastPartialText = ""
         startedAtMs = System.currentTimeMillis()
@@ -255,6 +259,7 @@ class VoiceDictationController(
                 "isBackup" to isBackup.toString(),
                 "langTag" to langTag,
                 "continuous" to "true",
+                "service" to "system_default",
             ),
         )
 
@@ -276,33 +281,30 @@ class VoiceDictationController(
             }
         }
 
-        startAndroidSegment(gen)
+        mainHandler.post { startAndroidSegment(gen, preferOnDevice = false) }
     }
 
-    private fun startAndroidSegment(gen: Int) {
+    private fun startAndroidSegment(gen: Int, preferOnDevice: Boolean = false) {
         if (gen != sessionGeneration || androidStopRequested) return
         releaseAndroidRecognizer()
         lastPartialText = ""
-        segmentStartedAtMs = System.currentTimeMillis()
         ignoreAndroidEvents = false
 
-        val preferredComp = if (forceDefaultAndroidService) {
-            null
-        } else {
-            VoiceAudioHelper.resolvePreferredSpeechComponent(appContext)
-        }
-        val sr = if (preferredComp != null) {
-            runCatching { SpeechRecognizer.createSpeechRecognizer(context, preferredComp) }.getOrNull()
-                ?.also {
-                    usedExplicitGoogleService = true
-                    activeAndroidService = preferredComp.packageName
-                }
-        } else {
-            null
-        } ?: runCatching { SpeechRecognizer.createSpeechRecognizer(context) }.getOrNull()?.also {
-            usedExplicitGoogleService = false
-            activeAndroidService = "system_default"
-        }
+        // Match Fakkarni's proven system-default SpeechRecognizer path.
+        // Never force-bind com.google.android.tts via ComponentName, which fails on ar-EG on Samsung/Android 17.
+        val sr = runCatching {
+            if (preferOnDevice && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                SpeechRecognizer.isOnDeviceRecognitionAvailable(appContext)
+            ) {
+                usingOnDeviceRecognizer = true
+                activeAndroidService = "on_device"
+                SpeechRecognizer.createOnDeviceSpeechRecognizer(appContext)
+            } else {
+                usingOnDeviceRecognizer = false
+                activeAndroidService = "system_default"
+                SpeechRecognizer.createSpeechRecognizer(appContext)
+            }
+        }.getOrNull()
 
         if (sr == null) {
             if (accumulatedSegments.isNotEmpty()) {
@@ -339,6 +341,7 @@ class VoiceDictationController(
                     .orEmpty()
                     .trim()
                 if (text.isNotEmpty()) {
+                    partialEventCount++
                     lastPartialText = text
                     updateAndroidPreview()
                 }
@@ -357,6 +360,7 @@ class VoiceDictationController(
                 if (text.isNotEmpty()) {
                     appendSegment(text)
                     consecutiveEmptyCycles = 0
+                    segmentRetryCount = 0
                 }
                 lastPartialText = ""
                 if (androidStopRequested) {
@@ -373,29 +377,23 @@ class VoiceDictationController(
             }
         })
 
+        // Exact Fakkarni RecognizerIntent extras (no unofficial silence-length overrides).
         val langTag = resolveAndroidLanguageTag()
         val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-            putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
-            putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3)
-            putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, false)
-            putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, appContext.packageName)
-            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, COMPLETE_SILENCE_MS)
-            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, POSSIBLY_COMPLETE_SILENCE_MS)
-            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, MINIMUM_SPEECH_MS)
             if (langTag.isNotEmpty()) {
                 putExtra(RecognizerIntent.EXTRA_LANGUAGE, langTag)
                 putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, langTag)
             }
+            putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+            putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3)
+            putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, preferOnDevice)
         }
 
         val started = runCatching { sr.startListening(intent) }.isSuccess
         if (!started) {
             releaseAndroidRecognizer()
-            if (usedExplicitGoogleService && !forceDefaultAndroidService) {
-                forceDefaultAndroidService = true
-                startAndroidSegment(gen)
-            } else if (accumulatedSegments.isNotEmpty()) {
+            if (accumulatedSegments.isNotEmpty()) {
                 finishAndroidSuccess(joinedAndroidText())
             } else {
                 handleAndroidStartFailure(activeIsBackup)
@@ -403,7 +401,7 @@ class VoiceDictationController(
         }
     }
 
-    private fun scheduleAndroidRestart(gen: Int) {
+    private fun scheduleAndroidRestart(gen: Int, delayMs: Long = ANDROID_RESTART_DELAY_MS, preferOnDevice: Boolean = false) {
         if (gen != sessionGeneration || androidStopRequested) return
         val elapsedMs = System.currentTimeMillis() - startedAtMs
         if (elapsedMs >= MAX_ANDROID_SESSION_MS || consecutiveEmptyCycles >= MAX_ANDROID_EMPTY_CYCLES) {
@@ -412,9 +410,9 @@ class VoiceDictationController(
         }
         restartJob?.cancel()
         restartJob = scope.launch {
-            delay(ANDROID_RESTART_DELAY_MS)
+            delay(delayMs)
             if (gen == sessionGeneration && !androidStopRequested && _state.value is VoiceUiState.ListeningAndroid) {
-                startAndroidSegment(gen)
+                mainHandler.post { startAndroidSegment(gen, preferOnDevice = preferOnDevice) }
             }
         }
     }
@@ -428,7 +426,7 @@ class VoiceDictationController(
             finishAndroidSuccess(joinedAndroidText(includePartial = true))
             return
         }
-        runCatching { sr.stopListening() }
+        mainHandler.post { runCatching { sr.stopListening() } }
         stopFallbackJob?.cancel()
         val gen = sessionGeneration
         stopFallbackJob = scope.launch {
@@ -468,6 +466,8 @@ class VoiceDictationController(
         restartJob = null
         tickerJob?.cancel()
         tickerJob = null
+        val segmentCount = accumulatedSegments.size
+        val partials = partialEventCount
         val durationMs = (System.currentTimeMillis() - startedAtMs).coerceAtLeast(0L)
         releaseAndroidRecognizer()
         accumulatedSegments.clear()
@@ -487,6 +487,8 @@ class VoiceDictationController(
                     "durationMs" to durationMs.toString(),
                     "peakRmsDb" to String.format(Locale.US, "%.1f", peakAndroidRms),
                     "charCount" to clean.length.toString(),
+                    "segmentCount" to segmentCount.toString(),
+                    "partialCount" to partials.toString(),
                 ),
             )
             onTextReady(clean)
@@ -498,6 +500,7 @@ class VoiceDictationController(
                     "service" to activeAndroidService,
                     "durationMs" to durationMs.toString(),
                     "peakRmsDb" to String.format(Locale.US, "%.1f", peakAndroidRms),
+                    "partialCount" to partials.toString(),
                 ),
             )
             onToast(appContext.getString(R.string.voice_no_speech))
@@ -516,7 +519,7 @@ class VoiceDictationController(
             mapOf(
                 "engine" to "ANDROID",
                 "service" to activeAndroidService,
-                "code" to "START_FAILED",
+                "errorCode" to "START_FAILED",
                 "fallback" to canPc.toString(),
             ),
         )
@@ -530,9 +533,7 @@ class VoiceDictationController(
 
     private fun handleAndroidRuntimeError(error: Int, gen: Int) {
         ignoreAndroidEvents = true
-        val segDurationMs = (System.currentTimeMillis() - segmentStartedAtMs).coerceAtLeast(0L)
         val captured = lastPartialText.trim()
-        val wasExplicitGoogle = usedExplicitGoogleService
         releaseAndroidRecognizer()
 
         if (captured.isNotEmpty() && (
@@ -560,25 +561,30 @@ class VoiceDictationController(
             return
         }
 
-        // Transient recognizer busy / client interruption mid-session -> retry segment cleanly.
-        if (error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY && accumulatedSegments.isNotEmpty()) {
-            scheduleAndroidRestart(gen)
-            return
-        }
+        // Match Fakkarni recovery policy: retry once on transient service/network/busy or language-fallback to on-device.
+        val isLanguageError = error == 12 || error == 13
+        val canOnDevice = !usingOnDeviceRecognizer && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+            runCatching { SpeechRecognizer.isOnDeviceRecognitionAvailable(appContext) }.getOrDefault(false)
+        val isRetryable = error == SpeechRecognizer.ERROR_NETWORK ||
+            error == SpeechRecognizer.ERROR_NETWORK_TIMEOUT ||
+            error == SpeechRecognizer.ERROR_SERVER ||
+            error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY ||
+            error == 11
 
-        // If binding Google explicitly failed instantly (<1.5s) on first attempt, retry with system default.
-        if (wasExplicitGoogle && !forceDefaultAndroidService && segDurationMs < 1_500L && accumulatedSegments.isEmpty() && (
-                error == SpeechRecognizer.ERROR_CLIENT ||
-                    error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY ||
-                    error == 11 || error == 12 || error == 13
-                )
-        ) {
+        if (segmentRetryCount < MAX_SEGMENT_ERROR_RETRIES && (isRetryable || (isLanguageError && canOnDevice))) {
+            segmentRetryCount++
+            val nextOnDevice = isLanguageError && canOnDevice
+            val retryDelay = if (error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY) 500L else 700L
             onDiagnostic(
-                "voice_retry_default_service",
-                mapOf("prevService" to activeAndroidService, "code" to error.toString()),
+                "voice_retry",
+                mapOf(
+                    "engine" to "ANDROID",
+                    "service" to activeAndroidService,
+                    "errorCode" to error.toString(),
+                    "nextOnDevice" to nextOnDevice.toString(),
+                ),
             )
-            forceDefaultAndroidService = true
-            startAndroidSegment(gen)
+            scheduleAndroidRestart(gen, delayMs = retryDelay, preferOnDevice = nextOnDevice)
             return
         }
 
@@ -601,9 +607,10 @@ class VoiceDictationController(
             mapOf(
                 "engine" to "ANDROID",
                 "service" to activeAndroidService,
-                "code" to error.toString(),
+                "errorCode" to error.toString(),
                 "durationMs" to durationMs.toString(),
                 "peakRmsDb" to String.format(Locale.US, "%.1f", peakAndroidRms),
+                "partialCount" to partialEventCount.toString(),
                 "fallback" to willFallback.toString(),
             ),
         )
@@ -632,8 +639,11 @@ class VoiceDictationController(
         val sr = speechRecognizer
         speechRecognizer = null
         if (sr != null) {
-            runCatching { sr.cancel() }
-            runCatching { sr.destroy() }
+            val destroy = Runnable {
+                runCatching { sr.cancel() }
+                runCatching { sr.destroy() }
+            }
+            if (Looper.myLooper() == Looper.getMainLooper()) destroy.run() else mainHandler.post(destroy)
         }
     }
 
@@ -668,7 +678,7 @@ class VoiceDictationController(
                 "voice_error",
                 mapOf(
                     "engine" to "PC",
-                    "code" to "AUDIO_RECORD_INIT_FAILED",
+                    "errorCode" to "AUDIO_RECORD_INIT_FAILED",
                     "inputDevice" to wavRecorder.selectedInputLabel,
                     "fallback" to canAndroid.toString(),
                 ),
@@ -800,7 +810,7 @@ class VoiceDictationController(
                         "engine" to "PC",
                         "isBackup" to isBackup.toString(),
                         "bytes" to bytes.size.toString(),
-                        "code" to err.javaClass.simpleName,
+                        "errorCode" to err.javaClass.simpleName,
                         "peakRms" to String.format(Locale.US, "%.4f", peakRms),
                     ),
                 )

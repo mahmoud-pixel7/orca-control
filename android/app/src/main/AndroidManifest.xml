@@ -16,6 +16,9 @@
     <queries>
         <package android:name="com.mahmoud.appcenter" />
         <intent>
+            <action android:name="android.speech.action.RECOGNIZE_SPEECH" />
+        </intent>
+        <intent>
             <action android:name="android.speech.RecognitionService" />
         </intent>
     </queries>
