@@ -200,9 +200,15 @@ em.full, b.full { color: var(--bad) !important; }
 .side-filters .sel { flex: none; width: auto; max-width: 100%; field-sizing: content; padding-inline-start: 2px; font-size: 12.5px; }
 .side-list { flex: 1; min-height: 0; overflow-y: auto; padding: 0 8px 12px; }
 .side-group { padding: 12px 8px 4px; color: var(--text-3); font-size: 12px; font-weight: 500; }
-.chat-row { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; column-gap: 10px; width: 100%; padding: 7px 8px; border-radius: 10px; text-align: start; }
-.chat-row:hover { background: var(--raised); }
+.chat-item { position: relative; display: flex; align-items: center; }
+.chat-row { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; column-gap: 10px; width: 100%; padding: 7px 8px; padding-inline-end: 30px; border-radius: 10px; text-align: start; }
+.chat-item:hover .chat-row, .chat-row:hover { background: var(--raised); }
 .chat-row[aria-current='true'] { background: var(--raised); }
+.chat-item .pin-btn { position: absolute; inset-inline-end: 4px; display: inline-flex; align-items: center; justify-content: center; width: 24px; height: 24px; border-radius: 7px; color: var(--text-3); opacity: 0; transition: opacity 0.12s ease, color 0.12s ease, background 0.12s ease; }
+.chat-item:hover .pin-btn, .chat-item:focus-within .pin-btn, .chat-item.is-pinned .pin-btn { opacity: 1; }
+.chat-item .pin-btn:hover { background: var(--line); color: var(--text); }
+.chat-item.is-pinned .pin-btn { color: var(--live); }
+.chat-row .row-meta { display: inline-flex; align-items: center; gap: 5px; }
 .chat-row b { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 500; font-size: 13.5px; }
 .chat-row small { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-3); font-size: 12px; }
 /* One line: the folder drops out when the state leaves no room for it */

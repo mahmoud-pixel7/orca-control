@@ -20,6 +20,7 @@ async function refreshState(force) {
         S.lang = st.prefs.lang || 'ar';
       } else if (st.prefs) {
         S.prefs.recentWorkspaces = st.prefs.recentWorkspaces;
+        S.prefs.pinnedSessions = st.prefs.pinnedSessions || [];
       }
       renderShell();
       if (S.popover?.kind === 'limit' && S.popover.arg === 'claude') renderPopover();
@@ -301,6 +302,26 @@ function copyText(text, el) {
   );
 }
 
+async function togglePin(id) {
+  if (!id) return;
+  const row = (S.sessions || []).find((x) => x.id === id);
+  const current = row ? isSessionPinned(row) : ((S.prefs && S.prefs.pinnedSessions) || []).includes(id);
+  const next = !current;
+  if (row) row.pinned = next;
+  if (S.prefs) {
+    const list = (S.prefs.pinnedSessions || []).filter((x) => x !== id);
+    if (next) list.unshift(id);
+    S.prefs.pinnedSessions = list;
+  }
+  renderSidebar();
+  if (S.mode === 'chat' && S.currentId === id) renderHead();
+  const res = await attempt(() => invoke('set_session_pinned', { id, pinned: next }));
+  if (res && Array.isArray(res.pinnedSessions) && S.prefs) {
+    S.prefs.pinnedSessions = res.pinnedSessions;
+  }
+  refreshSessions(false);
+}
+
 function pickAgent(id) {
   const at = S.picked.findIndex((p) => p.agent === id);
   if (at < 0) S.picked.push({ agent: id, model: '', effort: '', role: 'advisor' });
@@ -388,6 +409,7 @@ document.addEventListener('click', async (e) => {
   if (d.previewFile) return openFilePreviewModal(d.previewFile);
   if (d.revealFile) return attempt(() => invoke('open_path_in_explorer', { path: d.revealFile }));
   if (d.pop) return openPopover(el, d.pop, d.arg);
+  if (d.pinId) return togglePin(d.pinId);
   if (d.openId) return openChat(d.openId);
   if (d.act) return ACTIONS[d.act](el);
   if (d.scope) {

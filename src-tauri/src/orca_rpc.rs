@@ -538,10 +538,32 @@ pub fn delete_queued_message(session_id: &str, message_id: &str) -> Result<Value
 }
 
 /// Hands a waiting message over now, even if that cuts the running turn off.
+/// If Orca refuses `queuedMessageSend` (for instance while paused on a prompt), falls back
+/// cleanly by stopping the stuck turn and delivering the selected message directly.
 pub fn send_queued_now(session_id: &str, message_id: &str) -> Result<Value, String> {
     let method = "agentSession.queuedMessageSend";
     let envelope = operation_envelope(session_id, method, json!({ "messageId": message_id }));
-    runtime_action(method, json!({ "envelope": envelope, "messageId": message_id }), 15_000)
+    match runtime_action(method, json!({ "envelope": envelope, "messageId": message_id }), 15_000) {
+        Ok(res) => Ok(res),
+        Err(orig_err) => {
+            let page = history_page(session_id, 30, 6_000).map_err(|_| orig_err.clone())?;
+            let text = page
+                .get("queuedMessages")
+                .and_then(|v| v.as_array())
+                .and_then(|arr| {
+                    arr.iter().find(|q| q.get("messageId").and_then(|v| v.as_str()) == Some(message_id))
+                })
+                .and_then(|q| q.pointer("/body/blocks/0/text"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .ok_or(orig_err)?;
+            let _ = stop_session(session_id);
+            send_text(session_id, "codex", &new_operation_id(), &text)?;
+            Ok(json!({ "ok": true, "sentDirect": true }))
+        }
+    }
 }
 
 pub const HISTORY_PAGE_MAX: usize = 200;
@@ -732,6 +754,12 @@ pub fn set_agent_command(agent: &str, command: &str) -> Result<Value, String> {
     )
 }
 
+/// True when Orca's security policy requires prompts to be answered inside Orca Desktop or Mobile.
+pub fn is_orca_desktop_only_prompt_error(err: &str) -> bool {
+    let low = err.to_ascii_lowercase();
+    low.contains("only a person using orca") || low.contains("desktop or mobile can answer")
+}
+
 pub fn respond_to_approval(
     session_id: &str,
     item_id: &str,
@@ -754,6 +782,13 @@ pub fn respond_to_approval(
         }),
         10_000,
     )
+    .map_err(|e| {
+        if is_orca_desktop_only_prompt_error(&e) {
+            "ORCA_PROMPT_DESKTOP_ONLY".to_string()
+        } else {
+            e
+        }
+    })
 }
 
 pub fn respond_to_question(

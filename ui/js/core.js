@@ -39,6 +39,7 @@ const IC = {
   branch: svg('<circle cx="6" cy="6" r="2.5"/><circle cx="6" cy="18" r="2.5"/><circle cx="18" cy="10" r="2.5"/><path d="M6 8.5v7M8.5 6H13a5 5 0 0 1 5 1.5"/>', 14),
   list: svg('<path d="M8 6h12M8 12h12M8 18h12M4 6h.01M4 12h.01M4 18h.01"/>', 15),
   prev: svg('<path d="M6 14.5l6-6 6 6"/>', 14),
+  pin: svg('<path d="M12 17v5M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z"/>', 14),
 };
 
 /* ---------- Things remembered on this computer ---------- */
@@ -161,6 +162,7 @@ const ERROR_TEXT = {
   CODEX_CHAT_BUSY: 'errCodexBusy',
   CODEX_SESSION_INVALID: 'errCodexGone',
   ATTACHMENT_TOO_LARGE: 'attachTooBig',
+  ORCA_PROMPT_DESKTOP_ONLY: 'errPromptDesktopOnly',
 };
 
 function friendlyError(err) {

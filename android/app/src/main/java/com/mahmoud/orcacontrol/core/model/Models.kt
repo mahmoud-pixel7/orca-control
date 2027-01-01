@@ -201,6 +201,7 @@ data class SessionSummary(
     val resumeAt: Long?,
     val activity: String?,
     val lastMessage: String?,
+    val pinned: Boolean = false,
 )
 
 data class RoomParticipant(
@@ -514,6 +515,7 @@ object OrcaParsers {
                 resumeAt = it.optLong("resumeAt", 0L).takeIf { v -> v > 0L },
                 activity = act,
                 lastMessage = it.optString("lastMessage").takeIf { s -> s.isNotBlank() && s != "null" },
+                pinned = it.optBoolean("pinned", false),
             )
         }.filter { it.id.isNotEmpty() }
     }

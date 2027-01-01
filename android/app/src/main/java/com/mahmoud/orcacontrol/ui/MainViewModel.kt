@@ -838,6 +838,29 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             .onFailure { emitError(it) }
     }
 
+    fun togglePinSession(id: String) {
+        if (id.isBlank()) return
+        val current = _sessions.value.firstOrNull { it.id == id }?.pinned ?: false
+        val next = !current
+        _sessions.value = _sessions.value
+            .map { if (it.id == id) it.copy(pinned = next) else it }
+            .sortedWith(compareByDescending<SessionSummary> { it.pinned }.thenByDescending { it.updatedAt })
+        viewModelScope.launch {
+            callPc { h, pref, port, tok ->
+                remote.invokeRaw(
+                    h, pref, port, tok,
+                    "set_session_pinned",
+                    JSONObject().put("id", id).put("pinned", next),
+                )
+            }.onSuccess {
+                refreshSessionsOnly(false)
+            }.onFailure { err ->
+                refreshSessionsOnly(false)
+                emitError(err)
+            }
+        }
+    }
+
     fun respondApproval(chatId: String, sessionId: String, itemId: String, revision: Long, optionId: String) = runAction {
         val args = JSONObject()
             .put("sessionId", sessionId)
@@ -852,7 +875,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             .onFailure { emitError(it) }
     }
 
-    fun respondQuestion(chatId: String, sessionId: String, itemId: String, revision: Long, answers: JSONObject) = runAction {
+    fun respondQuestion(chatId: String, sessionId: String, itemId: String, revision: Long, answers: JSONArray) = runAction {
         val args = JSONObject()
             .put("sessionId", sessionId)
             .put("itemId", itemId)
@@ -970,6 +993,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             lower.contains("usage limit") || lower.contains("rate limit") || lower.contains("quota") ->
                 app.getString(R.string.err_limit_reached)
             lower.contains("claude_signin_required") -> app.getString(R.string.err_claude_signin)
+            lower.contains("orca_prompt_desktop_only") || lower.contains("only a person using orca") ->
+                app.getString(R.string.err_prompt_desktop_only)
             err is RemoteApiException && raw.isNotBlank() && raw != "ERROR" && !raw.startsWith("HTTP_") ->
                 "${app.getString(R.string.err_action_failed)} (${raw.take(90)})"
             else -> app.getString(R.string.err_action_failed)

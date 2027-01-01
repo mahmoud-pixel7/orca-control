@@ -128,6 +128,10 @@ function renderHead() {
   const btn = (pop, icon, label, cls) =>
     `<button class="btn sm ${cls || 'quiet'}" data-pop="${pop}" data-focus="${pop}" title="${esc(label)}" type="button">${icon} <span>${esc(label)}</span></button>`;
   let actions = '';
+  const pinnedRow = (S.sessions || []).find((x) => x.id === d.id);
+  const pinned = pinnedRow ? isSessionPinned(pinnedRow) : ((S.prefs && S.prefs.pinnedSessions) || []).includes(d.id);
+  const pinLabel = t(pinned ? 'unpinChat' : 'pinChat');
+  actions += `<button class="icon-btn${pinned ? ' active' : ''}" data-pin-id="${esc(d.id)}" data-focus="pin-chat" title="${esc(pinLabel)}" aria-label="${esc(pinLabel)}" aria-pressed="${pinned}" type="button">${IC.pin}</button>`;
   actions += `<button class="icon-btn${S.chatSearch.open ? ' active' : ''}" data-act="toggle-search" data-focus="toggle-search" title="${esc(t('findInChat'))}" aria-label="${esc(t('findInChat'))}" type="button">${IC.search}</button>`;
   if (d.workspacePath) {
     actions += `<button class="icon-btn${S.filesDrawer.open ? ' active' : ''}" data-act="toggle-files" data-focus="toggle-files" title="${esc(t('filesTitle'))}" aria-label="${esc(t('filesTitle'))}" type="button">${IC.files}</button>`;
@@ -427,7 +431,7 @@ function askHtml(pr) {
       (detail && !sameText(detail, pr.description) ? `<pre>${esc(detail.slice(0, 6000))}</pre>` : '') +
       `<div class="row">${(pr.options || [])
         .map((o, i) => `<button class="btn sm ${i ? '' : 'primary'}" data-approve="${esc(o.id)}" ${key} type="button">${esc(o.label)}</button>`)
-        .join('')}</div></section>`
+        .join('')}<button class="btn sm quiet" data-act="reveal" type="button">${IC.ext} ${esc(t('openInOrca'))}</button></div></section>`
     );
   }
   const fields = (pr.questions || []).map((q, i) => {

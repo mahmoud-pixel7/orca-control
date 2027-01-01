@@ -48,6 +48,7 @@ import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.KeyboardArrowUp
 import androidx.compose.material.icons.rounded.MoreVert
+import androidx.compose.material.icons.rounded.PushPin
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.Tune
@@ -157,6 +158,8 @@ fun ChatScreen(
     pcVoiceStatus: PcVoiceStatus,
     outbox: List<OutboxEntry>,
     busy: Boolean,
+    isPinned: Boolean,
+    onTogglePin: () -> Unit,
     onBack: () -> Unit,
     onRefresh: () -> Unit,
     onEnsureModels: (String) -> Unit,
@@ -178,7 +181,7 @@ fun ChatScreen(
     onUpdateParticipant: (action: String, agent: String, model: String?, effort: String?, active: Boolean?, role: String?) -> Unit,
     onPromoteToRoom: (agent: String, model: String?, effort: String?) -> Unit,
     onRespondApproval: (sessionId: String, itemId: String, revision: Long, optionId: String) -> Unit,
-    onRespondQuestion: (sessionId: String, itemId: String, revision: Long, answers: JSONObject) -> Unit,
+    onRespondQuestion: (sessionId: String, itemId: String, revision: Long, answers: JSONArray) -> Unit,
     onCancelQueued: (msgId: String) -> Unit,
     onSendQueuedNow: (msgId: String) -> Unit,
     onSaveAutoContinue: (mode: String, backupAgent: String?, backupModel: String?, backupEffort: String?, prompt: String, keepAwake: Boolean, maxRounds: Int) -> Unit,
@@ -328,6 +331,17 @@ fun ChatScreen(
                 }
             }
             if (detail != null) {
+                Box(
+                    Modifier.size(34.dp).clip(CircleShape).clickable(onClick = onTogglePin),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        Icons.Rounded.PushPin,
+                        stringResource(if (isPinned) R.string.unpin_chat else R.string.pin_chat),
+                        tint = if (isPinned) colors.live else colors.secondary,
+                        modifier = Modifier.size(18.dp),
+                    )
+                }
                 Box(
                     Modifier.size(34.dp).clip(CircleShape).clickable {
                         showSearch = !showSearch
@@ -1527,7 +1541,7 @@ private fun PromptCard(
     prompt: PendingPrompt,
     busy: Boolean,
     onApprove: (String) -> Unit,
-    onAnswer: (JSONObject) -> Unit,
+    onAnswer: (JSONArray) -> Unit,
 ) {
     val colors = LocalOrcaColors.current
     Column(
@@ -1596,20 +1610,24 @@ private fun PromptCard(
                 label = stringResource(R.string.send_answer),
                 enabled = !busy,
                 onClick = {
-                    val out = JSONObject()
+                    val out = JSONArray()
                     prompt.questions.forEach { q ->
                         val custom = customInputs[q.id]?.trim().orEmpty()
+                        val ids = JSONArray()
                         if (q.multiSelect) {
-                            val arr = JSONArray()
-                            multiPicks[q.id].orEmpty().forEach { arr.put(it) }
-                            if (custom.isNotEmpty()) arr.put(custom)
-                            out.put(q.id, arr)
+                            multiPicks[q.id].orEmpty().forEach { ids.put(it) }
                         } else {
-                            val v = custom.ifEmpty { singlePicks[q.id].orEmpty() }
-                            if (v.isNotEmpty()) out.put(q.id, v)
+                            singlePicks[q.id]?.takeIf { it.isNotBlank() }?.let { ids.put(it) }
+                        }
+                        if (ids.length() > 0 || custom.isNotEmpty()) {
+                            val entry = JSONObject()
+                                .put("questionId", q.id)
+                                .put("optionIds", ids)
+                            if (custom.isNotEmpty()) entry.put("other", custom)
+                            out.put(entry)
                         }
                     }
-                    onAnswer(out)
+                    if (out.length() > 0) onAnswer(out)
                 },
             )
         } else if (prompt.options.isNotEmpty()) {

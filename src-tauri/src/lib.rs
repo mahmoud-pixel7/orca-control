@@ -357,6 +357,16 @@ async fn cancel_chat(id: String) -> Result<Value, String> {
 }
 
 #[tauri::command]
+async fn set_session_pinned(id: String, pinned: bool) -> Result<Value, String> {
+    tokio::task::spawn_blocking(move || {
+        let pinned_sessions = prefs::set_session_pinned(&id, pinned)?;
+        Ok(json!({ "ok": true, "pinned": pinned, "pinnedSessions": pinned_sessions }))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
 async fn rename_chat(id: String, title: String) -> Result<Value, String> {
     tokio::task::spawn_blocking(move || {
         if id.starts_with("room:") {
@@ -417,14 +427,13 @@ async fn respond_question(
     answers: Option<Value>,
 ) -> Result<Value, String> {
     tokio::task::spawn_blocking(move || {
-        orca_rpc::respond_to_question(
+        sessions::answer_question_or_fallback(
             &session_id,
             &item_id,
             revision,
             option_id.as_deref(),
             answers,
-        )?;
-        Ok(json!({ "ok": true }))
+        )
     })
     .await
     .map_err(|e| e.to_string())?
@@ -1540,6 +1549,7 @@ pub fn run() {
             send_queued_now,
             promote_to_room,
             cancel_chat,
+            set_session_pinned,
             rename_chat,
             delete_room,
             reveal_in_orca,

@@ -1410,6 +1410,12 @@ fn dispatch_command(cmd: &str, args: &Value) -> Result<Value, (u16, String)> {
                 Ok(json!({ "ok": result.stopped, "dropped": result.dropped }))
             }
         }
+        "set_session_pinned" => {
+            let id = req_str(args, "id")?;
+            let pinned = arg_bool(args, "pinned").unwrap_or(true);
+            let pinned_sessions = prefs::set_session_pinned(id, pinned).map_err(map_err)?;
+            Ok(json!({ "ok": true, "pinned": pinned, "pinnedSessions": pinned_sessions }))
+        }
         "rename_chat" => {
             let id = req_str(args, "id")?;
             let title = req_str(args, "title")?;
@@ -1457,9 +1463,8 @@ fn dispatch_command(cmd: &str, args: &Value) -> Result<Value, (u16, String)> {
                 .ok_or_else(|| (400, "Missing revision".to_string()))?;
             let option_id = arg_str(args, "optionId").or_else(|| arg_str(args, "option_id"));
             let answers = args.get("answers").cloned().filter(|v| !v.is_null());
-            orca_rpc::respond_to_question(session_id, item_id, revision, option_id, answers)
-                .map_err(map_err)?;
-            Ok(json!({ "ok": true }))
+            sessions::answer_question_or_fallback(session_id, item_id, revision, option_id, answers)
+                .map_err(map_err)
         }
         "start_orca" => {
             let mode = arg_str(args, "mode")

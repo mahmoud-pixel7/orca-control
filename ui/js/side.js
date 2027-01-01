@@ -72,10 +72,11 @@ function sawChat(id) {
   if (S.fresh.delete(id)) Memo.set('fresh', [...S.fresh]);
 }
 
-/** Where a conversation belongs in the list, and what it needs or is doing: [group, css class, text]. */
+/** Where a conversation belongs in the list, and what it needs or is doing: [group, css class, text, isUnread]. */
 function rowState(it, asking) {
   const [group, cls, text] = stateOf(it, asking);
-  return !group && S.fresh.has(it.id) ? ['fresh', cls || 'good', text || t('justDone')] : [group, cls, text];
+  const unread = !group && S.fresh.has(it.id);
+  return [group, cls, text, unread];
 }
 
 function stateOf(it, asking) {
@@ -91,6 +92,13 @@ function stateOf(it, asking) {
   if (it.state === 'limit') return ['', 'fail', t('limitReached')];
   if (it.state === 'error') return ['', 'fail', t('stoppedEarly')];
   return ['', '', ''];
+}
+
+function isSessionPinned(it) {
+  if (!it) return false;
+  if (typeof it.pinned === 'boolean') return it.pinned;
+  const list = (S.prefs && S.prefs.pinnedSessions) || [];
+  return list.includes(it.id);
 }
 
 function renderSidebar() {
@@ -112,20 +120,33 @@ function renderSidebar() {
     return;
   }
   const asking = new Set(((S.state && S.state.pendingPrompts) || []).map((p) => p.id));
-  const groups = new Map(['needsYou', 'fresh', 'workingNow', 'today', 'yesterday', 'thisWeek', 'older'].map((g) => [g, []]));
+  const groups = new Map(['needsYou', 'pinned', 'workingNow', 'today', 'yesterday', 'thisWeek', 'older'].map((g) => [g, []]));
   const shown = rows.slice(0, S.listLimit || 150);
   for (const it of shown) {
-    const [group, cls, text] = rowState(it, asking);
+    const [rawGroup, cls, text, unread] = rowState(it, asking);
+    const pinned = isSessionPinned(it);
+    const targetGroup = rawGroup === 'needsYou' ? 'needsYou' : pinned ? 'pinned' : rawGroup || dayGroup(it.updatedAt || 0);
     const who = rowAgents(it).slice(0, 3);
     const marks = it.isRoom ? who.map((id) => mark(id, 's')).join('') : mark(it.agent);
     const folder = it.workspace && it.workspace !== '~' ? it.workspace : '';
     const place = `<bdi dir="ltr">${esc(folder || (text ? '' : it.agentName || agentName(it.agent)))}</bdi>`;
     const sub = text ? `<span class="${cls}">${esc(text)}</span>${folder ? `<span class="at">· ${place}</span>` : ''}` : place;
-    const doing = group === 'workingNow' ? toolLine(it.activity) : '';
-    groups.get(group || dayGroup(it.updatedAt || 0)).push(
-      `<button class="chat-row${group === 'workingNow' ? ' working' : ''}" data-open-id="${esc(it.id)}" aria-current="${S.mode === 'chat' && it.id === S.currentId}" title="${esc(it.title || '')}" type="button">` +
+    const doing = rawGroup === 'workingNow' ? toolLine(it.activity) : '';
+    const fullTime = it.updatedAt ? t('lastActivityAt', fmtDate(it.updatedAt, { dateStyle: 'medium', timeStyle: 'short' })) : '';
+    const rightCell =
+      rawGroup === 'workingNow'
+        ? `<span class="spin s live" title="${esc(t('workingNow'))}"></span>`
+        : rawGroup === 'needsYou'
+          ? `<span class="dot warn"></span>`
+          : `<span class="row-meta" title="${esc(fullTime)}">${unread ? `<span class="dot ok" title="${esc(t('justDone'))}"></span>` : ''}${esc(relTime(it.updatedAt))}</span>`;
+    const pinLabel = t(pinned ? 'unpinChat' : 'pinChat');
+    groups.get(targetGroup).push(
+      `<div class="chat-item${pinned ? ' is-pinned' : ''}">` +
+        `<button class="chat-row${rawGroup === 'workingNow' ? ' working' : ''}" data-open-id="${esc(it.id)}" aria-current="${S.mode === 'chat' && it.id === S.currentId}" title="${esc(it.title || '')}" type="button">` +
         `<span class="marks">${marks}</span><span><b class="any">${esc(it.title || t('newChat'))}</b><small class="about">${sub}</small>${doing ? `<small>${doing}</small>` : ''}</span>` +
-        `<small>${group === 'workingNow' ? `<span class="spin s live" title="${esc(t('workingNow'))}"></span>` : group ? `<span class="dot ${group === 'fresh' ? (cls === 'good' ? 'ok' : 'bad') : 'warn'}"></span>` : esc(relTime(it.updatedAt))}</small></button>`
+        `<small>${rightCell}</small></button>` +
+        `<button class="pin-btn" data-pin-id="${esc(it.id)}" title="${esc(pinLabel)}" aria-label="${esc(pinLabel)}" aria-pressed="${pinned}" type="button">${IC.pin}</button>` +
+        `</div>`
     );
   }
   let html = '';

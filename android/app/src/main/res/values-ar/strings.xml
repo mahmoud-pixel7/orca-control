@@ -60,7 +60,10 @@
     <string name="scope_rooms">غرف</string>
     <string name="scope_archive">أرشيف</string>
     <string name="group_needs_you">محتاجة ردك</string>
+    <string name="group_pinned">مثبّتة</string>
     <string name="group_working">شغالة دلوقتي</string>
+    <string name="pin_chat">تثبيت المحادثة</string>
+    <string name="unpin_chat">فكّ التثبيت</string>
     <string name="group_today">النهارده</string>
     <string name="group_yesterday">امبارح</string>
     <string name="group_week">الأسبوع ده</string>
@@ -334,6 +337,7 @@
     <string name="err_effort_unsupported">النموذج ده مش بيدعم مستوى التفكير ده. جرّب مستوى أقل.</string>
     <string name="err_limit_reached">حد الاستخدام للوكيل ده خلص حالياً.</string>
     <string name="err_claude_signin">Claude محتاج تسجيل دخول على الكمبيوتر الأول.</string>
+    <string name="err_prompt_desktop_only">أوركا بتشترط الموافقة على الصلاحيات من تطبيق أوركا نفسه للأمان.</string>
     <string name="err_action_failed">ما قدرناش ننفّذ الطلب، جرّب تاني.</string>
 
     <!-- Diagnostics Center -->

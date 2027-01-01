@@ -60,7 +60,10 @@
     <string name="scope_rooms">Rooms</string>
     <string name="scope_archive">Archive</string>
     <string name="group_needs_you">Needs you</string>
+    <string name="group_pinned">Pinned</string>
     <string name="group_working">Working now</string>
+    <string name="pin_chat">Pin chat</string>
+    <string name="unpin_chat">Unpin chat</string>
     <string name="group_today">Today</string>
     <string name="group_yesterday">Yesterday</string>
     <string name="group_week">This week</string>
@@ -334,6 +337,7 @@
     <string name="err_effort_unsupported">Selected model does not support this thinking level. Try a lower one.</string>
     <string name="err_limit_reached">Usage limit reached for this agent.</string>
     <string name="err_claude_signin">Claude needs sign-in on your PC first.</string>
+    <string name="err_prompt_desktop_only">For safety, Orca requires confirming permissions inside Orca itself.</string>
     <string name="err_action_failed">Could not complete the request. Try again.</string>
 
     <!-- Diagnostics Center -->

@@ -22,6 +22,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.NotificationsActive
+import androidx.compose.material.icons.rounded.PushPin
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -73,6 +74,7 @@ fun SessionsScreen(
     refreshing: Boolean,
     onRefresh: () -> Unit,
     onOpenChat: (String) -> Unit,
+    onTogglePin: (String) -> Unit,
     onNewChat: () -> Unit,
     onRepairConnection: () -> Unit,
     onStartOrca: () -> Unit,
@@ -230,7 +232,12 @@ fun SessionsScreen(
                         OrcaGroup(title = groupLabel(groupKey)) {
                             items.forEachIndexed { idx, session ->
                                 if (idx > 0) OrcaDivider(start = 54.dp)
-                                SessionRow(session, askingIds.contains(session.id)) { onOpenChat(session.id) }
+                                SessionRow(
+                                    session = session,
+                                    isAsking = askingIds.contains(session.id),
+                                    onClick = { onOpenChat(session.id) },
+                                    onTogglePin = { onTogglePin(session.id) },
+                                )
                             }
                         }
                     }
@@ -285,7 +292,12 @@ private fun ApprovalAlertCard(prompt: PendingPrompt, onOpen: () -> Unit) {
 }
 
 @Composable
-private fun SessionRow(session: SessionSummary, isAsking: Boolean, onClick: () -> Unit) {
+private fun SessionRow(
+    session: SessionSummary,
+    isAsking: Boolean,
+    onClick: () -> Unit,
+    onTogglePin: () -> Unit,
+) {
     val colors = LocalOrcaColors.current
     val working = session.state == "working"
     val waitingYou = isAsking || session.state == "waiting"
@@ -365,12 +377,24 @@ private fun SessionRow(session: SessionSummary, isAsking: Boolean, onClick: () -
             waitingYou || session.awaitingGo -> StatusDot(colors.warn, size = 9.dp)
             else -> Text(fmtRelativeTime(session.updatedAt), style = OrcaType.caption, color = colors.tertiary)
         }
+        Box(
+            Modifier.size(28.dp).clip(CircleShape).clickable(role = Role.Button, onClick = onTogglePin),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                Icons.Rounded.PushPin,
+                contentDescription = stringResource(if (session.pinned) R.string.unpin_chat else R.string.pin_chat),
+                tint = if (session.pinned) colors.live else colors.tertiary.copy(alpha = 0.4f),
+                modifier = Modifier.size(15.dp),
+            )
+        }
     }
 }
 
 private fun groupSessions(items: List<SessionSummary>, askingIds: Set<String>): List<Pair<String, List<SessionSummary>>> {
     val buckets = linkedMapOf(
         "needsYou" to mutableListOf<SessionSummary>(),
+        "pinned" to mutableListOf(),
         "working" to mutableListOf(),
         "today" to mutableListOf(),
         "yesterday" to mutableListOf(),
@@ -385,8 +409,9 @@ private fun groupSessions(items: List<SessionSummary>, askingIds: Set<String>): 
     items.forEach { s ->
         val key = when {
             askingIds.contains(s.id) || s.state == "waiting" -> "needsYou"
-            s.state == "working" -> "working"
             s.awaitingGo && s.updatedAt >= recentLimit -> "needsYou"
+            s.pinned -> "pinned"
+            s.state == "working" -> "working"
             s.updatedAt >= startOfToday -> "today"
             s.updatedAt >= startOfToday - 86_400_000L -> "yesterday"
             s.updatedAt >= startOfToday - 6L * 86_400_000L -> "week"
@@ -400,6 +425,7 @@ private fun groupSessions(items: List<SessionSummary>, askingIds: Set<String>): 
 @Composable
 private fun groupLabel(key: String): String = when (key) {
     "needsYou" -> stringResource(R.string.group_needs_you)
+    "pinned" -> stringResource(R.string.group_pinned)
     "working" -> stringResource(R.string.group_working)
     "today" -> stringResource(R.string.group_today)
     "yesterday" -> stringResource(R.string.group_yesterday)
@@ -413,11 +439,18 @@ fun fmtTimeShort(ms: Long): String = runCatching {
 
 fun fmtRelativeTime(ms: Long): String {
     if (ms <= 0L) return ""
-    val diff = System.currentTimeMillis() - ms
+    val diff = (System.currentTimeMillis() - ms).coerceAtLeast(0L)
+    val isAr = Locale.getDefault().language == "ar"
     return when {
-        diff < 60_000L -> "1m"
-        diff < 3_600_000L -> "${diff / 60_000L}m"
-        diff < 86_400_000L -> "${diff / 3_600_000L}h"
+        diff < 45_000L -> if (isAr) "الآن" else "now"
+        diff < 3_600_000L -> {
+            val mins = (diff / 60_000L).coerceAtLeast(1L)
+            if (isAr) "$mins د" else "${mins}m"
+        }
+        diff < 86_400_000L -> {
+            val hrs = (diff / 3_600_000L).coerceAtLeast(1L)
+            if (isAr) "$hrs س" else "${hrs}h"
+        }
         else -> runCatching { SimpleDateFormat("d MMM", Locale.getDefault()).format(Date(ms)) }.getOrDefault("")
     }
 }

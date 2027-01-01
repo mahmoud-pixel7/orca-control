@@ -14,6 +14,8 @@ pub struct UserPrefs {
     #[serde(default)]
     pub pinned_providers: Vec<String>,
     #[serde(default)]
+    pub pinned_sessions: Vec<String>,
+    #[serde(default)]
     pub hidden_providers: Vec<String>,
     /// Agents left out of the lists for choosing one
     #[serde(default)]
@@ -63,6 +65,7 @@ impl Default for UserPrefs {
             theme: default_theme(),
             lang: default_lang(),
             pinned_providers: Vec::new(),
+            pinned_sessions: Vec::new(),
             hidden_providers: Vec::new(),
             hidden_agents: Vec::new(),
             agent_order: Vec::new(),
@@ -116,11 +119,32 @@ pub fn save_prefs(next: UserPrefs) -> Result<UserPrefs, String> {
     let mut guard = store().write();
     cleaned.recent_workspaces = guard.recent_workspaces.clone();
     cleaned.last_workspace = guard.last_workspace.clone();
+    cleaned.pinned_sessions = guard.pinned_sessions.clone();
     cleaned.mobile_remote_enabled = guard.mobile_remote_enabled;
     cleaned.mobile_port = guard.mobile_port;
     *guard = cleaned.clone();
     save_locked(&cleaned)?;
     Ok(cleaned)
+}
+
+pub fn pinned_sessions() -> Vec<String> {
+    store().read().pinned_sessions.clone()
+}
+
+pub fn set_session_pinned(id: &str, pinned: bool) -> Result<Vec<String>, String> {
+    let trimmed = id.trim();
+    if trimmed.is_empty() {
+        return Err("INVALID_SESSION_ID".to_string());
+    }
+    let mut guard = store().write();
+    guard.pinned_sessions.retain(|s| s != trimmed);
+    if pinned {
+        guard.pinned_sessions.insert(0, trimmed.to_string());
+        guard.pinned_sessions.truncate(100);
+    }
+    let out = guard.pinned_sessions.clone();
+    save_locked(&guard)?;
+    Ok(out)
 }
 
 pub fn set_mobile_remote_enabled(enabled: bool) -> Result<u16, String> {
