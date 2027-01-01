@@ -10,6 +10,7 @@ use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant, SystemTime};
 use parking_lot::Mutex;
 use tauri::{AppHandle, Emitter};
@@ -77,6 +78,165 @@ pub fn get_status(force: bool) -> Value {
     cache_get_or_load("orca:status", Duration::from_secs(4), force, load_status)
 }
 
+const CLAUDE_REFRESH_AUTO_COOLDOWN: Duration = Duration::from_secs(10 * 60);
+const CLAUDE_REFRESH_MANUAL_COOLDOWN: Duration = Duration::from_secs(15);
+const CLAUDE_DOCTOR_TIMEOUT: Duration = Duration::from_secs(10);
+
+struct ClaudeRefreshGate {
+    in_flight: bool,
+    last_attempt: Option<Instant>,
+}
+
+static CLAUDE_REFRESH_GATE: OnceLock<Mutex<ClaudeRefreshGate>> = OnceLock::new();
+
+struct ClaudeRefreshGuard;
+
+impl Drop for ClaudeRefreshGuard {
+    fn drop(&mut self) {
+        if let Some(gate) = CLAUDE_REFRESH_GATE.get() {
+            gate.lock().in_flight = false;
+        }
+    }
+}
+
+fn begin_claude_refresh(force: bool) -> Option<ClaudeRefreshGuard> {
+    let gate = CLAUDE_REFRESH_GATE.get_or_init(|| {
+        Mutex::new(ClaudeRefreshGate {
+            in_flight: false,
+            last_attempt: None,
+        })
+    });
+    let mut state = gate.lock();
+    if state.in_flight {
+        return None;
+    }
+    let cooldown = if force {
+        CLAUDE_REFRESH_MANUAL_COOLDOWN
+    } else {
+        CLAUDE_REFRESH_AUTO_COOLDOWN
+    };
+    if state.last_attempt.is_some_and(|at| at.elapsed() < cooldown) {
+        return None;
+    }
+    state.in_flight = true;
+    state.last_attempt = Some(Instant::now());
+    Some(ClaudeRefreshGuard)
+}
+
+/// True when Orca skipped Claude usage because the host's default Claude Code login token expired.
+fn claude_has_stale_system_token(data: &Value) -> bool {
+    let uses_managed = data
+        .pointer("/claude/activeAccountId")
+        .and_then(|v| v.as_str())
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false);
+    if uses_managed {
+        return false;
+    }
+    let Some(rl) = data.pointer("/rateLimits/claude") else {
+        return false;
+    };
+    if rl.get("status").and_then(|v| v.as_str()) == Some("ok") {
+        return false;
+    }
+    let Some(meta) = rl.get("usageMetadata") else {
+        return false;
+    };
+    if meta.get("failureKind").and_then(|v| v.as_str()) != Some("stale-token") {
+        return false;
+    }
+    let provenance_ok = meta
+        .get("authProvenance")
+        .and_then(|v| v.as_str())
+        .map_or(true, |p| p == "system");
+    let runtime_ok = meta
+        .pointer("/attemptedAccount/runtime")
+        .and_then(|v| v.as_str())
+        .map_or(true, |r| r == "host");
+    provenance_ok && runtime_ok
+}
+
+fn claude_credentials_fresh(path: &Path, now_ms: i64) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if meta.len() == 0 || meta.len() > 1024 * 1024 {
+        return false;
+    }
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    let Ok(val) = serde_json::from_str::<Value>(&text) else {
+        return false;
+    };
+    val.pointer("/claudeAiOauth/expiresAt")
+        .and_then(|v| v.as_i64())
+        .is_some_and(|exp| exp > now_ms + 60_000)
+}
+
+/// Runs `claude doctor` silently so Claude Code refreshes its own OAuth credentials file cleanly
+/// without sending any prompt or consuming usage quota.
+fn run_claude_doctor() -> bool {
+    if cfg!(test) {
+        return false;
+    }
+    let Some(exe) = paths::detect_claude_cli() else {
+        return false;
+    };
+    let Ok(mut child) = Command::new(&exe)
+        .arg("doctor")
+        .current_dir(std::env::temp_dir())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+    else {
+        return false;
+    };
+    let deadline = Instant::now() + CLAUDE_DOCTOR_TIMEOUT;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return false;
+                }
+                std::thread::sleep(Duration::from_millis(40));
+            }
+            Err(_) => return false,
+        }
+    }
+}
+
+fn ensure_fresh_claude_credentials() -> bool {
+    let cred_path = paths::claude_credentials_file();
+    if claude_credentials_fresh(&cred_path, orca_rpc::now_ms()) {
+        return true;
+    }
+    let _ = run_claude_doctor();
+    claude_credentials_fresh(&cred_path, orca_rpc::now_ms())
+}
+
+fn spawn_claude_login_refresh() {
+    let Some(guard) = begin_claude_refresh(false) else {
+        return;
+    };
+    std::thread::spawn(move || {
+        let _guard = guard;
+        if ensure_fresh_claude_credentials() {
+            let _ = orca_rpc::runtime_rpc(
+                "accounts.list",
+                json!({ "refreshUsage": true, "refreshStaleUsage": true }),
+                14_000,
+            );
+            cache_invalidate("orca:accounts");
+        }
+    });
+}
+
 pub fn load_accounts(refresh_usage: bool) -> Value {
     // Same request `orca account list` makes, without starting the command line for it
     let direct = orca_rpc::runtime_rpc(
@@ -85,7 +245,26 @@ pub fn load_accounts(refresh_usage: bool) -> Value {
         14_000,
     );
     match direct {
-        Ok(data) => return json!({ "ok": true, "data": data, "error": Value::Null }),
+        Ok(mut data) => {
+            if !cfg!(test) && claude_has_stale_system_token(&data) {
+                if refresh_usage {
+                    if let Some(_guard) = begin_claude_refresh(true) {
+                        if ensure_fresh_claude_credentials() {
+                            if let Ok(fresh) = orca_rpc::runtime_rpc(
+                                "accounts.list",
+                                json!({ "refreshUsage": true, "refreshStaleUsage": true }),
+                                14_000,
+                            ) {
+                                data = fresh;
+                            }
+                        }
+                    }
+                } else {
+                    spawn_claude_login_refresh();
+                }
+            }
+            return json!({ "ok": true, "data": data, "error": Value::Null });
+        }
         Err(err) if err == "ORCA_NOT_RUNNING" => return json!({ "ok": false, "data": {}, "error": err }),
         Err(_) => {}
     }
@@ -726,5 +905,63 @@ mod tests {
         assert!(needs_new_path(r"D:\tools\claude.exe", &new, false, true));
         assert!(!needs_new_path("", &new, false, true));
         assert!(needs_new_path("", &new, false, false));
+    }
+
+    #[test]
+    fn stale_claude_system_token_detection_and_cred_freshness() {
+        let stale = json!({
+            "claude": { "activeAccountId": null },
+            "rateLimits": {
+                "claude": {
+                    "status": "error",
+                    "usageMetadata": {
+                        "failureKind": "stale-token",
+                        "authProvenance": "system",
+                        "attemptedAccount": { "runtime": "host" }
+                    }
+                }
+            }
+        });
+        assert!(claude_has_stale_system_token(&stale));
+
+        let managed = json!({
+            "claude": { "activeAccountId": "acct-1" },
+            "rateLimits": stale["rateLimits"]
+        });
+        assert!(!claude_has_stale_system_token(&managed));
+
+        let wsl = json!({
+            "claude": { "activeAccountId": null },
+            "rateLimits": {
+                "claude": {
+                    "status": "error",
+                    "usageMetadata": {
+                        "failureKind": "stale-token",
+                        "authProvenance": "system",
+                        "attemptedAccount": { "runtime": "wsl" }
+                    }
+                }
+            }
+        });
+        assert!(!claude_has_stale_system_token(&wsl));
+
+        let missing = json!({
+            "claude": { "activeAccountId": null },
+            "rateLimits": {
+                "claude": {
+                    "status": "error",
+                    "usageMetadata": { "failureKind": "missing-credentials" }
+                }
+            }
+        });
+        assert!(!claude_has_stale_system_token(&missing));
+
+        let path = std::env::temp_dir().join(format!("orca-claude-cred-test-{}.json", std::process::id()));
+        let now: i64 = 1_800_000_000_000;
+        std::fs::write(&path, json!({ "claudeAiOauth": { "expiresAt": now + 120_000 } }).to_string()).unwrap();
+        assert!(claude_credentials_fresh(&path, now));
+        std::fs::write(&path, json!({ "claudeAiOauth": { "expiresAt": now + 30_000 } }).to_string()).unwrap();
+        assert!(!claude_credentials_fresh(&path, now));
+        let _ = std::fs::remove_file(&path);
     }
 }

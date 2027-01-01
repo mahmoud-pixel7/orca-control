@@ -85,27 +85,38 @@ pub fn claude_credentials_file() -> PathBuf {
     home_dir().join(".claude").join(".credentials.json")
 }
 
-/// Locates Claude Desktop's local `plan-usage-history.json` files (empty in unit tests).
-pub fn claude_usage_history_files() -> Vec<PathBuf> {
+pub fn claude_config_file() -> PathBuf {
+    home_dir().join(".claude.json")
+}
+
+fn claude_desktop_data_files(filename: &str) -> Vec<PathBuf> {
     if cfg!(test) {
         return Vec::new();
     }
     let mut files = Vec::new();
     if let Ok(entries) = std::fs::read_dir(local_app_data().join("Claude-Data")) {
         for entry in entries.flatten() {
-            let candidate = entry.path().join("plan-usage-history.json");
+            let candidate = entry.path().join(filename);
             if candidate.is_file() {
                 files.push(candidate);
             }
         }
     }
-    let roaming_candidate = roaming_app_data()
-        .join("Claude")
-        .join("plan-usage-history.json");
+    let roaming_candidate = roaming_app_data().join("Claude").join(filename);
     if roaming_candidate.is_file() {
         files.push(roaming_candidate);
     }
     files
+}
+
+/// Locates Claude Desktop's local `plan-usage-history.json` files (empty in unit tests).
+pub fn claude_usage_history_files() -> Vec<PathBuf> {
+    claude_desktop_data_files("plan-usage-history.json")
+}
+
+/// Locates Claude Desktop's local `ccd-limit-auto-resume.json` files (empty in unit tests).
+pub fn claude_auto_resume_files() -> Vec<PathBuf> {
+    claude_desktop_data_files("ccd-limit-auto-resume.json")
 }
 
 pub fn opencode_db() -> PathBuf {

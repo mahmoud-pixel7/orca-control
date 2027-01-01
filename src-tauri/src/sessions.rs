@@ -3494,6 +3494,7 @@ pub fn build_app_state(force: bool) -> Value {
 
     let limits = crate::limits::with_saved_readings(
         crate::limits::build_dynamic_limits(&accounts, &installed_rows, orca_running, &prefs),
+        crate::limits::extract_claude_org_hint(&accounts),
     );
     let diagnostics = crate::orca_control::check_agent_paths();
     let mut pending_prompts = if orca_running {

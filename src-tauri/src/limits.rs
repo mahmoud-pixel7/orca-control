@@ -203,40 +203,150 @@ fn codex_local_fallback() -> Option<Value> {
     None
 }
 
-/// Allow two five-minute samples plus a small delay before marking a reading stale.
-const CLAUDE_READING_FRESH_MS: i64 = 12 * 60 * 1000;
+/// Claude Desktop usually writes a usage sample every 15 minutes; allow one interval plus a buffer
+/// before marking a reading stale.
+const CLAUDE_READING_FRESH_MS: i64 = 20 * 60 * 1000;
 const CLAUDE_USAGE_MAX_BYTES: u64 = 16 * 1024 * 1024;
+const CLAUDE_SESSION_RESET_HORIZON_MS: i64 = 6 * 60 * 60 * 1000;
 
 #[derive(Debug, Clone, PartialEq)]
 struct ClaudeDesktopSample {
     timestamp_ms: i64,
     session_used: Option<f64>,
     weekly_used: Option<f64>,
+    session_resets_at: Option<i64>,
 }
 
-/// Reads the signed-in Claude org ID and subscription plan from `~/.claude/.credentials.json`
-/// without retaining any secret token.
-fn read_claude_account_identity(path: &Path) -> Option<(String, Option<String>)> {
+fn format_claude_plan(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let stripped = trimmed
+        .strip_prefix("claude_")
+        .or_else(|| trimmed.strip_prefix("claude-"))
+        .or_else(|| trimmed.strip_prefix("CLAUDE_"))
+        .or_else(|| trimmed.strip_prefix("CLAUDE-"))
+        .unwrap_or(trimmed)
+        .trim();
+    if stripped.is_empty() {
+        None
+    } else {
+        Some(agent_display_name(stripped))
+    }
+}
+
+fn read_json_bounded(path: &Path, max_bytes: u64) -> Option<Value> {
     let meta = std::fs::metadata(path).ok()?;
-    if meta.len() > 1024 * 1024 {
+    if meta.len() == 0 || meta.len() > max_bytes {
         return None;
     }
     let text = std::fs::read_to_string(path).ok()?;
-    let val: Value = serde_json::from_str(&text).ok()?;
-    let oauth = val.get("claudeAiOauth")?.as_object()?;
-    let org = oauth
-        .get("organizationUuid")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())?
-        .to_string();
-    let plan = oauth
-        .get("subscriptionType")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(agent_display_name);
-    Some((org, plan))
+    serde_json::from_str(&text).ok()
+}
+
+/// Reads the signed-in Claude org ID and subscription plan from `~/.claude/.credentials.json`,
+/// falling back to `~/.claude.json` (`oauthAccount`) and Orca's reported org UUID, without
+/// retaining any secret token.
+fn read_claude_account_identity(
+    creds_path: &Path,
+    config_path: &Path,
+    orca_org_hint: Option<&str>,
+) -> Option<(String, Option<String>)> {
+    let mut org: Option<String> = None;
+    let mut plan: Option<String> = None;
+
+    if let Some(val) = read_json_bounded(creds_path, CLAUDE_USAGE_MAX_BYTES) {
+        if let Some(oauth) = val.get("claudeAiOauth").and_then(|v| v.as_object()) {
+            org = oauth
+                .get("organizationUuid")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            plan = oauth
+                .get("subscriptionType")
+                .and_then(|v| v.as_str())
+                .and_then(format_claude_plan);
+        }
+    }
+
+    if org.is_none() || plan.is_none() {
+        if let Some(val) = read_json_bounded(config_path, CLAUDE_USAGE_MAX_BYTES) {
+            if let Some(account) = val.get("oauthAccount").and_then(|v| v.as_object()) {
+                if org.is_none() {
+                    org = account
+                        .get("organizationUuid")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                }
+                if plan.is_none() {
+                    plan = account
+                        .get("subscriptionType")
+                        .or_else(|| account.get("organizationType"))
+                        .and_then(|v| v.as_str())
+                        .and_then(format_claude_plan);
+                }
+            }
+        }
+    }
+
+    if org.is_none() {
+        org = orca_org_hint
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+    }
+
+    Some((org?, plan))
+}
+
+/// Reads an upcoming 5-hour session reset timestamp from Claude Desktop's `ccd-limit-auto-resume.json`
+/// for the matching organization, if one is armed for the current window.
+fn latest_claude_desktop_session_reset(
+    files: &[PathBuf],
+    expected_org: &str,
+    sample_t: i64,
+    now: i64,
+) -> Option<i64> {
+    let suffix = format!("/{expected_org}");
+    let mut best: Option<i64> = None;
+    for path in files {
+        let Some(root) = read_json_bounded(path, 1024 * 1024) else {
+            continue;
+        };
+        let Some(windows) = root.get("windows").and_then(|v| v.as_object()) else {
+            continue;
+        };
+        for (acct_org_key, sessions) in windows {
+            if acct_org_key != expected_org && !acct_org_key.ends_with(&suffix) {
+                continue;
+            }
+            let Some(session_map) = sessions.as_object() else {
+                continue;
+            };
+            for entry in session_map.values() {
+                let Some(mut resets_at) = entry.get("resetsAt").and_then(|v| v.as_i64()) else {
+                    continue;
+                };
+                if resets_at > 0 && resets_at < 100_000_000_000 {
+                    resets_at = resets_at.saturating_mul(1000);
+                }
+                if resets_at <= sample_t
+                    || resets_at <= now
+                    || resets_at.saturating_sub(sample_t) > CLAUDE_SESSION_RESET_HORIZON_MS
+                {
+                    continue;
+                }
+                if best.map_or(true, |b| resets_at > b) {
+                    best = Some(resets_at);
+                }
+            }
+        }
+    }
+    best
 }
 
 /// Picks the newest Claude Desktop usage sample for the exact `expected_org`.
@@ -248,16 +358,7 @@ fn latest_claude_desktop_sample(
 ) -> Option<ClaudeDesktopSample> {
     let mut best: Option<ClaudeDesktopSample> = None;
     for path in files {
-        let Ok(meta) = std::fs::metadata(path) else {
-            continue;
-        };
-        if meta.len() == 0 || meta.len() > CLAUDE_USAGE_MAX_BYTES {
-            continue;
-        }
-        let Ok(text) = std::fs::read_to_string(path) else {
-            continue;
-        };
-        let Ok(root) = serde_json::from_str::<Value>(&text) else {
+        let Some(root) = read_json_bounded(path, CLAUDE_USAGE_MAX_BYTES) else {
             continue;
         };
         let Some(samples) = root.get("samples").and_then(|v| v.as_array()) else {
@@ -292,6 +393,7 @@ fn latest_claude_desktop_sample(
                     timestamp_ms: t,
                     session_used,
                     weekly_used,
+                    session_resets_at: None,
                 });
             }
         }
@@ -305,22 +407,47 @@ fn latest_claude_desktop_sample(
     Some(sample)
 }
 
-fn claude_desktop_reading(now: i64, max_age_ms: Option<i64>) -> Option<(ClaudeDesktopSample, Option<String>)> {
+pub fn extract_claude_org_hint(accounts: &Value) -> Option<&str> {
+    if accounts.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+        return None;
+    }
+    accounts
+        .pointer("/data/claude/systemDefaultOrganizationUuid")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn claude_desktop_reading(
+    now: i64,
+    max_age_ms: Option<i64>,
+    orca_org_hint: Option<&str>,
+) -> Option<(ClaudeDesktopSample, Option<String>)> {
     let files = paths::claude_usage_history_files();
     if files.is_empty() {
         return None;
     }
-    let (org, plan) = read_claude_account_identity(&paths::claude_credentials_file())?;
-    let sample = latest_claude_desktop_sample(&files, &org, now, max_age_ms)?;
+    let (org, plan) = read_claude_account_identity(
+        &paths::claude_credentials_file(),
+        &paths::claude_config_file(),
+        orca_org_hint,
+    )?;
+    let mut sample = latest_claude_desktop_sample(&files, &org, now, max_age_ms)?;
+    sample.session_resets_at = latest_claude_desktop_session_reset(
+        &paths::claude_auto_resume_files(),
+        &org,
+        sample.timestamp_ms,
+        now,
+    );
     Some((sample, plan))
 }
 
-fn claude_desktop_window(used: Option<f64>, minutes: i64) -> Value {
+fn claude_desktop_window(used: Option<f64>, minutes: i64, resets_at: Option<i64>) -> Value {
     match used {
         Some(u) => json!({
             "usedPercent": u,
             "windowMinutes": minutes,
-            "resetsAt": Value::Null,
+            "resetsAt": resets_at,
             "resetDescription": Value::Null,
         }),
         None => Value::Null,
@@ -452,6 +579,7 @@ pub fn build_dynamic_limits(
     }
 
     let now = now_ms();
+    let claude_org_hint = extract_claude_org_hint(accounts);
     let claude_uses_managed = data
         .pointer("/claude/activeAccountId")
         .and_then(|v| v.as_str())
@@ -515,10 +643,10 @@ pub fn build_dynamic_limits(
             let mut updated_at = raw_obj.and_then(|o| o.get("updatedAt")).and_then(|v| v.as_i64());
             let mut source = "orca";
             if key == "claude" && !claude_uses_managed {
-                if let Some((sample, _)) = claude_desktop_reading(now, Some(CLAUDE_READING_FRESH_MS)) {
+                if let Some((sample, _)) = claude_desktop_reading(now, Some(CLAUDE_READING_FRESH_MS), claude_org_hint) {
                     if sample.timestamp_ms > updated_at.unwrap_or(0) {
-                        let mut next_s = claude_desktop_window(sample.session_used, 300);
-                        let mut next_w = claude_desktop_window(sample.weekly_used, 10080);
+                        let mut next_s = claude_desktop_window(sample.session_used, 300, sample.session_resets_at);
+                        let mut next_w = claude_desktop_window(sample.weekly_used, 10080, None);
                         carry_resets_if_valid(&mut next_s, &session, sample.timestamp_ms, now);
                         carry_resets_if_valid(&mut next_w, &weekly, sample.timestamp_ms, now);
                         if !next_s.is_null() {
@@ -601,13 +729,13 @@ pub fn build_dynamic_limits(
                 && !claude_uses_managed
                 && matches!(status_code, "unavailable" | "fetching" | "after_run" | "network" | "orca_down")
             {
-                claude_desktop_reading(now, Some(CLAUDE_READING_FRESH_MS))
+                claude_desktop_reading(now, Some(CLAUDE_READING_FRESH_MS), claude_org_hint)
             } else {
                 None
             };
             if let Some((sample, creds_plan)) = desktop_live {
-                let mut next_s = claude_desktop_window(sample.session_used, 300);
-                let mut next_w = claude_desktop_window(sample.weekly_used, 10080);
+                let mut next_s = claude_desktop_window(sample.session_used, 300, sample.session_resets_at);
+                let mut next_w = claude_desktop_window(sample.weekly_used, 10080, None);
                 carry_resets_if_valid(&mut next_s, &session, sample.timestamp_ms, now);
                 carry_resets_if_valid(&mut next_w, &weekly, sample.timestamp_ms, now);
                 let plan = raw_obj
@@ -681,12 +809,12 @@ fn saved_file() -> PathBuf {
 
 /// Shows the last reading of a provider whose limits cannot be read right now, for the screen only:
 /// decisions about waiting or switching agents never rest on it.
-pub fn with_saved_readings(limits: Value) -> Value {
+pub fn with_saved_readings(limits: Value, orca_org_hint: Option<&str>) -> Value {
     let mut saved = SAVED
         .get_or_init(|| Mutex::new(crate::storage::load_json(&saved_file()).unwrap_or_default()))
         .lock();
     let now = now_ms();
-    let claude_stale_desktop = claude_desktop_reading(now, None);
+    let claude_stale_desktop = claude_desktop_reading(now, None, orca_org_hint);
     let (limits, changed) = merge_saved_at(limits, &mut saved, now, claude_stale_desktop);
     if changed {
         if let Ok(body) = serde_json::to_string(&*saved) {
@@ -749,8 +877,8 @@ fn merge_saved_at(
             if id == "claude" && p.get("managedAccount") != Some(&json!(true)) {
                 if let Some((ref sample, ref creds_plan)) = claude_desktop_any {
                     if sample.timestamp_ms > saved_at && sample.timestamp_ms > cur_at {
-                        let mut next_s = claude_desktop_window(sample.session_used, 300);
-                        let mut next_w = claude_desktop_window(sample.weekly_used, 10080);
+                        let mut next_s = claude_desktop_window(sample.session_used, 300, sample.session_resets_at);
+                        let mut next_w = claude_desktop_window(sample.weekly_used, 10080, None);
                         if let Some(ref last) = saved_entry {
                             carry_resets_if_valid(&mut next_s, &last["session"], sample.timestamp_ms, now);
                             carry_resets_if_valid(&mut next_w, &last["weekly"], sample.timestamp_ms, now);
@@ -856,7 +984,7 @@ mod tests {
         assert_eq!(fresh.timestamp_ms, now - 3 * 60_000);
 
         // Stale past max_age_ms is rejected for live mode, accepted when max_age_ms is None
-        let later = fresh.timestamp_ms + 12 * 60_000;
+        let later = fresh.timestamp_ms + CLAUDE_READING_FRESH_MS;
         let fresh_at = |at| latest_claude_desktop_sample(std::slice::from_ref(&path), "org-a", at, Some(CLAUDE_READING_FRESH_MS));
         assert!(fresh_at(later - 1).is_some());
         assert!(fresh_at(later).is_none());
@@ -869,9 +997,58 @@ mod tests {
     }
 
     #[test]
+    fn claude_identity_falls_back_to_config_and_orca_org_and_reads_session_reset() {
+        let dir = std::env::temp_dir().join(format!("orca-claude-id-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let creds = dir.join(".credentials.json");
+        let cfg = dir.join(".claude.json");
+        let auto_resume = dir.join("ccd-limit-auto-resume.json");
+
+        // Credentials without organizationUuid or subscriptionType (real-world shape after token write)
+        std::fs::write(&creds, json!({
+            "claudeAiOauth": { "accessToken": "x", "refreshToken": "y", "expiresAt": 123 }
+        }).to_string()).unwrap();
+        std::fs::write(&cfg, json!({
+            "oauthAccount": { "organizationUuid": "org-from-config", "organizationType": "claude_pro" }
+        }).to_string()).unwrap();
+
+        let (org, plan) = read_claude_account_identity(&creds, &cfg, Some("org-from-orca")).unwrap();
+        assert_eq!(org, "org-from-config");
+        assert_eq!(plan.as_deref(), Some("Pro"));
+
+        // Falls back to Orca org when both local files lack it
+        let missing = dir.join("missing.json");
+        let (org2, plan2) = read_claude_account_identity(&creds, &missing, Some("org-from-orca")).unwrap();
+        assert_eq!(org2, "org-from-orca");
+        assert_eq!(plan2, None);
+
+        // Reads 5-hour session reset from ccd-limit-auto-resume.json only for matching org & valid horizon
+        let now: i64 = 1_800_000_000_000;
+        let sample_t = now - 5 * 60_000;
+        let reset_sec = (now + 30 * 60_000) / 1000;
+        let weekly_sec = (now + 2 * 86_400_000) / 1000;
+        std::fs::write(&auto_resume, json!({
+            "windows": {
+                "acct-1/org-from-config": {
+                    "local_a": { "resetsAt": reset_sec, "armed": true },
+                    "local_far": { "resetsAt": weekly_sec, "armed": true }
+                },
+                "acct-2/other-org": {
+                    "local_b": { "resetsAt": reset_sec + 60, "armed": true }
+                }
+            }
+        }).to_string()).unwrap();
+        assert_eq!(
+            latest_claude_desktop_session_reset(&[auto_resume], "org-from-config", sample_t, now),
+            Some(reset_sec * 1000)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn claude_keeps_sample_time_when_refresh_fails_and_recovers_on_new_reading() {
         let now = 1_800_000_000_000_i64;
-        let at = now - 12 * 60_000;
+        let at = now - CLAUDE_READING_FRESH_MS;
         let mut saved = Map::new();
         let failed = claude(json!({
             "status": "error", "usageMetadata": { "failureKind": "stale-token" },
@@ -879,7 +1056,7 @@ mod tests {
         }));
         assert!(failed["updatedAt"].is_null());
         let desktop = ClaudeDesktopSample {
-            timestamp_ms: at, session_used: Some(2.0), weekly_used: Some(64.0),
+            timestamp_ms: at, session_used: Some(2.0), weekly_used: Some(64.0), session_resets_at: None,
         };
         let (shown, _) = merge_saved_at(
             json!({ "providers": [failed] }), &mut saved, now, Some((desktop, None)),
