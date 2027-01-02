@@ -397,6 +397,37 @@ data class FolderListing(
     val folders: List<FolderEntry>,
 )
 
+data class WorkspaceSourceCount(
+    val id: String,
+    val count: Int,
+)
+
+data class WorkspaceProjectItem(
+    val path: String,
+    val name: String,
+    val parent: String,
+    val sources: List<String>,
+    val sourceTimes: Map<String, Long>,
+    val lastUsedAt: Long,
+    val appRank: Int? = null,
+)
+
+data class HiddenWorkspaceItem(
+    val path: String,
+    val name: String,
+    val parent: String,
+)
+
+data class WorkspaceCatalog(
+    val current: String = "",
+    val home: String = "",
+    val sourceMode: String = "all",
+    val sourceAgents: List<String> = emptyList(),
+    val sources: List<WorkspaceSourceCount> = emptyList(),
+    val items: List<WorkspaceProjectItem> = emptyList(),
+    val hidden: List<HiddenWorkspaceItem> = emptyList(),
+)
+
 object OrcaParsers {
     fun parsePairingQr(raw: String): PairingQrPayload? = runCatching {
         val obj = JSONObject(raw.trim())
@@ -699,6 +730,54 @@ object OrcaParsers {
             FolderEntry(f.optString("name"), f.optString("path"))
         }.filter { it.path.isNotEmpty() },
     )
+
+    fun parseWorkspaceCatalog(obj: JSONObject): WorkspaceCatalog {
+        val sources = obj.optJSONArray("sources").mapObjects { s ->
+            WorkspaceSourceCount(
+                id = s.optString("id"),
+                count = s.optInt("count", 0),
+            )
+        }.filter { it.id.isNotEmpty() }
+
+        val items = obj.optJSONArray("items").mapObjects { it ->
+            val stMap = mutableMapOf<String, Long>()
+            it.optJSONObject("sourceTimes")?.let { st ->
+                val keys = st.keys()
+                while (keys.hasNext()) {
+                    val k = keys.next()
+                    stMap[k] = st.optLong(k, 0L)
+                }
+            }
+            val rank = if (it.has("appRank") && !it.isNull("appRank")) it.optInt("appRank", -1).takeIf { r -> r >= 0 } else null
+            WorkspaceProjectItem(
+                path = it.optString("path", ""),
+                name = it.optString("name", ""),
+                parent = it.optString("parent", ""),
+                sources = it.optJSONArray("sources").toStringList(),
+                sourceTimes = stMap,
+                lastUsedAt = it.optLong("lastUsedAt", 0L),
+                appRank = rank,
+            )
+        }.filter { it.path.isNotEmpty() }
+
+        val hidden = obj.optJSONArray("hidden").mapObjects { h ->
+            HiddenWorkspaceItem(
+                path = h.optString("path", ""),
+                name = h.optString("name", ""),
+                parent = h.optString("parent", ""),
+            )
+        }.filter { it.path.isNotEmpty() }
+
+        return WorkspaceCatalog(
+            current = obj.optString("current", ""),
+            home = obj.optString("home", ""),
+            sourceMode = obj.optString("sourceMode", "all").ifBlank { "all" },
+            sourceAgents = obj.optJSONArray("sourceAgents").toStringList(),
+            sources = sources,
+            items = items,
+            hidden = hidden,
+        )
+    }
 
     fun parseUploadedAttachment(obj: JSONObject): UploadedAttachment = UploadedAttachment(
         path = obj.optString("path", ""),

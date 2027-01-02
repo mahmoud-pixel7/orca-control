@@ -88,6 +88,7 @@ fun OrcaApp(
     val outbox by viewModel.outbox.collectAsStateWithLifecycle()
     val models by viewModel.models.collectAsStateWithLifecycle()
     val folders by viewModel.folders.collectAsStateWithLifecycle()
+    val workspaces by viewModel.workspaces.collectAsStateWithLifecycle()
     val permissions by viewModel.permissions.collectAsStateWithLifecycle()
     val pcVoiceStatus by viewModel.pcVoiceStatus.collectAsStateWithLifecycle()
     val pairingBusy by viewModel.pairingBusy.collectAsStateWithLifecycle()
@@ -267,6 +268,7 @@ fun OrcaApp(
                         sessions = sessions,
                         models = models,
                         folders = folders,
+                        workspaces = workspaces,
                         prefs = prefs,
                         connection = connection,
                         pcVoiceStatus = pcVoiceStatus,
@@ -274,6 +276,11 @@ fun OrcaApp(
                         initialDraft = draft,
                         onEnsureModels = { viewModel.ensureModels(it) },
                         onBrowseFolders = { viewModel.browseFolders(it) },
+                        onLoadWorkspaces = { viewModel.loadWorkspaces(it) },
+                        onSetWorkspaceSources = viewModel::setWorkspaceSources,
+                        onHideWorkspace = viewModel::hideWorkspace,
+                        onUnhideWorkspace = viewModel::unhideWorkspace,
+                        onClearHiddenWorkspaces = viewModel::clearHiddenWorkspaces,
                         onLaunchSingle = { a, ws, pr, m, e, atts -> viewModel.launchNewSession(a, ws, pr, m, e, atts, ::openChat) },
                         onCreateRoom = { p, ws, pr, mode, auto, atts -> viewModel.createNewRoom(p, ws, pr, mode, auto, atts, ::openChat) },
                         onUploadAttachment = viewModel::uploadAttachment,

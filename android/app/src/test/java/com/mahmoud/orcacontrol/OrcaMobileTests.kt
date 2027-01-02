@@ -147,4 +147,51 @@ class OrcaMobileTests {
         assertEquals(1, detail.items.first().ideas.size)
         assertEquals(true, detail.items.first().ideas.first().leadAgrees)
     }
+
+    @Test
+    fun workspaceCatalogParserHandlesSourcesAndHiddenItems() {
+        val sample = JSONObject(
+            """
+            {
+              "current": "C:\\Users\\Mahmoud\\Downloads\\Orca",
+              "home": "C:\\Users\\Mahmoud",
+              "sourceMode": "agents",
+              "sourceAgents": ["codex", "claude"],
+              "sources": [
+                { "id": "app", "count": 2 },
+                { "id": "codex", "count": 5 },
+                { "id": "claude", "count": 3 }
+              ],
+              "items": [
+                {
+                  "path": "C:\\Users\\Mahmoud\\Downloads\\Orca",
+                  "name": "Orca",
+                  "parent": "~\\Downloads",
+                  "sources": ["app", "codex"],
+                  "sourceTimes": { "app": 2000, "codex": 1500 },
+                  "lastUsedAt": 2000,
+                  "appRank": 0
+                }
+              ],
+              "hidden": [
+                {
+                  "path": "C:\\Users\\Mahmoud\\Downloads\\Old",
+                  "name": "Old",
+                  "parent": "~\\Downloads"
+                }
+              ]
+            }
+            """.trimIndent(),
+        )
+        val cat = OrcaParsers.parseWorkspaceCatalog(sample)
+        assertEquals("agents", cat.sourceMode)
+        assertEquals(listOf("codex", "claude"), cat.sourceAgents)
+        assertEquals(3, cat.sources.size)
+        assertEquals(1, cat.items.size)
+        assertEquals("Orca", cat.items.first().name)
+        assertEquals(2000L, cat.items.first().sourceTimes["app"])
+        assertEquals(0, cat.items.first().appRank)
+        assertEquals(1, cat.hidden.size)
+        assertEquals("Old", cat.hidden.first().name)
+    }
 }

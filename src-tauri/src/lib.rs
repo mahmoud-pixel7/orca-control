@@ -18,6 +18,7 @@ mod sqlite_win;
 mod storage;
 mod turns;
 mod visuals;
+mod workspaces;
 
 use crate::auto_continue::AutoContinueInput;
 use crate::orca_rpc::CREATE_NO_WINDOW;
@@ -546,52 +547,58 @@ async fn get_home_path() -> String {
     paths::home_dir().to_string_lossy().to_string()
 }
 
-/// Opens Windows' native folder picker dialog without requiring extra crates.
+/// Opens Windows' modern native File Explorer folder picker (`IFileOpenDialog` + `FOS_PICKFOLDERS`).
 #[tauri::command]
-async fn pick_folder(initial: Option<String>) -> Result<Option<String>, String> {
+async fn pick_folder(window: tauri::WebviewWindow, initial: Option<String>) -> Result<Option<String>, String> {
+    let owner_hwnd: isize = window.hwnd().map(|h| h.0 as isize).unwrap_or(0);
+    tokio::task::spawn_blocking(move || workspaces::pick_folder_native(owner_hwnd, initial))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn get_workspaces(force: Option<bool>) -> Result<Value, String> {
+    let f = force.unwrap_or(false);
+    tokio::task::spawn_blocking(move || workspaces::list_workspaces(f))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn hide_workspace(path: String) -> Result<Value, String> {
     tokio::task::spawn_blocking(move || {
-        let init_dir = initial
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-            .map(paths::expand_workspace_path)
-            .filter(|p| p.is_dir())
-            .unwrap_or_else(paths::home_dir);
-        let init_esc = init_dir
-            .to_string_lossy()
-            .replace('\'', "''");
-        let ps = format!(
-            r#"
-[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
-Add-Type -AssemblyName System.Windows.Forms
-$dlg = New-Object System.Windows.Forms.FolderBrowserDialog
-$dlg.UseDescriptionForTitle = $true
-$dlg.Description = 'Select workspace folder'
-$dlg.SelectedPath = '{init_esc}'
-$dlg.ShowNewFolderButton = $true
-$owner = New-Object System.Windows.Forms.Form
-$owner.TopMost = $true
-$res = $dlg.ShowDialog($owner)
-$owner.Dispose()
-if ($res -eq [System.Windows.Forms.DialogResult]::OK) {{
-    Write-Output $dlg.SelectedPath
-}}
-"#
-        );
-        let output = Command::new("powershell.exe")
-            .args(["-NoProfile", "-STA", "-Command", &ps])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .creation_flags(CREATE_NO_WINDOW)
-            .output()
-            .map_err(|e| e.to_string())?;
-        let chosen = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        if chosen.is_empty() {
-            Ok(None)
-        } else {
-            prefs::remember_workspace(&chosen);
-            Ok(Some(chosen))
-        }
+        prefs::hide_workspace(&path)?;
+        Ok(workspaces::list_workspaces(true))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn unhide_workspace(path: String) -> Result<Value, String> {
+    tokio::task::spawn_blocking(move || {
+        prefs::unhide_workspace(&path)?;
+        Ok(workspaces::list_workspaces(true))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn clear_hidden_workspaces() -> Result<Value, String> {
+    tokio::task::spawn_blocking(|| {
+        prefs::clear_hidden_workspaces()?;
+        Ok(workspaces::list_workspaces(true))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn set_workspace_sources(mode: String, agents: Vec<String>) -> Result<Value, String> {
+    tokio::task::spawn_blocking(move || {
+        prefs::set_workspace_sources(&mode, agents)?;
+        Ok(workspaces::list_workspaces(true))
     })
     .await
     .map_err(|e| e.to_string())?
@@ -1569,6 +1576,11 @@ pub fn run() {
             open_link,
             close_app,
             pick_folder,
+            get_workspaces,
+            hide_workspace,
+            unhide_workspace,
+            clear_hidden_workspaces,
+            set_workspace_sources,
             set_active_chat,
             test_notification,
             mobile_status,

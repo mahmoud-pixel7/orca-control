@@ -1537,12 +1537,38 @@ fn dispatch_command(cmd: &str, args: &Value) -> Result<Value, (u16, String)> {
             let path = req_str(args, "path")?;
             sessions::read_session_file(id, path).map_err(|e| (404, e))
         }
+        "get_workspaces" => {
+            let force = arg_bool(args, "force").unwrap_or(false);
+            Ok(crate::workspaces::list_workspaces(force))
+        }
+        "hide_workspace" => {
+            let path = req_str(args, "path")?;
+            prefs::hide_workspace(path).map_err(map_err)?;
+            Ok(crate::workspaces::list_workspaces(true))
+        }
+        "unhide_workspace" => {
+            let path = req_str(args, "path")?;
+            prefs::unhide_workspace(path).map_err(map_err)?;
+            Ok(crate::workspaces::list_workspaces(true))
+        }
+        "clear_hidden_workspaces" => {
+            prefs::clear_hidden_workspaces().map_err(map_err)?;
+            Ok(crate::workspaces::list_workspaces(true))
+        }
+        "set_workspace_sources" => {
+            let mode = arg_str(args, "mode").unwrap_or("all");
+            let agents: Vec<String> = args
+                .get("agents")
+                .and_then(|v| serde_json::from_value(v.clone()).ok())
+                .unwrap_or_default();
+            prefs::set_workspace_sources(mode, agents).map_err(map_err)?;
+            Ok(crate::workspaces::list_workspaces(true))
+        }
         _ => Err((404, format!("Unknown command: {cmd}"))),
     }
 }
 
 fn list_folders(requested: Option<&str>) -> Value {
-    let p = prefs::get_prefs();
     let target = requested
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -1586,7 +1612,7 @@ fn list_folders(requested: Option<&str>) -> Value {
         "current": clean_target.to_string_lossy().to_string(),
         "parent": parent,
         "home": paths::home_dir().to_string_lossy().to_string(),
-        "recent": p.recent_workspaces,
+        "recent": crate::workspaces::visible_recent_workspaces(),
         "drives": drives,
         "folders": folders.into_iter().map(|(name, path)| json!({ "name": name, "path": path })).collect::<Vec<_>>(),
     })

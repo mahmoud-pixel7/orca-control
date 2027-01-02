@@ -6,9 +6,11 @@ function closePopover() {
   if (!S.popover) return;
   const anchor = S.popover.anchor;
   S.popover = null;
-  $('#popover').hidden = true;
+  const pop = $('#popover');
+  pop.hidden = true;
+  pop.classList.remove('folder-pop');
   $('#popBack').hidden = true;
-  if (anchor && anchor.isConnected && $('#popover').contains(document.activeElement)) anchor.focus();
+  if (anchor && anchor.isConnected && pop.contains(document.activeElement)) anchor.focus();
 }
 
 function openPopover(anchor, kind, arg) {
@@ -18,15 +20,9 @@ function openPopover(anchor, kind, arg) {
   renderPopover();
 }
 
-function renderPopover() {
-  const p = S.popover;
-  if (!p) return;
-  const html = PANELS[p.kind](p);
-  if (!html) return closePopover();
+function positionPopover(p) {
   const pop = $('#popover');
-  pop.hidden = false;
-  $('#popBack').hidden = false;
-  paint(pop, html);
+  if (!pop || !p) return;
   const w = pop.offsetWidth;
   const h = pop.offsetHeight;
   const start = S.lang === 'ar' ? p.rect.right - w : p.rect.left;
@@ -35,6 +31,19 @@ function renderPopover() {
   const top = below + h > innerHeight - 10 ? Math.max(10, p.rect.top - h - 6) : below;
   pop.style.left = `${Math.round(left)}px`;
   pop.style.top = `${Math.round(top)}px`;
+}
+
+function renderPopover() {
+  const p = S.popover;
+  if (!p) return;
+  const html = PANELS[p.kind](p);
+  if (!html) return closePopover();
+  const pop = $('#popover');
+  pop.classList.toggle('folder-pop', p.kind === 'folder');
+  pop.hidden = false;
+  $('#popBack').hidden = false;
+  paint(pop, html);
+  positionPopover(p);
 }
 
 /** Loads an agent's models, then redraws the panel if it is still the same one. */
@@ -197,12 +206,41 @@ const PANELS = {
     );
   },
 
-  folder() {
-    const recent = ((S.prefs && S.prefs.recentWorkspaces) || []).filter((f) => f !== S.workspace).slice(0, 6);
+  folder(p) {
+    if (!p.draft) {
+      p.draft = { loading: !S.workspaces, query: '', showHidden: false };
+      invoke('get_workspaces', { force: false })
+        .then((res) => {
+          S.workspaces = res;
+          if (S.prefs && res) {
+            S.prefs.workspaceSourceMode = res.sourceMode || 'all';
+            S.prefs.workspaceSourceAgents = res.sourceAgents || [];
+          }
+          p.draft.loading = false;
+          if (S.popover === p) {
+            if ($('#folderBody')) {
+              renderFolderBody(p);
+              renderFolderControls(p);
+              positionPopover(p);
+            } else {
+              renderPopover();
+            }
+          }
+        })
+        .catch(() => {
+          p.draft.loading = false;
+          if (S.popover === p) renderPopover();
+        });
+    }
     return (
-      `<h2>${esc(t('folderTitle'))}</h2><input class="input" id="folderInput" data-focus="folderInput" dir="ltr" spellcheck="false" aria-label="${esc(t('folderTitle'))}" value="${esc(S.workspace)}">` +
-      (recent.length ? `<h3>${esc(t('recentFolders'))}</h3><div class="menu">${recent.map((f) => `<button data-folder="${esc(f)}" title="${esc(f)}" type="button">${IC.folder}<span dir="ltr">${esc(folderName(f))}</span></button>`).join('')}</div>` : '') +
-      `<button class="btn sm" data-act="browse-folder" type="button">${esc(t('browse'))}</button>`
+      `<div class="folder-head">` +
+      `<h2>${esc(t('folderTitle'))}</h2>` +
+      `<button class="btn sm primary folder-browse-btn" data-act="browse-folder" data-focus="browse-folder" type="button">${IC.folderOpen} ${esc(t('browse'))}</button>` +
+      `</div>` +
+      `<div class="folder-search"><span aria-hidden="true">${IC.search}</span>` +
+      `<input id="folderQuery" data-focus="folderQuery" class="any" spellcheck="false" autocomplete="off" placeholder="${esc(t('folderSearchPlaceholder'))}" aria-label="${esc(t('folderSearchPlaceholder'))}" value="${esc(p.draft.query || '')}"></div>` +
+      `<div id="folderControls">${folderControlsHtml(p)}</div>` +
+      `<div id="folderBody">${folderBodyHtml(p)}</div>`
     );
   },
 
@@ -423,7 +461,282 @@ function saveChain(p) {
   return panelRoomChange(() => invoke('set_room_chain', { roomId: S.currentId, enabled: p.draft.chainEnabled, deputies: p.draft.deputies }));
 }
 
+const WS_AGENT_SOURCES = ['orca', 'codex', 'claude', 'opencode', 'antigravity'];
+
+function wsSourceMode() {
+  return (S.workspaces && S.workspaces.sourceMode) || (S.prefs && S.prefs.workspaceSourceMode) || 'all';
+}
+
+function wsSourceAgents() {
+  const list = (S.workspaces && S.workspaces.sourceAgents) || (S.prefs && S.prefs.workspaceSourceAgents) || [];
+  return Array.isArray(list) ? list : [];
+}
+
+function wsSourceIcon(id) {
+  const label = t('wsSourceName_' + id);
+  if (id === 'orca') {
+    return `<span class="ws-src-ic" data-agent="other" title="${esc(label)}"><img src="icons/orca-mark.png" alt="" draggable="false"></span>`;
+  }
+  const logo = AGENT_LOGOS[id];
+  if (logo) {
+    return `<span class="ws-src-ic" data-agent="${esc(id)}" title="${esc(label)}"><img src="icons/agents/${logo}" alt="" draggable="false"></span>`;
+  }
+  return '';
+}
+
+function wsPathNorm(p) {
+  return String(p || '').trim().replace(/\//g, '\\').replace(/\\+$/, '').toLowerCase();
+}
+
+function looksLikeFolderPath(q) {
+  const s = String(q || '').trim();
+  return /^([a-zA-Z]:[\\/]|\\\\|~($|[\\/]))/.test(s);
+}
+
+function filteredWorkspaces(query) {
+  const ws = S.workspaces;
+  const items = (ws && Array.isArray(ws.items) ? ws.items : []).slice();
+  const mode = wsSourceMode();
+  const pickedAgents = wsSourceAgents();
+  const activeSources = mode === 'app'
+    ? ['app']
+    : mode === 'agents'
+      ? (pickedAgents.length ? pickedAgents : WS_AGENT_SOURCES)
+      : ['app', ...WS_AGENT_SOURCES];
+  const activeSet = new Set(activeSources);
+  const q = String(query || '').trim().toLowerCase();
+
+  const matching = items.filter((it) => {
+    const srcs = Array.isArray(it.sources) ? it.sources : [];
+    if (!srcs.some((s) => activeSet.has(s))) return false;
+    if (!q) return true;
+    return (
+      String(it.name || '').toLowerCase().includes(q) ||
+      String(it.parent || '').toLowerCase().includes(q) ||
+      String(it.path || '').toLowerCase().includes(q)
+    );
+  });
+
+  const scoreOf = (it) => {
+    const st = it.sourceTimes || {};
+    let best = 0;
+    for (const s of activeSources) {
+      const v = Number(st[s] || 0);
+      if (v > best) best = v;
+    }
+    return best || Number(it.lastUsedAt || 0);
+  };
+
+  matching.sort((a, b) => {
+    if (mode === 'app') {
+      const ra = a.appRank != null ? a.appRank : 999999;
+      const rb = b.appRank != null ? b.appRank : 999999;
+      if (ra !== rb) return ra - rb;
+    }
+    const diff = scoreOf(b) - scoreOf(a);
+    if (diff !== 0) return diff;
+    return String(a.name || '').localeCompare(String(b.name || ''));
+  });
+  return matching;
+}
+
+function folderControlsHtml() {
+  const mode = wsSourceMode();
+  const pickedAgents = wsSourceAgents();
+  const counts = {};
+  for (const s of (S.workspaces && S.workspaces.sources) || []) counts[s.id] = s.count || 0;
+  const modeBtns = ['all', 'app', 'agents']
+    .map((m) => `<button data-ws-mode="${m}" data-focus="ws-mode-${m}" aria-pressed="${m === mode}" type="button">${esc(t('wsSource_' + m))}</button>`)
+    .join('');
+  let chips = '';
+  if (mode === 'agents') {
+    const orderedAgents = ['orca', ...inOrder(['codex', 'claude', 'opencode', 'antigravity'], (id) => id)];
+    const shown = orderedAgents.filter((id) => (counts[id] || 0) > 0 || pickedAgents.includes(id));
+    const allOn = pickedAgents.length === 0;
+    chips =
+      `<div class="folder-chips" role="group">` +
+      `<button class="ws-chip" data-ws-agent="__all__" aria-pressed="${allOn}" type="button">${esc(t('wsAllAgents'))}</button>` +
+      shown
+        .map((id) => {
+          const on = !allOn && pickedAgents.includes(id);
+          const n = counts[id] || 0;
+          return (
+            `<button class="ws-chip" data-agent="${esc(id === 'orca' ? 'other' : id)}" data-ws-agent="${esc(id)}" aria-pressed="${on}" type="button">` +
+            `${wsSourceIcon(id)}<span>${esc(t('wsSourceName_' + id))}</span>${n ? `<small>${n}</small>` : ''}</button>`
+          );
+        })
+        .join('') +
+      `</div>`;
+  }
+  return `<div class="tabs folder-tabs" role="group">${modeBtns}</div>${chips}`;
+}
+
+function folderBodyHtml(p) {
+  if (p.draft && p.draft.loading && !S.workspaces) {
+    return `<div class="folder-empty"><span class="spin s"></span><span>${esc(t('loading'))}</span></div>`;
+  }
+  const q = (p.draft && p.draft.query) || '';
+  const mode = wsSourceMode();
+  const pickedAgents = wsSourceAgents();
+  const showBadges = mode === 'all' || (mode === 'agents' && pickedAgents.length !== 1);
+  const curNorm = wsPathNorm(S.workspace);
+  const list = filteredWorkspaces(q);
+  const hidden = (S.workspaces && Array.isArray(S.workspaces.hidden) ? S.workspaces.hidden : []);
+
+  let html = '';
+  if (looksLikeFolderPath(q)) {
+    const cleanQ = q.trim();
+    html +=
+      `<button class="folder-use-path" data-act="use-typed-folder" type="button">` +
+      `${IC.folderOpen}<span class="grow" dir="ltr">${esc(cleanQ)}</span><small>${esc(t('folderUsePath'))}</small></button>`;
+  }
+
+  if (list.length) {
+    html +=
+      `<div class="folder-list">` +
+      list
+        .map((it) => {
+          const isCur = curNorm && wsPathNorm(it.path) === curNorm;
+          const agentBadges = showBadges
+            ? (it.sources || []).filter((s) => s !== 'app').slice(0, 4).map(wsSourceIcon).join('')
+            : '';
+          return (
+            `<div class="folder-row${isCur ? ' is-current' : ''}">` +
+            `<button class="folder-pick" data-folder="${esc(it.path)}" title="${esc(it.path)}" type="button">` +
+            `<span class="folder-ic">${isCur ? IC.check : IC.folder}</span>` +
+            `<span class="folder-meta"><b dir="ltr">${esc(it.name || folderName(it.path))}</b>` +
+            (it.parent ? `<small dir="ltr">${esc(it.parent)}</small>` : '') +
+            `</span>` +
+            (agentBadges ? `<span class="folder-srcs">${agentBadges}</span>` : '') +
+            `</button>` +
+            `<button class="icon-btn folder-hide" data-hide-folder="${esc(it.path)}" title="${esc(t('wsHideHint'))}" aria-label="${esc(t('wsHideHint'))}" type="button">${IC.eyeOff}</button>` +
+            `</div>`
+          );
+        })
+        .join('') +
+      `</div>`;
+  } else if (!looksLikeFolderPath(q)) {
+    html += `<div class="folder-empty">${esc(t(q.trim() ? 'wsNoMatches' : 'wsEmpty'))}</div>`;
+  }
+
+  if (hidden.length) {
+    const open = !!(p.draft && p.draft.showHidden);
+    html +=
+      `<div class="folder-hidden-wrap"><div class="folder-hidden-bar">` +
+      `<button class="btn sm quiet" data-act="toggle-hidden-folders" type="button">${IC.eyeOff} ${esc(t('wsHiddenCount', hidden.length))}</button>` +
+      `<button class="btn sm quiet" data-act="restore-all-folders" type="button">${esc(t('wsRestoreAll'))}</button>` +
+      `</div>` +
+      (open
+        ? `<div class="folder-hidden-list">` +
+          hidden
+            .map(
+              (h) =>
+                `<div class="folder-hidden-row"><span class="folder-meta"><b dir="ltr">${esc(h.name || folderName(h.path))}</b>` +
+                (h.parent ? `<small dir="ltr">${esc(h.parent)}</small>` : '') +
+                `</span><button class="icon-btn" data-unhide-folder="${esc(h.path)}" title="${esc(t('wsRestore'))}" aria-label="${esc(t('wsRestore'))}" type="button">${IC.eye}</button></div>`
+            )
+            .join('') +
+          `</div>`
+        : '') +
+      `</div>`;
+  }
+  return html;
+}
+
+function renderFolderControls(p) {
+  const host = $('#folderControls');
+  if (host) paint(host, folderControlsHtml(p));
+}
+
+function renderFolderBody(p) {
+  const host = $('#folderBody');
+  if (host) paint(host, folderBodyHtml(p));
+}
+
+async function applyWorkspaceSources(mode, agents) {
+  if (S.workspaces) {
+    S.workspaces.sourceMode = mode;
+    S.workspaces.sourceAgents = agents;
+  }
+  if (S.prefs) {
+    S.prefs.workspaceSourceMode = mode;
+    S.prefs.workspaceSourceAgents = agents;
+  }
+  if (S.popover && S.popover.kind === 'folder') {
+    renderFolderControls(S.popover);
+    renderFolderBody(S.popover);
+    positionPopover(S.popover);
+  }
+  const res = await attempt(() => invoke('set_workspace_sources', { mode, agents }));
+  if (res && typeof res === 'object') {
+    S.workspaces = res;
+    if (S.popover && S.popover.kind === 'folder') {
+      renderFolderControls(S.popover);
+      renderFolderBody(S.popover);
+      positionPopover(S.popover);
+    }
+  }
+}
+
+async function hideWorkspacePath(path) {
+  if (!path) return;
+  const res = await attempt(() => invoke('hide_workspace', { path }));
+  if (res && typeof res === 'object') {
+    S.workspaces = res;
+    toast(t('wsHiddenToast'));
+    if (S.popover && S.popover.kind === 'folder') {
+      renderFolderControls(S.popover);
+      renderFolderBody(S.popover);
+      positionPopover(S.popover);
+    }
+  }
+}
+
+async function unhideWorkspacePath(path) {
+  if (!path) return;
+  const res = await attempt(() => invoke('unhide_workspace', { path }));
+  if (res && typeof res === 'object') {
+    S.workspaces = res;
+    if (!res.hidden || !res.hidden.length) {
+      if (S.popover && S.popover.draft) S.popover.draft.showHidden = false;
+    }
+    toast(t('wsRestoredToast'));
+    if (S.popover && S.popover.kind === 'folder') {
+      renderFolderControls(S.popover);
+      renderFolderBody(S.popover);
+      positionPopover(S.popover);
+    }
+  }
+}
+
 const PANEL_ACTIONS = {
+  'toggle-hidden-folders': () => {
+    if (!S.popover || S.popover.kind !== 'folder') return;
+    S.popover.draft.showHidden = !S.popover.draft.showHidden;
+    renderFolderBody(S.popover);
+    positionPopover(S.popover);
+  },
+  'restore-all-folders': async (el) => {
+    const res = await attempt(() => invoke('clear_hidden_workspaces'), el);
+    if (res && typeof res === 'object') {
+      S.workspaces = res;
+      if (S.popover && S.popover.draft) S.popover.draft.showHidden = false;
+      toast(t('wsRestoredToast'));
+      if (S.popover && S.popover.kind === 'folder') {
+        renderFolderControls(S.popover);
+        renderFolderBody(S.popover);
+        positionPopover(S.popover);
+      }
+    }
+  },
+  'use-typed-folder': () => {
+    if (!S.popover || S.popover.kind !== 'folder') return;
+    const raw = String((S.popover.draft && S.popover.draft.query) || '').trim();
+    if (!raw) return;
+    S.workspace = raw;
+    closePopover();
+    renderHome();
+  },
   'hide-provider': (el) => {
     closePopover();
     setProvider(el.dataset.arg, false);

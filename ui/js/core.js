@@ -40,6 +40,9 @@ const IC = {
   list: svg('<path d="M8 6h12M8 12h12M8 18h12M4 6h.01M4 12h.01M4 18h.01"/>', 15),
   prev: svg('<path d="M6 14.5l6-6 6 6"/>', 14),
   pin: svg('<path d="M12 17v5M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z"/>', 14),
+  eyeOff: svg('<path d="M17.94 17.94A10.1 10.1 0 0 1 12 20c-7 0-11-8-11-8a18.5 18.5 0 0 1 5.06-5.94M9.9 4.24A9.1 9.1 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19M14.12 14.12a3 3 0 1 1-4.24-4.24M2 2l20 20"/>', 14),
+  eye: svg('<path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7z"/><circle cx="12" cy="12" r="3"/>', 14),
+  folderOpen: svg('<path d="M3.5 7.5a2 2 0 0 1 2-2h4l2 2h7a2 2 0 0 1 2 2v1H6.2a2 2 0 0 0-1.9 1.4L3.5 15V7.5z"/><path d="M3.5 15l1.3-4.1A2 2 0 0 1 6.7 9.5h13.5a1.5 1.5 0 0 1 1.4 2l-1.5 5a2 2 0 0 1-1.9 1.5H5.5a2 2 0 0 1-2-2z"/>', 15),
 };
 
 /* ---------- Things remembered on this computer ---------- */
@@ -84,6 +87,7 @@ const S = {
   roomMode: Memo.get('roomMode', 'team'), // 'team' | 'equal' | 'parallel'
   autoRun: Memo.get('autoRun', false),
   workspace: '',
+  workspaces: null,
   starting: false,
   // Single chat: what the next message uses. `touched` = the person changed it by hand.
   sel: { agent: '', model: '', effort: '', touched: false },

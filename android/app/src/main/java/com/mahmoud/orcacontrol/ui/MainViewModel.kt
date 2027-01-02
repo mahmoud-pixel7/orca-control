@@ -30,6 +30,7 @@ import com.mahmoud.orcacontrol.core.model.UploadedAttachment
 import com.mahmoud.orcacontrol.core.model.VisualDocument
 import com.mahmoud.orcacontrol.core.model.VoiceEngine
 import com.mahmoud.orcacontrol.core.model.VoiceLanguage
+import com.mahmoud.orcacontrol.core.model.WorkspaceCatalog
 import com.mahmoud.orcacontrol.core.reporting.DiagnosticCenter
 import com.mahmoud.orcacontrol.core.reporting.DiagnosticTimeRange
 import com.mahmoud.orcacontrol.data.outbox.OutboxEntry
@@ -98,6 +99,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _folders = MutableStateFlow<FolderListing?>(null)
     val folders: StateFlow<FolderListing?> = _folders.asStateFlow()
+
+    private val _workspaces = MutableStateFlow<WorkspaceCatalog?>(null)
+    val workspaces: StateFlow<WorkspaceCatalog?> = _workspaces.asStateFlow()
 
     private val _permissions = MutableStateFlow(PermissionSnapshot())
     val permissions: StateFlow<PermissionSnapshot> = _permissions.asStateFlow()
@@ -574,6 +578,47 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun browseFolders(path: String? = null) = viewModelScope.launch {
         callPc { h, pref, port, tok -> remote.listFolders(h, pref, port, tok, path) }
             .onSuccess { _folders.value = it }
+    }
+
+    fun loadWorkspaces(force: Boolean = false) = viewModelScope.launch {
+        callPc { h, pref, port, tok -> remote.getWorkspaces(h, pref, port, tok, force) }
+            .onSuccess { _workspaces.value = it }
+    }
+
+    fun setWorkspaceSources(mode: String, agents: List<String>) {
+        _workspaces.value = _workspaces.value?.copy(sourceMode = mode, sourceAgents = agents)
+        viewModelScope.launch {
+            callPc { h, pref, port, tok -> remote.setWorkspaceSources(h, pref, port, tok, mode, agents) }
+                .onSuccess { _workspaces.value = it }
+                .onFailure { emitError(it) }
+        }
+    }
+
+    fun hideWorkspace(path: String) = viewModelScope.launch {
+        callPc { h, pref, port, tok -> remote.hideWorkspace(h, pref, port, tok, path) }
+            .onSuccess {
+                _workspaces.value = it
+                _toast.tryEmit(app.getString(R.string.ws_hidden_toast))
+            }
+            .onFailure { emitError(it) }
+    }
+
+    fun unhideWorkspace(path: String) = viewModelScope.launch {
+        callPc { h, pref, port, tok -> remote.unhideWorkspace(h, pref, port, tok, path) }
+            .onSuccess {
+                _workspaces.value = it
+                _toast.tryEmit(app.getString(R.string.ws_restored_toast))
+            }
+            .onFailure { emitError(it) }
+    }
+
+    fun clearHiddenWorkspaces() = viewModelScope.launch {
+        callPc { h, pref, port, tok -> remote.clearHiddenWorkspaces(h, pref, port, tok) }
+            .onSuccess {
+                _workspaces.value = it
+                _toast.tryEmit(app.getString(R.string.ws_restored_toast))
+            }
+            .onFailure { emitError(it) }
     }
 
     suspend fun uploadAttachment(name: String, bytes: ByteArray): Result<UploadedAttachment> =

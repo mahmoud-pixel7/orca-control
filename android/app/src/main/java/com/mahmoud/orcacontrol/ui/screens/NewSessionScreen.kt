@@ -26,9 +26,13 @@ import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.Visibility
+import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
@@ -63,6 +67,8 @@ import com.mahmoud.orcacontrol.core.model.PcTranscribeResult
 import com.mahmoud.orcacontrol.core.model.PcVoiceStatus
 import com.mahmoud.orcacontrol.core.model.SessionSummary
 import com.mahmoud.orcacontrol.core.model.UploadedAttachment
+import com.mahmoud.orcacontrol.core.model.WorkspaceCatalog
+import com.mahmoud.orcacontrol.core.model.WorkspaceProjectItem
 import com.mahmoud.orcacontrol.ui.components.AgentMark
 import com.mahmoud.orcacontrol.ui.components.AttachButtonWithMenu
 import com.mahmoud.orcacontrol.ui.components.AttachmentChipsStrip
@@ -97,6 +103,7 @@ fun NewSessionScreen(
     sessions: List<SessionSummary>,
     models: Map<String, AgentModelsCatalog>,
     folders: FolderListing?,
+    workspaces: WorkspaceCatalog?,
     prefs: AppPreferences,
     connection: ConnectionState,
     pcVoiceStatus: PcVoiceStatus,
@@ -104,6 +111,11 @@ fun NewSessionScreen(
     initialDraft: Triple<String, String?, String?>?,
     onEnsureModels: (String) -> Unit,
     onBrowseFolders: (String?) -> Unit,
+    onLoadWorkspaces: (Boolean) -> Unit,
+    onSetWorkspaceSources: (mode: String, agents: List<String>) -> Unit,
+    onHideWorkspace: (String) -> Unit,
+    onUnhideWorkspace: (String) -> Unit,
+    onClearHiddenWorkspaces: () -> Unit,
     onLaunchSingle: (agent: String, workspace: String?, prompt: String, model: String?, effort: String?, attachments: List<String>) -> Unit,
     onCreateRoom: (participants: List<Triple<String, String?, Pair<String?, String>>>, workspace: String?, prompt: String, mode: String, autoExecute: Boolean, attachments: List<String>) -> Unit,
     onUploadAttachment: suspend (name: String, bytes: ByteArray) -> Result<UploadedAttachment>,
@@ -148,6 +160,10 @@ fun NewSessionScreen(
                 ?: availableAgents.first()
             picked += PickedAgent(preferred.id, role = "lead")
         }
+    }
+
+    LaunchedEffect(Unit) {
+        onLoadWorkspaces(false)
     }
 
     LaunchedEffect(picked.map { it.id }) {
@@ -318,6 +334,7 @@ fun NewSessionScreen(
                     icon = Icons.Rounded.FolderOpen,
                     iconTint = colors.live,
                     onClick = {
+                        onLoadWorkspaces(false)
                         onBrowseFolders(workspace.ifBlank { null })
                         showFolderBrowser = true
                     },
@@ -390,9 +407,15 @@ fun NewSessionScreen(
 
     if (showFolderBrowser) {
         FolderBrowserDialog(
+            currentWorkspace = workspace,
             listing = folders,
-            recent = appState.recentWorkspaces,
+            catalog = workspaces,
+            fallbackRecent = appState.recentWorkspaces,
             onNavigate = onBrowseFolders,
+            onSetSources = onSetWorkspaceSources,
+            onHide = onHideWorkspace,
+            onUnhide = onUnhideWorkspace,
+            onRestoreAll = onClearHiddenWorkspaces,
             onSelect = { chosen -> workspace = chosen; showFolderBrowser = false },
             onDismiss = { showFolderBrowser = false },
         )
@@ -440,34 +463,114 @@ fun PickerChip(
     }
 }
 
+private val WS_AGENT_ORDER = listOf("orca", "codex", "claude", "opencode", "antigravity")
+
+private fun wsNormPath(path: String): String =
+    path.trim().replace('/', '\\').trimEnd('\\').lowercase()
+
+@Composable
+private fun wsSourceLabel(id: String): String = when (id) {
+    "orca" -> stringResource(R.string.ws_source_orca)
+    "codex" -> "Codex"
+    "claude" -> "Claude"
+    "opencode" -> "OpenCode"
+    "antigravity" -> "Antigravity"
+    else -> id
+}
+
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun FolderBrowserDialog(
+    currentWorkspace: String,
     listing: FolderListing?,
-    recent: List<String>,
+    catalog: WorkspaceCatalog?,
+    fallbackRecent: List<String>,
     onNavigate: (String?) -> Unit,
+    onSetSources: (mode: String, agents: List<String>) -> Unit,
+    onHide: (String) -> Unit,
+    onUnhide: (String) -> Unit,
+    onRestoreAll: () -> Unit,
     onSelect: (String) -> Unit,
     onDismiss: () -> Unit,
 ) {
     val colors = LocalOrcaColors.current
+    var activeTab by rememberSaveable { mutableStateOf("projects") }
+    var searchQuery by rememberSaveable { mutableStateOf("") }
+    var showHidden by rememberSaveable { mutableStateOf(false) }
+
+    val sourceMode = catalog?.sourceMode ?: "all"
+    val sourceAgents = catalog?.sourceAgents.orEmpty()
+    val countsBySource = remember(catalog) {
+        catalog?.sources?.associate { it.id to it.count }.orEmpty()
+    }
+    val curNorm = remember(currentWorkspace) { wsNormPath(currentWorkspace) }
+
+    val filteredProjects = remember(catalog, fallbackRecent, sourceMode, sourceAgents, searchQuery) {
+        val allItems: List<WorkspaceProjectItem> = catalog?.items ?: fallbackRecent.mapIndexed { idx, p ->
+            val name = p.trimEnd('\\', '/').substringAfterLast('\\').substringAfterLast('/').ifBlank { p }
+            WorkspaceProjectItem(
+                path = p,
+                name = name,
+                parent = p,
+                sources = listOf("app"),
+                sourceTimes = emptyMap(),
+                lastUsedAt = 0L,
+                appRank = idx,
+            )
+        }
+        val activeSources = when (sourceMode) {
+            "app" -> listOf("app")
+            "agents" -> sourceAgents.ifEmpty { WS_AGENT_ORDER }
+            else -> listOf("app") + WS_AGENT_ORDER
+        }
+        val activeSet = activeSources.toSet()
+        val q = searchQuery.trim().lowercase()
+        allItems
+            .filter { item ->
+                item.sources.any { it in activeSet } &&
+                    (q.isEmpty() ||
+                        item.name.lowercase().contains(q) ||
+                        item.parent.lowercase().contains(q) ||
+                        item.path.lowercase().contains(q))
+            }
+            .sortedWith(
+                compareBy<WorkspaceProjectItem> { if (sourceMode == "app") (it.appRank ?: Int.MAX_VALUE) else 0 }
+                    .thenByDescending { item ->
+                        activeSources.maxOfOrNull { item.sourceTimes[it] ?: 0L }
+                            ?.takeIf { it > 0L }
+                            ?: item.lastUsedAt
+                    }
+                    .thenBy { it.name.lowercase() },
+            )
+    }
+
+    val showSourceBadges = sourceMode == "all" || (sourceMode == "agents" && sourceAgents.size != 1)
+    val hiddenItems = catalog?.hidden.orEmpty()
+
     Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
         Column(
-            Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 32.dp)
-                .heightIn(max = 580.dp).clip(RoundedCornerShape(18.dp)).background(colors.background),
+            Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 28.dp)
+                .heightIn(max = 640.dp).clip(RoundedCornerShape(18.dp)).background(colors.background),
         ) {
+            // Header
             Row(
                 Modifier.fillMaxWidth().background(colors.surface).padding(horizontal = 14.dp, vertical = 12.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                if (listing?.parent != null) {
+                if (activeTab == "browse" && listing?.parent != null) {
                     Icon(
                         Icons.AutoMirrored.Rounded.ArrowBack, null, tint = colors.live,
                         modifier = Modifier.size(22.dp).clickable { onNavigate(listing.parent) },
                     )
                 }
                 Column(Modifier.weight(1f)) {
-                    Text(stringResource(R.string.browse_pc_folders), style = OrcaType.headline, color = colors.text)
-                    if (listing != null) {
+                    Text(
+                        stringResource(if (activeTab == "projects") R.string.workspace_folder else R.string.browse_pc_folders),
+                        style = OrcaType.headline,
+                        color = colors.text,
+                    )
+                    if (activeTab == "browse" && listing != null) {
                         Text(
                             listing.current,
                             style = OrcaType.caption.copy(textDirection = TextDirection.Ltr),
@@ -480,55 +583,311 @@ private fun FolderBrowserDialog(
                 Text(stringResource(R.string.close), style = OrcaType.callout, color = colors.live, modifier = Modifier.clickable(onClick = onDismiss))
             }
             OrcaDivider(0.dp)
-            LazyColumn(Modifier.weight(1f).padding(horizontal = 14.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                val recents = (listing?.recent ?: recent).distinct()
-                if (recents.isNotEmpty()) {
-                    item {
-                        OrcaGroup(title = stringResource(R.string.recent_folders)) {
-                            recents.take(5).forEachIndexed { idx, path ->
-                                if (idx > 0) OrcaDivider()
-                                val name = path.trimEnd('\\', '/').substringAfterLast('\\').substringAfterLast('/').ifBlank { path }
-                                OrcaNavRow(name, subtitle = path, icon = Icons.Rounded.FolderOpen, iconTint = colors.live, showChevron = false) {
-                                    onSelect(path)
+
+            // Mode Tabs: Projects vs Browse PC
+            Box(Modifier.fillMaxWidth().background(colors.surface).padding(horizontal = 14.dp, vertical = 10.dp)) {
+                OrcaSegmentedControl(
+                    items = listOf(
+                        "projects" to stringResource(R.string.ws_tab_projects),
+                        "browse" to stringResource(R.string.ws_tab_browse),
+                    ),
+                    selected = activeTab,
+                    onSelect = { tab ->
+                        activeTab = tab
+                        if (tab == "browse" && listing == null) onNavigate(currentWorkspace.ifBlank { null })
+                    },
+                )
+            }
+            OrcaDivider(0.dp)
+
+            if (activeTab == "projects") {
+                Column(Modifier.weight(1f).padding(horizontal = 14.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    OutlinedTextField(
+                        value = searchQuery,
+                        onValueChange = { searchQuery = it },
+                        placeholder = { Text(stringResource(R.string.ws_search_hint), style = OrcaType.footnote) },
+                        leadingIcon = { Icon(Icons.Rounded.Search, null, tint = colors.tertiary, modifier = Modifier.size(18.dp)) },
+                        singleLine = true,
+                        textStyle = OrcaType.callout.copy(textDirection = TextDirection.Content),
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedBorderColor = colors.live,
+                            unfocusedBorderColor = colors.separator,
+                            focusedTextColor = colors.text,
+                            unfocusedTextColor = colors.text,
+                        ),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+
+                    if (catalog != null) {
+                        OrcaSegmentedControl(
+                            items = listOf(
+                                "all" to stringResource(R.string.ws_source_all),
+                                "app" to stringResource(R.string.ws_source_app),
+                                "agents" to stringResource(R.string.ws_source_agents),
+                            ),
+                            selected = sourceMode,
+                            onSelect = { mode -> onSetSources(mode, sourceAgents) },
+                        )
+
+                        if (sourceMode == "agents") {
+                            val shownAgents = WS_AGENT_ORDER.filter { (countsBySource[it] ?: 0) > 0 || it in sourceAgents }
+                            val allAgentsOn = sourceAgents.isEmpty()
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                WorkspaceSourceChip(
+                                    label = stringResource(R.string.ws_all_agents),
+                                    selected = allAgentsOn,
+                                    accent = colors.ink,
+                                    agentId = null,
+                                    count = null,
+                                    onClick = { onSetSources("agents", emptyList()) },
+                                )
+                                shownAgents.forEach { id ->
+                                    val selected = !allAgentsOn && id in sourceAgents
+                                    val accent = if (id == "orca") colors.live else colors.agentColor(id)
+                                    WorkspaceSourceChip(
+                                        label = wsSourceLabel(id),
+                                        selected = selected,
+                                        accent = accent,
+                                        agentId = if (id == "orca") null else id,
+                                        count = countsBySource[id],
+                                        onClick = {
+                                            val next = when {
+                                                sourceAgents.isEmpty() -> listOf(id)
+                                                id in sourceAgents -> sourceAgents.filterNot { it == id }
+                                                else -> sourceAgents + id
+                                            }
+                                            onSetSources("agents", next)
+                                        },
+                                    )
                                 }
                             }
                         }
                     }
-                }
-                if (listing != null && listing.drives.size > 1) {
-                    item {
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            listing.drives.forEach { d ->
-                                Box(
-                                    Modifier.clip(RoundedCornerShape(8.dp)).background(colors.surface)
-                                        .clickable { onNavigate(d) }.padding(horizontal = 12.dp, vertical = 6.dp),
+
+                    LazyColumn(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        if (filteredProjects.isEmpty()) {
+                            item {
+                                Box(Modifier.fillMaxWidth().padding(vertical = 28.dp), contentAlignment = Alignment.Center) {
+                                    Text(
+                                        stringResource(if (searchQuery.isNotBlank()) R.string.ws_no_matches else R.string.ws_empty),
+                                        style = OrcaType.footnote,
+                                        color = colors.secondary,
+                                    )
+                                }
+                            }
+                        } else {
+                            items(filteredProjects, key = { it.path.lowercase() }) { item ->
+                                val isCur = curNorm.isNotEmpty() && wsNormPath(item.path) == curNorm
+                                Row(
+                                    Modifier.fillMaxWidth()
+                                        .clip(RoundedCornerShape(12.dp))
+                                        .background(if (isCur) colors.live.copy(alpha = 0.14f) else colors.surface)
+                                        .clickable(role = Role.Button) { onSelect(item.path) }
+                                        .padding(start = 12.dp, end = 4.dp, top = 8.dp, bottom = 8.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
                                 ) {
-                                    Text(d, style = OrcaType.footnote.copy(textDirection = TextDirection.Ltr), color = colors.text)
+                                    Icon(
+                                        if (isCur) Icons.Rounded.Check else Icons.Rounded.FolderOpen,
+                                        null,
+                                        tint = if (isCur) colors.live else colors.secondary,
+                                        modifier = Modifier.size(20.dp),
+                                    )
+                                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                        Text(
+                                            item.name.ifBlank { item.path },
+                                            style = OrcaType.callout.copy(fontWeight = FontWeight.Medium, textDirection = TextDirection.Ltr),
+                                            color = colors.text,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                        if (item.parent.isNotBlank()) {
+                                            Text(
+                                                item.parent,
+                                                style = OrcaType.caption.copy(textDirection = TextDirection.Ltr),
+                                                color = colors.tertiary,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                        }
+                                    }
+                                    if (showSourceBadges) {
+                                        val badges = item.sources.filter { it != "app" && it != "orca" }.take(3)
+                                        if (badges.isNotEmpty()) {
+                                            Row(horizontalArrangement = Arrangement.spacedBy(3.dp), verticalAlignment = Alignment.CenterVertically) {
+                                                badges.forEach { ag -> AgentMark(ag, size = 16.dp) }
+                                            }
+                                        }
+                                    }
+                                    if (catalog != null) {
+                                        IconButton(
+                                            onClick = { onHide(item.path) },
+                                            modifier = Modifier.size(34.dp),
+                                        ) {
+                                            Icon(
+                                                Icons.Rounded.VisibilityOff,
+                                                contentDescription = stringResource(R.string.ws_hide_action),
+                                                tint = colors.tertiary,
+                                                modifier = Modifier.size(18.dp),
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        if (hiddenItems.isNotEmpty()) {
+                            item {
+                                Column(Modifier.fillMaxWidth().padding(top = 6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    OrcaDivider(0.dp)
+                                    Row(
+                                        Modifier.fillMaxWidth().padding(top = 2.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                    ) {
+                                        Row(
+                                            Modifier.clip(RoundedCornerShape(8.dp))
+                                                .clickable { showHidden = !showHidden }
+                                                .padding(horizontal = 6.dp, vertical = 4.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        ) {
+                                            Icon(Icons.Rounded.VisibilityOff, null, tint = colors.tertiary, modifier = Modifier.size(15.dp))
+                                            Text(
+                                                stringResource(R.string.ws_hidden_count, hiddenItems.size),
+                                                style = OrcaType.footnote,
+                                                color = colors.secondary,
+                                            )
+                                        }
+                                        Text(
+                                            stringResource(R.string.ws_restore_all),
+                                            style = OrcaType.footnote.copy(fontWeight = FontWeight.Medium),
+                                            color = colors.live,
+                                            modifier = Modifier.clip(RoundedCornerShape(8.dp))
+                                                .clickable { showHidden = false; onRestoreAll() }
+                                                .padding(horizontal = 8.dp, vertical = 4.dp),
+                                        )
+                                    }
+                                    if (showHidden) {
+                                        hiddenItems.forEach { h ->
+                                            Row(
+                                                Modifier.fillMaxWidth()
+                                                    .clip(RoundedCornerShape(10.dp))
+                                                    .background(colors.raised)
+                                                    .padding(start = 12.dp, end = 4.dp, top = 6.dp, bottom = 6.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                            ) {
+                                                Column(Modifier.weight(1f)) {
+                                                    Text(
+                                                        h.name.ifBlank { h.path },
+                                                        style = OrcaType.footnote.copy(fontWeight = FontWeight.Medium, textDirection = TextDirection.Ltr),
+                                                        color = colors.secondary,
+                                                        maxLines = 1,
+                                                        overflow = TextOverflow.Ellipsis,
+                                                    )
+                                                    if (h.parent.isNotBlank()) {
+                                                        Text(
+                                                            h.parent,
+                                                            style = OrcaType.caption.copy(textDirection = TextDirection.Ltr),
+                                                            color = colors.tertiary,
+                                                            maxLines = 1,
+                                                            overflow = TextOverflow.Ellipsis,
+                                                        )
+                                                    }
+                                                }
+                                                IconButton(
+                                                    onClick = { onUnhide(h.path) },
+                                                    modifier = Modifier.size(32.dp),
+                                                ) {
+                                                    Icon(
+                                                        Icons.Rounded.Visibility,
+                                                        contentDescription = stringResource(R.string.ws_restore_action),
+                                                        tint = colors.live,
+                                                        modifier = Modifier.size(18.dp),
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
                     }
                 }
-                if (listing != null) {
-                    items(listing.folders, key = { it.path }) { folder ->
-                        Row(
-                            Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp)).background(colors.surface)
-                                .clickable(role = Role.Button) { onNavigate(folder.path) }
-                                .padding(horizontal = 12.dp, vertical = 10.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(10.dp),
-                        ) {
-                            Icon(Icons.Rounded.Folder, null, tint = colors.secondary, modifier = Modifier.size(20.dp))
-                            Text(folder.name, style = OrcaType.callout.copy(textDirection = TextDirection.Ltr), color = colors.text, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            } else {
+                LazyColumn(Modifier.weight(1f).padding(horizontal = 14.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (listing != null && listing.drives.size > 1) {
+                        item {
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                listing.drives.forEach { d ->
+                                    Box(
+                                        Modifier.clip(RoundedCornerShape(8.dp)).background(colors.surface)
+                                            .clickable { onNavigate(d) }.padding(horizontal = 12.dp, vertical = 6.dp),
+                                    ) {
+                                        Text(d, style = OrcaType.footnote.copy(textDirection = TextDirection.Ltr), color = colors.text)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if (listing != null) {
+                        items(listing.folders, key = { it.path }) { folder ->
+                            Row(
+                                Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp)).background(colors.surface)
+                                    .clickable(role = Role.Button) { onNavigate(folder.path) }
+                                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            ) {
+                                Icon(Icons.Rounded.Folder, null, tint = colors.secondary, modifier = Modifier.size(20.dp))
+                                Text(folder.name, style = OrcaType.callout.copy(textDirection = TextDirection.Ltr), color = colors.text, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            }
                         }
                     }
                 }
-            }
-            if (listing != null && listing.current.isNotBlank()) {
-                Box(Modifier.fillMaxWidth().background(colors.surface).padding(12.dp)) {
-                    OrcaPrimaryButton(stringResource(R.string.use_this_folder), onClick = { onSelect(listing.current) })
+                if (listing != null && listing.current.isNotBlank()) {
+                    Box(Modifier.fillMaxWidth().background(colors.surface).padding(12.dp)) {
+                        OrcaPrimaryButton(stringResource(R.string.use_this_folder), onClick = { onSelect(listing.current) })
+                    }
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun WorkspaceSourceChip(
+    label: String,
+    selected: Boolean,
+    accent: Color,
+    agentId: String?,
+    count: Int?,
+    onClick: () -> Unit,
+) {
+    val colors = LocalOrcaColors.current
+    Row(
+        Modifier.clip(RoundedCornerShape(999.dp))
+            .background(if (selected) accent.copy(alpha = 0.16f) else colors.surface)
+            .border(
+                width = if (selected) 1.2.dp else 0.6.dp,
+                color = if (selected) accent else colors.separator,
+                shape = RoundedCornerShape(999.dp),
+            )
+            .clickable(onClick = onClick)
+            .padding(horizontal = 10.dp, vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(5.dp),
+    ) {
+        if (agentId != null) {
+            AgentMark(agentId, size = 15.dp)
+        }
+        Text(label, style = OrcaType.caption.copy(fontWeight = FontWeight.Medium), color = colors.text)
+        if (count != null && count > 0) {
+            Text(count.toString(), style = OrcaType.caption, color = colors.tertiary)
         }
     }
 }

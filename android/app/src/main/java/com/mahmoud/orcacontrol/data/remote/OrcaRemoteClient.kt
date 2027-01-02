@@ -16,6 +16,7 @@ import com.mahmoud.orcacontrol.core.model.SessionFilesResult
 import com.mahmoud.orcacontrol.core.model.SessionSummary
 import com.mahmoud.orcacontrol.core.model.UploadedAttachment
 import com.mahmoud.orcacontrol.core.model.VisualDocument
+import com.mahmoud.orcacontrol.core.model.WorkspaceCatalog
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
@@ -269,6 +270,35 @@ class OrcaRemoteClient(
         val args = JSONObject().apply { if (!path.isNullOrBlank()) put("path", path) }
         val res = invokeRaw(hosts, preferred, port, token, "list_folders", args)
         return OrcaParsers.parseFolderListing(res.optJSONObject("result") ?: JSONObject())
+    }
+
+    fun getWorkspaces(hosts: List<String>, preferred: String, port: Int, token: String, force: Boolean = false): WorkspaceCatalog {
+        val res = invokeRaw(hosts, preferred, port, token, "get_workspaces", JSONObject().put("force", force))
+        return OrcaParsers.parseWorkspaceCatalog(res.optJSONObject("result") ?: JSONObject())
+    }
+
+    fun hideWorkspace(hosts: List<String>, preferred: String, port: Int, token: String, path: String): WorkspaceCatalog {
+        val res = invokeRaw(hosts, preferred, port, token, "hide_workspace", JSONObject().put("path", path))
+        return OrcaParsers.parseWorkspaceCatalog(res.optJSONObject("result") ?: JSONObject())
+    }
+
+    fun unhideWorkspace(hosts: List<String>, preferred: String, port: Int, token: String, path: String): WorkspaceCatalog {
+        val res = invokeRaw(hosts, preferred, port, token, "unhide_workspace", JSONObject().put("path", path))
+        return OrcaParsers.parseWorkspaceCatalog(res.optJSONObject("result") ?: JSONObject())
+    }
+
+    fun clearHiddenWorkspaces(hosts: List<String>, preferred: String, port: Int, token: String): WorkspaceCatalog {
+        val res = invokeRaw(hosts, preferred, port, token, "clear_hidden_workspaces", JSONObject())
+        return OrcaParsers.parseWorkspaceCatalog(res.optJSONObject("result") ?: JSONObject())
+    }
+
+    fun setWorkspaceSources(
+        hosts: List<String>, preferred: String, port: Int, token: String,
+        mode: String, agents: List<String>,
+    ): WorkspaceCatalog {
+        val args = JSONObject().put("mode", mode).put("agents", JSONArray(agents))
+        val res = invokeRaw(hosts, preferred, port, token, "set_workspace_sources", args)
+        return OrcaParsers.parseWorkspaceCatalog(res.optJSONObject("result") ?: JSONObject())
     }
 
     fun launchSession(

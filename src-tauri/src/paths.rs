@@ -77,6 +77,41 @@ pub fn codex_locks_dir() -> PathBuf {
     codex_home_dir().join("thread-writer-locks")
 }
 
+pub fn codex_state_db() -> Option<PathBuf> {
+    let dir = codex_home_dir();
+    let preferred = dir.join("state_5.sqlite");
+    if preferred.is_file() {
+        return Some(preferred);
+    }
+    let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
+    if let Ok(entries) = std::fs::read_dir(&dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            if name.starts_with("state_") && name.ends_with(".sqlite") {
+                let p = entry.path();
+                if p.is_file() {
+                    let mt = p
+                        .metadata()
+                        .and_then(|m| m.modified())
+                        .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+                    if best.as_ref().map_or(true, |(b, _)| mt > *b) {
+                        best = Some((mt, p));
+                    }
+                }
+            }
+        }
+    }
+    best.map(|(_, p)| p)
+}
+
+pub fn codex_global_state_file() -> PathBuf {
+    codex_home_dir().join(".codex-global-state.json")
+}
+
+pub fn codex_config_file() -> PathBuf {
+    codex_home_dir().join("config.toml")
+}
+
 pub fn claude_projects_dir() -> PathBuf {
     home_dir().join(".claude").join("projects")
 }
@@ -117,6 +152,11 @@ pub fn claude_usage_history_files() -> Vec<PathBuf> {
 /// Locates Claude Desktop's local `ccd-limit-auto-resume.json` files (empty in unit tests).
 pub fn claude_auto_resume_files() -> Vec<PathBuf> {
     claude_desktop_data_files("ccd-limit-auto-resume.json")
+}
+
+/// Locates Claude Desktop's local `ccd-session-presets.json` files (empty in unit tests).
+pub fn claude_session_preset_files() -> Vec<PathBuf> {
+    claude_desktop_data_files("ccd-session-presets.json")
 }
 
 pub fn opencode_db() -> PathBuf {
@@ -162,6 +202,14 @@ pub fn antigravity_db() -> PathBuf {
         .join(".gemini")
         .join("antigravity")
         .join("conversation_summaries.db")
+}
+
+pub fn antigravity_vscdb() -> PathBuf {
+    roaming_app_data()
+        .join("Antigravity")
+        .join("User")
+        .join("globalStorage")
+        .join("state.vscdb")
 }
 
 pub fn find_on_path(binary_name: &str) -> Option<PathBuf> {

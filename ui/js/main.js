@@ -20,6 +20,9 @@ async function refreshState(force) {
         S.lang = st.prefs.lang || 'ar';
       } else if (st.prefs) {
         S.prefs.recentWorkspaces = st.prefs.recentWorkspaces;
+        S.prefs.hiddenWorkspaces = st.prefs.hiddenWorkspaces || [];
+        S.prefs.workspaceSourceMode = st.prefs.workspaceSourceMode || 'all';
+        S.prefs.workspaceSourceAgents = st.prefs.workspaceSourceAgents || [];
         S.prefs.pinnedSessions = st.prefs.pinnedSessions || [];
       }
       renderShell();
@@ -221,6 +224,7 @@ const ACTIONS = {
     const picked = await attempt(() => invoke('pick_folder', { initial: S.workspace || null }), el);
     if (typeof picked !== 'string') return;
     S.workspace = picked;
+    invoke('get_workspaces', { force: true }).then((w) => (S.workspaces = w)).catch(() => {});
     closePopover();
     renderHome();
   },
@@ -431,6 +435,22 @@ document.addEventListener('click', async (e) => {
     closePopover();
     return renderHome();
   }
+  if (d.hideFolder) return hideWorkspacePath(d.hideFolder);
+  if (d.unhideFolder) return unhideWorkspacePath(d.unhideFolder);
+  if (d.wsMode) return applyWorkspaceSources(d.wsMode, wsSourceAgents());
+  if (d.wsAgent) {
+    if (d.wsAgent === '__all__') return applyWorkspaceSources('agents', []);
+    const cur = wsSourceAgents();
+    let next;
+    if (!cur.length) {
+      next = [d.wsAgent];
+    } else if (cur.includes(d.wsAgent)) {
+      next = cur.filter((x) => x !== d.wsAgent);
+    } else {
+      next = cur.concat(d.wsAgent);
+    }
+    return applyWorkspaceSources('agents', next);
+  }
   if (d.draft) {
     const p = S.popover;
     if (p.kind !== 'room') {
@@ -512,6 +532,12 @@ document.addEventListener('input', (e) => {
   if (e.target.id === 'searchInput') {
     S.query = e.target.value;
     renderSidebar();
+  } else if (e.target.id === 'folderQuery') {
+    if (S.popover && S.popover.kind === 'folder' && S.popover.draft) {
+      S.popover.draft.query = e.target.value;
+      renderFolderBody(S.popover);
+      positionPopover(S.popover);
+    }
   } else if (e.target.dataset.draftText) {
     S.popover.draft[e.target.dataset.draftText] = e.target.value;
   }
@@ -523,6 +549,21 @@ document.addEventListener('keydown', (e) => {
     if (S.popover) closePopover();
     else if (S.chatSearch.open) toggleChatSearch(false);
     else if (S.hex.state === 'recording') cancelMic();
+  } else if (e.key === 'Enter' && e.target.id === 'folderQuery') {
+    e.preventDefault();
+    const raw = e.target.value.trim();
+    if (looksLikeFolderPath(raw)) {
+      S.workspace = raw;
+      closePopover();
+      renderHome();
+    } else {
+      const first = filteredWorkspaces(raw)[0];
+      if (first) {
+        S.workspace = first.path;
+        closePopover();
+        renderHome();
+      }
+    }
   } else if (e.key === 'Enter' && e.target.id === 'folderInput') {
     e.target.blur();
     closePopover();
@@ -631,6 +672,7 @@ async function boot() {
   S.lang = Memo.get('lang', 'ar');
   renderShell();
   S.homePath = await invoke('get_home_path').catch(() => '');
+  invoke('get_workspaces', { force: false }).then((w) => (S.workspaces = w)).catch(() => {});
   showHome(true);
   const sessions = refreshSessions(false);
   await refreshState(false);
